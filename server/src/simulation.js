@@ -41,7 +41,7 @@ function setWorldCollisionFn(fn) {
     _worldIsSolidAt = fn;
 }
 
-function createPlayer(socketId, displayName, spawnPos) {
+function createPlayer(socketId, displayName, spawnPos, worldId = null) {
     const spawnX = spawnPos ? spawnPos.x : 0;
     const spawnY = spawnPos ? spawnPos.y : WORLD_CONFIG.defaultY;
     const spawnZ = spawnPos ? spawnPos.z : 0;
@@ -49,6 +49,7 @@ function createPlayer(socketId, displayName, spawnPos) {
     return {
         id: socketId,
         userId: null,
+        worldId,
         name: displayName || `Player-${socketId.slice(0, 6)}`,
 
         // Physics state (position is capsule center).
@@ -156,10 +157,13 @@ function updatePlayerPosition(player, deltaTime) {
         player.accumulator -= PHYSICS_DT;
         player.simTime += PHYSICS_DT;
 
+        const collisionSource = _worldIsSolidAt.length <= 1
+            ? _worldIsSolidAt(player.worldId)
+            : (x, y, z) => _worldIsSolidAt(player.worldId, x, y, z);
         physicsStep(
             player.physics,
             player.input,
-            _worldIsSolidAt,
+            collisionSource,
             PHYSICS_CONFIG,
             PHYSICS_DT,
             player.simTime

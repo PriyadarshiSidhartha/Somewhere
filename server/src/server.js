@@ -2,8 +2,8 @@
 //
 // Responsibilities:
 //   - Express HTTP server (static files + auth routes + API routes)
-//   - Socket.IO real-time server (movement, blocks, chat)
-//   - Ties together: auth.js, simulation.js, worldState.js, db.js
+//   - Socket.IO real-time server (movement, object placement, chat)
+//   - Ties together: auth.js, simulation.js, objectWorldState.js, db.js
 
 require("dotenv").config();
 
@@ -25,9 +25,9 @@ const {
     createSnapshot,
     setWorldCollisionFn,
 } = require("./simulation");
-const world = require("./worldState");
+const objectWorld = require("./objectWorldState");
 const prisma = require("./db");
-const blockCatalog = require("./blockCatalog");
+const objectCatalog = require("./objectCatalog");
 
 const app        = express();
 const httpServer = http.createServer(app);
@@ -63,11 +63,11 @@ app.get("/shared/physics.js", (req, res) => {
 
 mountAuthRoutes(app);
 
-// Block catalogue endpoint
-app.get("/api/blocks", (req, res) => {
+// Placeable object catalogue endpoint
+app.get("/api/objects", (req, res) => {
     res.json({
-        blocks: blockCatalog.getAllBlocks(),
-        defaultRecent: blockCatalog.DEFAULT_RECENT_BLOCKS,
+        objects: objectCatalog.getPublicCatalog(),
+        defaultRecent: objectCatalog.getPlaceableObjects().map((object) => object.id),
     });
 });
 
@@ -80,10 +80,275 @@ app.get("/health", (req, res) => {
 // PROFILE & FRIENDS API
 // --------------------------------------------------
 
-const CURRENT_WORLD_NAME = "Somewhere";
+const DEFAULT_WORLD_SLUG = "somewhere";
+const DEFAULT_WORLD_NAME = "Somewhere";
+const DEFAULT_WORLD_PROTECTED_RADIUS = 10;
+const DEFAULT_SKY_COLOR = "#87ceeb";
+const SERVER_BUILD_REACH = 16;
+let defaultWorld = null;
+const worldsById = new Map();
+
+function worldRoom(worldId) {
+    return `world:${worldId}`;
+}
+
+function normalizeWorldName(name) {
+    return String(name || "").trim().toLocaleLowerCase();
+}
+
+function serializeWorld(worldRecord, userId, canBuild = false) {
+    if (!worldRecord) return null;
+    const canManage = Boolean(worldRecord.ownerId && worldRecord.ownerId === userId);
+    return {
+        id: worldRecord.id,
+        name: worldRecord.name,
+        isDefault: worldRecord.isDefault,
+        canManage,
+        canBuild,
+        center: { x: worldRecord.centerX, y: worldRecord.centerY, z: worldRecord.centerZ },
+        protectedRadius: worldRecord.protectedRadius,
+        ...(canManage ? {
+            everyoneCanEdit: worldRecord.everyoneCanEdit,
+            friendsCanEdit: worldRecord.friendsCanEdit,
+            editorIds: worldRecord.editorIds || [],
+        } : {}),
+        skyColor: worldRecord.skyColor,
+    };
+}
+
+async function ensureDefaultWorld() {
+    let record = await prisma.world.findUnique({ where: { slug: DEFAULT_WORLD_SLUG } });
+    if (!record) {
+        record = await prisma.world.create({
+            data: {
+                slug: DEFAULT_WORLD_SLUG,
+                name: DEFAULT_WORLD_NAME,
+                nameKey: normalizeWorldName(DEFAULT_WORLD_NAME),
+                isDefault: true,
+                protectedRadius: DEFAULT_WORLD_PROTECTED_RADIUS,
+                everyoneCanEdit: true,
+                skyColor: DEFAULT_SKY_COLOR,
+            },
+        });
+    }
+    defaultWorld = record;
+    worldsById.set(record.id, record);
+    await objectWorld.ensureWorldLoaded(record.id);
+    await objectWorld.ensureWorldAnchor(record);
+    return record;
+}
+
+async function ensureHomeWorld(user) {
+    const slug = `home-${user.id}`;
+    let record = await prisma.world.findUnique({ where: { slug } });
+    if (!record) {
+        const baseName = `${user.displayName || "Player"}'s dimension`;
+        let name = baseName;
+        let suffix = 2;
+        while (await prisma.world.findUnique({ where: { nameKey: normalizeWorldName(name) } })) {
+            name = `${baseName} (${suffix++})`;
+        }
+        record = await prisma.world.create({
+            data: {
+                slug,
+                name,
+                nameKey: normalizeWorldName(name),
+                ownerId: user.id,
+                skyColor: DEFAULT_SKY_COLOR,
+            },
+        });
+    }
+    if (user.homeWorldId !== record.id) {
+        await prisma.user.update({ where: { id: user.id }, data: { homeWorldId: record.id } });
+        user.homeWorldId = record.id;
+    }
+    worldsById.set(record.id, record);
+    await objectWorld.ensureWorldLoaded(record.id);
+    await objectWorld.ensureWorldAnchor(record);
+    return record;
+}
+
+async function canEditWorldBase(worldRecord, userId) {
+    if (!worldRecord || !userId) return false;
+    if (worldRecord.ownerId === userId || worldRecord.everyoneCanEdit) return true;
+    if ((worldRecord.editorIds || []).includes(userId)) return true;
+    if (!worldRecord.friendsCanEdit || !worldRecord.ownerId) return false;
+    const friendship = await prisma.friendship.findUnique({
+        where: { userId_friendId: { userId: worldRecord.ownerId, friendId: userId } },
+    });
+    return Boolean(friendship);
+}
+
+function isOutsideProtectedArea(worldRecord, x, z) {
+    if (!worldRecord || worldRecord.protectedRadius <= 0) return true;
+    return Math.hypot(x - worldRecord.centerX, z - worldRecord.centerZ) >= worldRecord.protectedRadius;
+}
+
+function isObjectOutsideProtectedArea(worldRecord, type, gridX, gridZ) {
+    if (!worldRecord || worldRecord.protectedRadius <= 0) return true;
+    const definition = objectCatalog.getObject(type);
+    if (!definition) return false;
+    return definition.occupiedCells.every(([offsetX, , offsetZ]) => {
+        const x = (gridX + offsetX) * objectWorld.CELL_SIZE;
+        const z = (gridZ + offsetZ) * objectWorld.CELL_SIZE;
+        const dx = Math.max(Math.abs(x - worldRecord.centerX) - objectWorld.CELL_SIZE / 2, 0);
+        const dz = Math.max(Math.abs(z - worldRecord.centerZ) - objectWorld.CELL_SIZE / 2, 0);
+        return Math.hypot(dx, dz) >= worldRecord.protectedRadius;
+    });
+}
+
+function getWorldSpawnPosition(worldRecord) {
+    return {
+        x: worldRecord.centerX,
+        y: objectWorld.ANCHOR_TOP_Y + PHYSICS_CONFIG.capsuleHeight / 2 + 0.02,
+        z: worldRecord.centerZ,
+    };
+}
+
+async function findWorldTravelTarget(userId, target) {
+    if (target && target.home === true) {
+        return prisma.world.findUnique({ where: { slug: `home-${userId}` } });
+    }
+    if (target && typeof target.name === "string") {
+        const name = target.name.trim();
+        if (normalizeWorldName(name) === "last") {
+            const user = await prisma.user.findUnique({
+                where: { id: userId },
+                select: { previousWorldId: true },
+            });
+            if (!user?.previousWorldId) return null;
+            return prisma.world.findUnique({ where: { id: user.previousWorldId } });
+        }
+        if (name.length > 0 && name.length <= 32) {
+            return prisma.world.findUnique({ where: { nameKey: normalizeWorldName(name) } });
+        }
+    }
+    return null;
+}
+
+function worldTravelMissingMessage(target) {
+    if (target?.home === true) return "Your home world isn't ready yet.";
+    if (typeof target?.name === "string" && normalizeWorldName(target.name) === "last") {
+        return "You may need to visit somewhere first";
+    }
+    return "No world has that name.";
+}
+
+function isWithinBuildReach(player, x, y, z) {
+    return Math.hypot(player.position.x - x, player.position.y - y, player.position.z - z) <= SERVER_BUILD_REACH;
+}
+
+async function canPlayerBuild(worldRecord, userId, position) {
+    return Boolean(await canEditWorldBase(worldRecord, userId) &&
+        isOutsideProtectedArea(worldRecord, position.x, position.z));
+}
+
+async function saveWorldPosition(userId, worldId, position) {
+    await prisma.worldPosition.upsert({
+        where: { userId_worldId: { userId, worldId } },
+        create: { userId, worldId, x: position.x, y: position.y, z: position.z },
+        update: { x: position.x, y: position.y, z: position.z },
+    });
+}
 
 // Map: userId -> Set of socketId (real-time presence)
 const onlineUsers = new Map();
+
+function getOnlineWorldName(userId) {
+    const socketIds = onlineUsers.get(userId);
+    if (!socketIds) return null;
+    for (const socketId of socketIds) {
+        const player = players.get(socketId);
+        const currentWorld = player && worldsById.get(player.worldId);
+        if (currentWorld) return currentWorld.name;
+    }
+    return null;
+}
+
+app.get("/api/worlds/:worldId/settings", async (req, res) => {
+    if (!req.user) return res.status(401).json({ error: "Unauthorized" });
+    try {
+        const currentWorld = await prisma.world.findUnique({ where: { id: req.params.worldId } });
+        if (!currentWorld) return res.status(404).json({ error: "World not found." });
+        if (currentWorld.ownerId !== req.user.id) {
+            return res.status(403).json({ error: "Only the world owner can access these settings." });
+        }
+        res.json({ world: serializeWorld(currentWorld, req.user.id) });
+    } catch (err) {
+        res.status(400).json({ error: "Invalid world ID." });
+    }
+});
+
+app.put("/api/worlds/:worldId/settings", async (req, res) => {
+    if (!req.user) return res.status(401).json({ error: "Unauthorized" });
+    try {
+        const currentWorld = await prisma.world.findUnique({ where: { id: req.params.worldId } });
+        if (!currentWorld) return res.status(404).json({ error: "World not found." });
+        if (currentWorld.ownerId !== req.user.id || currentWorld.isDefault) {
+            return res.status(403).json({ error: "Only the home-world owner can change these settings." });
+        }
+
+        const { name, skyColor, everyoneCanEdit, friendsCanEdit, editorIds } = req.body || {};
+        if (typeof everyoneCanEdit !== "boolean" || typeof friendsCanEdit !== "boolean") {
+            return res.status(400).json({ error: "Choose valid build permissions." });
+        }
+        if (everyoneCanEdit && friendsCanEdit) {
+            return res.status(400).json({ error: "Everyone and friends permissions cannot both be enabled." });
+        }
+        if (typeof name !== "string" || name.trim().length < 5 || name.trim().length > 32) {
+            return res.status(400).json({ error: "World names must be 5 to 32 characters." });
+        }
+        const nextName = name.trim();
+        const nameKey = normalizeWorldName(nextName);
+        const nameConflict = await prisma.world.findUnique({ where: { nameKey } });
+        if (nameConflict && nameConflict.id !== currentWorld.id) {
+            return res.status(409).json({ error: "That world name is already in use." });
+        }
+        if (typeof skyColor !== "string" || !/^#[0-9a-f]{6}$/i.test(skyColor)) {
+            return res.status(400).json({ error: "Choose a valid sky color." });
+        }
+        if (!Array.isArray(editorIds) || editorIds.length > 100 || editorIds.some((id) => typeof id !== "string")) {
+            return res.status(400).json({ error: "Choose valid friend editors." });
+        }
+        const uniqueEditorIds = [...new Set(editorIds)].filter((id) => id !== req.user.id);
+        if (uniqueEditorIds.some((id) => !/^[a-f\d]{24}$/i.test(id))) {
+            return res.status(400).json({ error: "Choose valid friend editors." });
+        }
+        if (uniqueEditorIds.length) {
+            const friendships = await prisma.friendship.findMany({
+                where: { userId: req.user.id, friendId: { in: uniqueEditorIds } },
+                select: { friendId: true },
+            });
+            const allowed = new Set(friendships.map((friendship) => friendship.friendId));
+            if (uniqueEditorIds.some((id) => !allowed.has(id))) {
+                return res.status(400).json({ error: "Only friends can be added as editors." });
+            }
+        }
+
+        const updatedWorld = await prisma.world.update({
+            where: { id: currentWorld.id },
+            data: { name: nextName, nameKey, skyColor, everyoneCanEdit, friendsCanEdit, editorIds: uniqueEditorIds },
+        });
+        worldsById.set(updatedWorld.id, updatedWorld);
+
+        const room = worldRoom(updatedWorld.id);
+        io.to(room).emit("world:settings_updated", {
+            world: serializeWorld(updatedWorld, null),
+        });
+        for (const player of players.values()) {
+            if (player.worldId !== updatedWorld.id) continue;
+            player.baseCanBuild = await canEditWorldBase(updatedWorld, player.userId);
+            player.canBuild = await canPlayerBuild(updatedWorld, player.userId, player.position);
+            io.to(player.id).emit("world:build_access", { canBuild: player.canBuild });
+        }
+
+        res.json({ success: true, world: serializeWorld(updatedWorld, req.user.id) });
+    } catch (err) {
+        console.error("Failed to update world settings:", err);
+        if (err.code === "P2002") return res.status(409).json({ error: "That world name is already in use." });
+        res.status(500).json({ error: "Failed to update world settings." });
+    }
+});
 
 // Helper: retrieve friends for a user with privacy-filtered world and online presence
 async function getFriendsForUser(userId) {
@@ -112,7 +377,7 @@ async function getFriendsForUser(userId) {
             displayName: u.displayName,
             avatar: u.avatar || null,
             isOnline,
-            currentWorld: (isOnline && u.showWorldToFriends) ? CURRENT_WORLD_NAME : null,
+            currentWorld: (isOnline && u.showWorldToFriends) ? getOnlineWorldName(u.id) : null,
             lastActive: u.lastActive,
         };
     });
@@ -146,7 +411,7 @@ async function notifyFriendsOfPresence(userId) {
                     displayName: user.displayName,
                     avatar: user.avatar || null,
                     isOnline,
-                    currentWorld: (isOnline && user.showWorldToFriends) ? CURRENT_WORLD_NAME : null,
+                    currentWorld: (isOnline && user.showWorldToFriends) ? getOnlineWorldName(user.id) : null,
                     lastActive: user.lastActive,
                 };
                 for (const sId of socketSet) {
@@ -237,7 +502,7 @@ app.put("/api/profile", async (req, res) => {
                     if (updateData.displayName) {
                         p.name = updateData.displayName;
                     }
-                    io.emit("player_updated", {
+                    io.to(worldRoom(p.worldId)).emit("player_updated", {
                         playerId: sId,
                         userId: req.user.id,
                         name: p.name,
@@ -310,7 +575,9 @@ app.get("/api/players/:socketId", async (req, res) => {
             ...targetUser,
             isFriend: !!friendship,
             isOnline,
-            currentWorld: isOnline && friendship && targetUser.showWorldToFriends ? CURRENT_WORLD_NAME : null,
+            currentWorld: isOnline && friendship && targetUser.showWorldToFriends
+                ? worldsById.get(targetPlayer.worldId)?.name || null
+                : null,
         });
     } catch (err) {
         console.error("Failed to load player profile:", err);
@@ -414,8 +681,23 @@ const simulationInterval = setInterval(() => {
 
 const snapshotInterval = setInterval(() => {
     if (players.size === 0) return;
-    // Broadcast the positions of ALL players to everyone.
-    io.emit("movement_snapshot", createSnapshot(players.values()));
+    const playersByWorld = new Map();
+    for (const player of players.values()) {
+        const currentWorld = worldsById.get(player.worldId);
+        if (currentWorld) {
+            const canBuild = Boolean(player.baseCanBuild &&
+                isOutsideProtectedArea(currentWorld, player.position.x, player.position.z));
+            if (canBuild !== player.canBuild) {
+                player.canBuild = canBuild;
+                io.to(player.id).emit("world:build_access", { canBuild });
+            }
+        }
+        if (!playersByWorld.has(player.worldId)) playersByWorld.set(player.worldId, []);
+        playersByWorld.get(player.worldId).push(player);
+    }
+    for (const [worldId, worldPlayers] of playersByWorld) {
+        io.to(worldRoom(worldId)).emit("movement_snapshot", createSnapshot(worldPlayers));
+    }
 }, 1000 / WORLD_CONFIG.snapshotRate);
 
 // --------------------------------------------------
@@ -442,15 +724,48 @@ io.on("connection", async (socket) => {
         }
     }
 
-    // Create the in-memory player using saved DB position.
-    const player = createPlayer(socket.id, dbUser.displayName, {
-        x: dbUser.posX,
-        y: dbUser.posY,
-        z: dbUser.posZ,
+    await ensureHomeWorld(dbUser);
+    let activeWorld = dbUser.lastWorldId
+        ? await prisma.world.findUnique({ where: { id: dbUser.lastWorldId } })
+        : null;
+    // Older saved sessions did not record lastWorldId. Recover their most
+    // recently visited dimension from per-world position timestamps once.
+    if (!activeWorld) {
+        const latestWorldPosition = await prisma.worldPosition.findFirst({
+            where: { userId: dbUser.id },
+            orderBy: { updatedAt: "desc" },
+        });
+        if (latestWorldPosition) {
+            activeWorld = await prisma.world.findUnique({ where: { id: latestWorldPosition.worldId } });
+        }
+    }
+    activeWorld ||= defaultWorld;
+    worldsById.set(activeWorld.id, activeWorld);
+    await prisma.user.update({
+        where: { id: dbUser.id },
+        data: { lastWorldId: activeWorld.id },
     });
+    dbUser.lastWorldId = activeWorld.id;
+    await objectWorld.ensureWorldLoaded(activeWorld.id);
+    await objectWorld.ensureWorldAnchor(activeWorld);
+
+    let savedPosition = await prisma.worldPosition.findUnique({
+        where: { userId_worldId: { userId: dbUser.id, worldId: activeWorld.id } },
+    });
+    if (!savedPosition && dbUser.hasSpawned) {
+        savedPosition = { x: dbUser.posX, y: dbUser.posY, z: dbUser.posZ };
+        await saveWorldPosition(dbUser.id, activeWorld.id, savedPosition);
+    }
+    const spawnPosition = savedPosition || getWorldSpawnPosition(activeWorld);
+
+    const player = createPlayer(socket.id, dbUser.displayName, spawnPosition, activeWorld.id);
     player.userId = dbUser.id;
+    player.baseCanBuild = await canEditWorldBase(activeWorld, dbUser.id);
+    player.canBuild = Boolean(player.baseCanBuild &&
+        isOutsideProtectedArea(activeWorld, player.position.x, player.position.z));
 
     players.set(socket.id, player);
+    socket.join(worldRoom(activeWorld.id));
 
     // Track online user presence
     if (!onlineUsers.has(dbUser.id)) {
@@ -470,39 +785,40 @@ io.on("connection", async (socket) => {
     console.log(`${player.name} connected (userId: ${dbUser.id})`);
 
     // 1. Tell this client who they are + world config.
-    const initialRecent = (dbUser.recentBlocks && dbUser.recentBlocks.length > 0)
-        ? dbUser.recentBlocks
-        : blockCatalog.DEFAULT_RECENT_BLOCKS;
+    const initialRecentObjects = (dbUser.recentObjects && dbUser.recentObjects.length > 0)
+        ? dbUser.recentObjects
+        : objectCatalog.getPlaceableObjects().map((object) => object.id);
 
     socket.emit("welcome", {
         player: getPublicPlayerState(player),
         world: WORLD_CONFIG,
         physics: PHYSICS_CONFIG,
-        recentBlocks: initialRecent,
-        worldName: CURRENT_WORLD_NAME,
-        playerCount: players.size,
+        recentObjects: initialRecentObjects,
+        worldName: activeWorld.name,
+        playerCount: [...players.values()].filter((entry) => entry.worldId === activeWorld.id).length,
+        worldInfo: serializeWorld(activeWorld, dbUser.id, player.canBuild),
     });
 
-    // Broadcast world player count to everyone in the world
-    io.emit("world:info", {
-        worldName: CURRENT_WORLD_NAME,
-        playerCount: players.size,
+    const activeWorldPlayerCount = [...players.values()].filter((entry) => entry.worldId === activeWorld.id).length;
+    io.to(worldRoom(activeWorld.id)).emit("world:info", {
+        worldName: activeWorld.name,
+        playerCount: activeWorldPlayerCount,
     });
 
-    // 2. Send the full block world to this new client.
-    socket.emit("world_state", { blocks: world.getAllBlocks() });
+    // 2. Send the placed objects for this world.
+    socket.emit("world_state", { objects: objectWorld.getAllObjects(activeWorld.id) });
 
     // 3. Send the list of other players currently connected.
     const otherPlayers = [];
     for (const [id, p] of players) {
-        if (id !== socket.id) {
+        if (id !== socket.id && p.worldId === activeWorld.id) {
             otherPlayers.push(getPublicPlayerState(p));
         }
     }
     socket.emit("players_state", { players: otherPlayers });
 
     // 4. Tell all OTHER players that this person joined.
-    socket.broadcast.emit("player_joined", getPublicPlayerState(player));
+    socket.to(worldRoom(activeWorld.id)).emit("player_joined", getPublicPlayerState(player));
 
     // --------------------------------------------------
     // PLAYER RESPAWN (DEATH / VOID FALL)
@@ -512,9 +828,11 @@ io.on("connection", async (socket) => {
         const p = players.get(socket.id);
         if (!p) return;
 
-        p.physics.position.x = 0;
-        p.physics.position.y = WORLD_CONFIG.defaultY;
-        p.physics.position.z = 0;
+        const currentWorld = worldsById.get(p.worldId);
+        const spawnPosition = getWorldSpawnPosition(currentWorld);
+        p.physics.position.x = spawnPosition.x;
+        p.physics.position.y = spawnPosition.y;
+        p.physics.position.z = spawnPosition.z;
         p.physics.velocity.x = 0;
         p.physics.velocity.y = 0;
         p.physics.velocity.z = 0;
@@ -531,7 +849,7 @@ io.on("connection", async (socket) => {
             velocity: { x: 0, y: 0, z: 0 },
         });
 
-        console.log(`${p.name} respawned at (0, ${WORLD_CONFIG.defaultY}, 0)`);
+        console.log(`${p.name} respawned in ${currentWorld.name} at (${spawnPosition.x}, ${spawnPosition.y}, ${spawnPosition.z})`);
     });
 
     // --------------------------------------------------
@@ -551,105 +869,218 @@ io.on("connection", async (socket) => {
         }
     });
 
-    // --------------------------------------------------
-    // BLOCK: PLACE
-    // --------------------------------------------------
-
-    socket.on("block:place", async (data) => {
-        if (!data) return;
-
-        const { x, y, z, type } = data;
-
-        // Validate on the server — never trust the client.
-        if (!world.isValidBlockCoord(x, y, z)) {
-            socket.emit("request_rejected", {
-                action: "block:place",
-                reason: "Invalid block coordinates.",
-            });
-            return;
-        }
-
-        const blockType = type || "dirt";
-        const resolvedBlock = blockCatalog.getBlock(blockType);
-        if (!resolvedBlock || !world.isValidBlockType(blockType)) {
-            socket.emit("request_rejected", {
-                action: "block:place",
-                reason: "Invalid block type.",
-            });
-            return;
-        }
-
+    socket.on("world:check", async (data, acknowledge) => {
+        if (typeof acknowledge !== "function") return;
         try {
-            const newBlock = await world.placeBlock(x, y, z, resolvedBlock.id);
-            if (!newBlock) {
-                socket.emit("request_rejected", {
-                    action: "block:place",
-                    reason: "A block already exists there.",
+            const targetWorld = await findWorldTravelTarget(dbUser.id, data);
+            acknowledge(targetWorld
+                ? { exists: true, id: targetWorld.id, name: targetWorld.name }
+                : {
+                    exists: false,
+                    message: worldTravelMissingMessage(data),
                 });
-                return;
-            }
-
-            // Broadcast to ALL clients (including the sender, so their local
-            // prediction is confirmed by the server).
-            io.emit("block:placed", { x, y, z, type: resolvedBlock.id });
-            console.log(`${player.name} placed ${resolvedBlock.id} at (${x},${y},${z})`);
         } catch (err) {
-            console.error("block:place error:", err);
+            console.error("World existence check failed:", err);
+            acknowledge({ exists: false, message: "Couldn't check that world. Try again." });
         }
     });
 
-    // --------------------------------------------------
-    // PLAYER: UPDATE RECENT BLOCKS (Profile Persistence)
-    // --------------------------------------------------
-
-    socket.on("player:recent_blocks", async (data) => {
-        if (!data || !Array.isArray(data.recentBlocks)) return;
-
-        const validIds = data.recentBlocks
-            .filter((id) => blockCatalog.isValidBlockId(id))
-            .slice(0, 10);
-
+    socket.on("world:travel", async (data) => {
+        const p = players.get(socket.id);
+        if (!p) return;
         try {
+            const targetWorld = await findWorldTravelTarget(p.userId, data);
+            if (!targetWorld) {
+                socket.emit("request_rejected", {
+                    action: "world:travel",
+                    reason: worldTravelMissingMessage(data),
+                });
+                return;
+            }
+            worldsById.set(targetWorld.id, targetWorld);
+            await objectWorld.ensureWorldLoaded(targetWorld.id);
+            await objectWorld.ensureWorldAnchor(targetWorld);
+            if (targetWorld.id === p.worldId) {
+                socket.emit("world:travel_result", { success: true, message: `You're already in ${targetWorld.name}.` });
+                return;
+            }
+
+            const oldWorld = worldsById.get(p.worldId);
+            const oldRoom = worldRoom(p.worldId);
+            await saveWorldPosition(p.userId, p.worldId, p.position);
             await prisma.user.update({
-                where: { id: player.userId },
-                data: { recentBlocks: validIds },
+                where: { id: p.userId },
+                data: { posX: p.position.x, posY: p.position.y, posZ: p.position.z, hasSpawned: true },
             });
+            socket.leave(oldRoom);
+            socket.to(oldRoom).emit("player_left", { playerId: p.id, name: p.name });
+
+            let savedPosition = await prisma.worldPosition.findUnique({
+                where: { userId_worldId: { userId: p.userId, worldId: targetWorld.id } },
+            });
+            if (!savedPosition && targetWorld.isDefault && socket.request.user.hasSpawned) {
+                savedPosition = {
+                    x: socket.request.user.posX,
+                    y: socket.request.user.posY,
+                    z: socket.request.user.posZ,
+                };
+                await saveWorldPosition(p.userId, targetWorld.id, savedPosition);
+            }
+            const destination = savedPosition || getWorldSpawnPosition(targetWorld);
+            p.worldId = targetWorld.id;
+            p.physics.position.x = destination.x;
+            p.physics.position.y = destination.y;
+            p.physics.position.z = destination.z;
+            p.physics.velocity.x = 0;
+            p.physics.velocity.y = 0;
+            p.physics.velocity.z = 0;
+            p.physics.grounded = false;
+            p.physics.lastGroundedTime = -Infinity;
+            p.physics.jumpBufferTime = -Infinity;
+            p.physics.jumpWasPressed = false;
+            p.accumulator = 0;
+            p.simTime = 0;
+            resetPlayerMovementInput(p);
+            socket.join(worldRoom(targetWorld.id));
+            await prisma.user.update({
+                where: { id: p.userId },
+                data: {
+                    lastWorldId: targetWorld.id,
+                    previousWorldId: oldWorld.id,
+                    posX: destination.x,
+                    posY: destination.y,
+                    posZ: destination.z,
+                    hasSpawned: true,
+                },
+            });
+            socket.request.user.lastWorldId = targetWorld.id;
+
+            p.baseCanBuild = await canEditWorldBase(targetWorld, p.userId);
+            p.canBuild = Boolean(p.baseCanBuild &&
+                isOutsideProtectedArea(targetWorld, p.position.x, p.position.z));
+            const destinationPlayers = [...players.values()].filter((other) => other.worldId === targetWorld.id);
+            socket.emit("world:entered", {
+                worldInfo: serializeWorld(targetWorld, p.userId, p.canBuild),
+                worldName: targetWorld.name,
+                playerCount: destinationPlayers.length,
+                position: destination,
+            });
+            socket.emit("world_state", { objects: objectWorld.getAllObjects(targetWorld.id), replace: true });
+            socket.emit("players_state", {
+                players: destinationPlayers.filter((other) => other.id !== p.id).map(getPublicPlayerState),
+            });
+            socket.to(worldRoom(targetWorld.id)).emit("player_joined", getPublicPlayerState(p));
+            io.to(worldRoom(targetWorld.id)).emit("world:info", {
+                worldName: targetWorld.name,
+                playerCount: destinationPlayers.length,
+            });
+            if (oldWorld) {
+                const oldCount = [...players.values()].filter((other) => other.worldId === oldWorld.id).length;
+                io.to(oldRoom).emit("world:info", { worldName: oldWorld.name, playerCount: oldCount });
+            }
+            notifyFriendsOfPresence(p.userId);
+            socket.emit("world:travel_result", { success: true, message: `Entered ${targetWorld.name}.` });
+            console.log(`${p.name} travelled to ${targetWorld.name}`);
         } catch (err) {
-            console.error(`Failed to update recent blocks for ${player.name}:`, err);
+            console.error("World travel failed:", err);
+            socket.emit("request_rejected", { action: "world:travel", reason: "Couldn't enter that world." });
         }
     });
 
     // --------------------------------------------------
-    // BLOCK: REMOVE
+    // OBJECTS: AUTHORITATIVE PLACEMENT AND REMOVAL
     // --------------------------------------------------
 
-    socket.on("block:remove", async (data) => {
+    socket.on("player:recent_objects", async (data) => {
+        if (!data || !Array.isArray(data.recentObjects)) return;
+        const validIds = data.recentObjects.filter((id) => {
+            const definition = objectCatalog.getObject(id);
+            return definition && definition.buildable !== false;
+        }).slice(0, 10);
+        try {
+            await prisma.user.update({ where: { id: player.userId }, data: { recentObjects: validIds } });
+        } catch (err) {
+            console.error(`Failed to update recent objects for ${player.name}:`, err);
+        }
+    });
+
+    socket.on("object:place", async (data) => {
         if (!data) return;
-
-        const { x, y, z } = data;
-
-        if (!world.isValidBlockCoord(x, y, z)) {
-            socket.emit("request_rejected", {
-                action: "block:remove",
-                reason: "Invalid block coordinates.",
-            });
+        const { x, y, z, type, requestId } = data;
+        const currentWorld = worldsById.get(player.worldId);
+        const reject = (reason) => socket.emit("request_rejected", { action: "object:place", reason, x, y, z, requestId });
+        if (!currentWorld || !await canEditWorldBase(currentWorld, player.userId) ||
+            !isOutsideProtectedArea(currentWorld, player.position.x, player.position.z)) {
+            reject("You can't build there");
             return;
         }
-
+        const definition = objectCatalog.getObject(type);
+        if (!definition || definition.buildable === false || !objectWorld.isValidGridPosition(x, y, z)) {
+            reject("Invalid object placement.");
+            return;
+        }
+        const worldX = x * objectWorld.CELL_SIZE;
+        const worldY = y * objectWorld.CELL_SIZE;
+        const worldZ = z * objectWorld.CELL_SIZE;
+        if (!isWithinBuildReach(player, worldX, worldY, worldZ)) {
+            reject("That object is too far away.");
+            return;
+        }
+        if (!isObjectOutsideProtectedArea(currentWorld, type, x, z)) {
+            reject("You can't build there");
+            return;
+        }
         try {
-            const removed = await world.removeBlock(x, y, z);
-            if (!removed) {
-                socket.emit("request_rejected", {
-                    action: "block:remove",
-                    reason: "No block found at that position.",
-                });
+            const placed = await objectWorld.placeObject(currentWorld.id, type, x, y, z);
+            if (!placed) {
+                reject("That object overlaps something else.");
                 return;
             }
-
-            io.emit("block:removed", { x, y, z });
-            console.log(`${player.name} removed block at (${x},${y},${z})`);
+            io.to(worldRoom(currentWorld.id)).emit("object:placed", { ...placed, requestId });
+            console.log(`${player.name} placed ${type} at grid (${x},${y},${z})`);
         } catch (err) {
-            console.error("block:remove error:", err);
+            console.error("object:place error:", err);
+            reject("Couldn't place that object.");
+        }
+    });
+
+    socket.on("object:remove", async (data) => {
+        if (!data || !objectWorld.isValidGridPosition(data.x, data.y, data.z)) return;
+        const currentWorld = worldsById.get(player.worldId);
+        const object = objectWorld.getObjectAtCell(player.worldId, data.x, data.y, data.z);
+        const reject = (reason) => socket.emit("request_rejected", { action: "object:remove", reason, requestId: data.requestId });
+        if (!object) {
+            reject("No object found there.");
+            return;
+        }
+        if (object.type === objectWorld.ANCHOR_TYPE) {
+            reject("The world anchor can't be removed.");
+            return;
+        }
+        if (!currentWorld || !await canEditWorldBase(currentWorld, player.userId) ||
+            !isOutsideProtectedArea(currentWorld, player.position.x, player.position.z) ||
+            !isObjectOutsideProtectedArea(currentWorld, object.type, object.gridX, object.gridZ)) {
+            reject("You can't build there");
+            return;
+        }
+        if (!isWithinBuildReach(player,
+            data.x * objectWorld.CELL_SIZE,
+            data.y * objectWorld.CELL_SIZE,
+            data.z * objectWorld.CELL_SIZE)) {
+            reject("That object is too far away.");
+            return;
+        }
+        try {
+            const removed = await objectWorld.removeObject(currentWorld.id, object.id);
+            if (!removed) {
+                reject("That object is no longer there.");
+                return;
+            }
+            io.to(worldRoom(currentWorld.id)).emit("object:removed", { objectId: removed.id, requestId: data.requestId });
+            console.log(`${player.name} removed ${removed.type} at grid (${removed.gridX},${removed.gridY},${removed.gridZ})`);
+        } catch (err) {
+            console.error("object:remove error:", err);
+            reject("Couldn't remove that object.");
         }
     });
 
@@ -671,10 +1102,10 @@ io.on("connection", async (socket) => {
         };
 
         // Broadcast to everyone (including sender).
-        io.emit("chat:message", chatPayload);
+        io.to(worldRoom(player.worldId)).emit("chat:message", chatPayload);
 
         // Clear any typing indicator for this player.
-        socket.broadcast.emit("chat:typing", { playerId: player.id, text: "" });
+        socket.to(worldRoom(player.worldId)).emit("chat:typing", { playerId: player.id, text: "" });
 
         console.log(`[Chat] ${player.name}: ${message}`);
     });
@@ -683,7 +1114,7 @@ io.on("connection", async (socket) => {
     socket.on("chat:typing", (data) => {
         if (!data || typeof data.text !== "string") return;
         const text = data.text.slice(0, 100); // cap at max length
-        socket.broadcast.emit("chat:typing", {
+        socket.to(worldRoom(player.worldId)).emit("chat:typing", {
             playerId: player.id,
             text,
         });
@@ -706,7 +1137,7 @@ io.on("connection", async (socket) => {
             const ping = {
                 fromId: sender.id,
                 fromName: sender.displayName,
-                fromWorld: sender.showWorldToFriends ? CURRENT_WORLD_NAME : null,
+                fromWorld: sender.showWorldToFriends ? getOnlineWorldName(sender.id) : null,
                 showFriendButton: !existingFriendship,
             };
             for (const sId of friendSockets) {
@@ -744,31 +1175,39 @@ io.on("connection", async (socket) => {
             }
         }
 
+        const disconnectedWorldId = p.worldId;
+        const disconnectedWorld = worldsById.get(disconnectedWorldId);
+
         // Remove the player from live state before doing database work. A slow
         // MongoDB write must not leave a disconnected player visible or counted.
         players.delete(socket.id);
 
         // Broadcast updated world player count
-        io.emit("world:info", {
-            worldName: CURRENT_WORLD_NAME,
-            playerCount: players.size,
+        io.to(worldRoom(disconnectedWorldId)).emit("world:info", {
+            worldName: disconnectedWorld?.name || DEFAULT_WORLD_NAME,
+            playerCount: [...players.values()].filter((entry) => entry.worldId === disconnectedWorldId).length,
         });
 
         // Tell all other clients this player left.
-        socket.broadcast.emit("player_left", { playerId: socket.id, name: p.name });
+        socket.to(worldRoom(disconnectedWorldId)).emit("player_left", { playerId: socket.id, name: p.name });
 
         console.log(`${p.name} disconnected. Reason: ${reason}`);
 
         // A replaced socket must not overwrite the position of the new session.
         if (!socket.data.sessionReplaced) {
-            prisma.user.update({
-                where: { id: p.userId },
-                data: {
-                    posX: p.position.x,
-                    posY: p.position.y,
-                    posZ: p.position.z,
-                },
-            }).catch((err) => console.error(`Failed to save position for ${p.name}:`, err));
+            Promise.all([
+                prisma.user.update({
+                    where: { id: p.userId },
+                    data: {
+                        lastWorldId: disconnectedWorldId,
+                        posX: p.position.x,
+                        posY: p.position.y,
+                        posZ: p.position.z,
+                        hasSpawned: true,
+                    },
+                }),
+                saveWorldPosition(p.userId, disconnectedWorldId, p.position),
+            ]).catch((err) => console.error(`Failed to save position for ${p.name}:`, err));
         }
     });
 });
@@ -778,11 +1217,20 @@ io.on("connection", async (socket) => {
 // --------------------------------------------------
 
 async function start() {
-    // Load the block world from MongoDB (or seed it if empty).
-    await world.loadWorld();
+    // Prepare the shared world and load its persistent object grid.
+    await ensureDefaultWorld();
+    // Keep every existing home-world anchor aligned with the current grid-unit
+    // footprint before clients can join or travel there.
+    const existingWorlds = await prisma.world.findMany();
+    for (const worldRecord of existingWorlds) {
+        worldsById.set(worldRecord.id, worldRecord);
+        await objectWorld.ensureWorldLoaded(worldRecord.id);
+        await objectWorld.ensureWorldAnchor(worldRecord);
+    }
+    await prisma.user.updateMany({ where: { hasSpawned: null }, data: { hasSpawned: true } });
 
-    // Wire the collision function so the physics engine can query blocks.
-    setWorldCollisionFn(world.isSolidAt);
+    // Use object-specific collision shapes for server-authoritative movement.
+    setWorldCollisionFn((worldId) => objectWorld.getCollisionSource(worldId));
 
     httpServer.listen(PORT, () => {
         console.log(`Somewhere server running → http://localhost:${PORT}`);

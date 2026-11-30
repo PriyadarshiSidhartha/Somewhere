@@ -24,9 +24,14 @@ model User {
   posX               Float    @default(0)
   posY               Float    @default(2.5) // Eye height above the ground
   posZ               Float    @default(0)
+  homeWorldId        String?  @db.ObjectId
+  lastWorldId        String?  @db.ObjectId
+  previousWorldId    String?  @db.ObjectId
+  hasSpawned         Boolean? @default(false)
   showWorldToFriends Boolean? @default(false) // Privacy setting: default OFF
   lastActive         DateTime? @default(now())
   recentBlocks       String[] @default([])
+  recentObjects      String[] @default([])
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 }
@@ -51,9 +56,73 @@ model Friendship {
 // x, y, z are integer grid coordinates.
 // type is the block material (e.g. "dirt", "grass", "stone", "wood", "sand").
 model Block {
-  id   String @id @default(auto()) @map("_id") @db.ObjectId
-  x    Int
-  y    Int
-  z    Int
-  type String @default("dirt")
+  id      String  @id @default(auto()) @map("_id") @db.ObjectId
+  worldId String? @db.ObjectId
+  x       Int
+  y       Int
+  z       Int
+  type    String  @default("dirt")
+
+  @@index([worldId])
+  @@unique([worldId, x, y, z])
+}
+
+// A placed scene object. Its shape occupies multiple discrete 0.5-unit cells.
+model WorldObject {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  worldId   String   @db.ObjectId
+  type      String
+  gridX     Int
+  gridY     Int
+  gridZ     Int
+  createdAt DateTime @default(now())
+
+  @@index([worldId])
+}
+
+// One row per occupied cell. The compound unique index prevents overlapping
+// placements even if two place requests reach the database at nearly once.
+model WorldObjectCell {
+  id       String @id @default(auto()) @map("_id") @db.ObjectId
+  worldId  String @db.ObjectId
+  objectId String @db.ObjectId
+  x        Int
+  y        Int
+  z        Int
+
+  @@unique([worldId, x, y, z])
+  @@index([objectId])
+}
+
+// One persistent dimension. Home-world ownership and editor IDs are enforced
+// by server handlers; string arrays keep this MongoDB model straightforward.
+model World {
+  id               String   @id @default(auto()) @map("_id") @db.ObjectId
+  slug             String   @unique
+  name             String
+  nameKey          String   @unique
+  ownerId          String?  @db.ObjectId
+  isDefault        Boolean  @default(false)
+  centerX          Int      @default(0)
+  centerY          Int      @default(0)
+  centerZ          Int      @default(0)
+  protectedRadius Float    @default(0)
+  everyoneCanEdit Boolean  @default(false)
+  friendsCanEdit  Boolean  @default(false)
+  editorIds        String[] @default([]) @db.ObjectId
+  skyColor         String   @default("#87ceeb")
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+}
+
+model WorldPosition {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @db.ObjectId
+  worldId   String   @db.ObjectId
+  x         Float
+  y         Float
+  z         Float
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, worldId])
 }

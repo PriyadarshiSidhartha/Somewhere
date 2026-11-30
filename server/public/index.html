@@ -183,7 +183,16 @@
             font-weight: 700;
             color: #ffffff;
             line-height: 1.2;
+            border: 0;
+            padding: 0;
+            background: transparent;
+            font-family: inherit;
+            text-align: left;
+            cursor: pointer;
         }
+
+        .world-title:hover:not(:disabled) { color: #e5efff; }
+        .world-title:disabled { cursor: default; }
 
         .world-players {
             font-size: 0.74rem;
@@ -779,12 +788,110 @@
         .player-profile-action:disabled { opacity: 0.65; cursor: default; }
         #player-friend-button.remove-mode { border-color: rgba(248, 113, 113, 0.4); color: #fecaca; }
 
-        /* ---- VERTICAL BLOCK DISCOVERY & SELECTION PANEL ---- */
+        #world-settings-overlay {
+            position: absolute;
+            inset: 0;
+            z-index: 130;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+            background: rgba(0, 0, 0, 0.42);
+            opacity: 0;
+            visibility: hidden;
+            transition: opacity 0.2s ease, visibility 0s linear 0.2s;
+        }
+
+        #world-settings-overlay.visible {
+            opacity: 1;
+            visibility: visible;
+            transition-delay: 0s;
+        }
+
+        #world-settings-panel {
+            width: min(440px, 100%);
+            max-height: min(82vh, 720px);
+            overflow-y: auto;
+            padding: 20px;
+            border-radius: 12px;
+            color: #f3f4f6;
+            background: rgba(22, 22, 26, 0.9);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            box-shadow: 0 18px 60px rgba(0, 0, 0, 0.5);
+            transform: translateY(8px) scale(0.98);
+            transition: transform 0.2s ease;
+        }
+
+        #world-settings-overlay.visible #world-settings-panel { transform: translateY(0) scale(1); }
+
+        .world-settings-header, .world-settings-footer, .world-editor-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+        }
+
+        .world-settings-header { margin-bottom: 6px; }
+        .world-settings-header h2 { font-size: 1.1rem; }
+        #world-settings-close { border: 0; background: none; color: #d1d5db; font-size: 1.5rem; cursor: pointer; }
+        #world-settings-note { color: #aeb8c4; font-size: 0.75rem; margin-bottom: 16px; }
+
+        .world-setting-field {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            margin: 12px 0;
+            font-size: 0.76rem;
+            color: #d1d5db;
+        }
+
+        .world-setting-field input[type="text"], .world-editor-row select {
+            min-width: 0;
+            width: 100%;
+            padding: 8px 10px;
+            color: #fff;
+            background: rgba(0, 0, 0, 0.32);
+            border: 1px solid rgba(255, 255, 255, 0.18);
+            border-radius: 6px;
+            font: inherit;
+        }
+
+        .world-setting-field input[type="color"] { width: 52px; height: 32px; padding: 2px; border-radius: 6px; }
+        .world-setting-toggle { display: flex; align-items: center; gap: 8px; margin: 10px 0; font-size: 0.78rem; }
+        #world-editors-section { margin-top: 14px; padding: 12px; border-radius: 8px; background: rgba(255,255,255,0.05); }
+        #world-editor-list { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+        .world-editor-item { display: flex; align-items: center; justify-content: space-between; font-size: 0.75rem; }
+        .world-editor-item button { border: 0; background: transparent; color: #fca5a5; cursor: pointer; font: inherit; }
+        .world-settings-footer { justify-content: flex-end; margin-top: 16px; }
+        #world-settings-error { min-height: 1em; margin-top: 8px; color: #fca5a5; font-size: 0.72rem; }
+
+        /* ---- VERTICAL OBJECT DISCOVERY & SELECTION PANEL ---- */
         #block-panel {
             padding: 8px;
             display: flex;
             flex-direction: column;
             gap: 6px;
+            max-height: 0;
+            padding-top: 0;
+            padding-bottom: 0;
+            opacity: 0;
+            visibility: hidden;
+            overflow: hidden;
+            transform: translateY(12px);
+            transition: max-height 0.38s ease, padding 0.38s ease, opacity 0.32s ease,
+                transform 0.38s ease, visibility 0s linear 0.38s;
+        }
+
+        .build-mode #block-panel {
+            max-height: calc(100vh - 48px);
+            padding-top: 8px;
+            padding-bottom: 8px;
+            opacity: 1;
+            visibility: visible;
+            transform: translateY(0);
+            transition-delay: 0s;
         }
 
         #block-search-bar {
@@ -903,22 +1010,35 @@
             left: 0;
             width: 100%;
             height: 110px;
-            background: linear-gradient(to top, rgba(255, 255, 255, 0.28) 0%, rgba(255, 255, 255, 0.12) 40%, rgba(255, 255, 255, 0) 100%);
+            background: none;
             pointer-events: none;
             opacity: 0;
             transition: opacity 0.25s ease-in-out;
             z-index: 5; /* Under HUD (left-ui is z-index 25, chat-hint is z-index 10) but above game canvas */
         }
 
+        #chat-gradient-overlay::before {
+            content: '';
+            position: absolute;
+            inset: 0;
+            transition: opacity 0.24s ease-in-out;
+            background: linear-gradient(to top, rgba(255, 255, 255, 0.28) 0%, rgba(255, 255, 255, 0.12) 40%, rgba(255, 255, 255, 0) 100%);
+            opacity: 1;
+        }
+
         #chat-gradient-overlay.visible {
             opacity: 1;
         }
 
-        /* Chat hint */
-        #chat-hint {
+        #chat-gradient-overlay.private::before {
+            opacity: 0.5;
+        }
+
+        /* Bottom HUD hints */
+        #chat-hint,
+        #build-hint {
             position: absolute;
             bottom: 24px;
-            right: 16px;
             color: rgba(255, 255, 255, 0.85);
             font-size: 0.8rem;
             font-weight: 600;
@@ -927,6 +1047,20 @@
             user-select: none;
             z-index: 10;
             transition: color 0.2s ease, font-size 0.2s ease, letter-spacing 0.2s ease;
+        }
+
+        #chat-hint {
+            right: 16px;
+        }
+
+        #build-hint {
+            left: 17px;
+            transition: color 0.2s ease, font-size 0.2s ease, letter-spacing 0.2s ease,
+                bottom 0.38s ease;
+        }
+
+        .build-mode #build-hint {
+            bottom: calc(24px + var(--block-panel-height, 0px) + 14px);
         }
 
         #chat-hint.in-chat {
@@ -1027,7 +1161,7 @@
             <div id="info-panel" class="left-panel">
                 <!-- 1. World Information -->
                 <div id="world-section">
-                    <div class="world-title" id="hud-world-name">Somewhere</div>
+                    <button class="world-title" id="hud-world-name" type="button" aria-label="Open world settings">Somewhere</button>
                     <div class="world-players" id="hud-players">Players: 1</div>
                 </div>
 
@@ -1108,10 +1242,10 @@
                 </div>
             </div>
 
-            <!-- Bottom Block Selection Panel -->
+            <!-- Bottom Object Selection Panel -->
             <div id="block-panel" class="left-panel">
                 <div id="block-search-bar">
-                    <input type="text" id="block-search-input" placeholder="Search blocks... [Tab]" autocomplete="off"
+                    <input type="text" id="block-search-input" placeholder="Search objects... [Tab]" autocomplete="off"
                         spellcheck="false" maxlength="30">
                     <span id="block-search-badge">Tab</span>
                 </div>
@@ -1119,6 +1253,37 @@
                     <!-- 10 dynamic slots rendered by JS -->
                 </div>
             </div>
+        </div>
+
+        <div id="world-settings-overlay" aria-hidden="true">
+            <section id="world-settings-panel" role="dialog" aria-modal="true" aria-labelledby="world-settings-title">
+                <div class="world-settings-header">
+                    <h2 id="world-settings-title">World settings</h2>
+                    <button id="world-settings-close" type="button" aria-label="Close world settings">×</button>
+                </div>
+                <p id="world-settings-note"></p>
+                <label class="world-setting-field">World name
+                    <input id="world-name-input" type="text" minlength="5" maxlength="32" autocomplete="off" />
+                </label>
+                <label class="world-setting-field">Sky color
+                    <input id="world-sky-color" type="color" value="#87ceeb" />
+                </label>
+                <label class="world-setting-toggle"><input id="world-everyone-edit" type="checkbox" /> Everyone can build</label>
+                <label class="world-setting-toggle"><input id="world-friends-edit" type="checkbox" /> Friends can build</label>
+                <div id="world-editors-section">
+                    <div class="expanded-label">EDITORS</div>
+                    <div id="world-editor-list"></div>
+                    <div class="world-editor-row">
+                        <select id="world-editor-select" aria-label="Choose a friend to add as an editor"></select>
+                        <button id="world-editor-add" class="btn-secondary btn-sm" type="button">Add</button>
+                    </div>
+                </div>
+                <div id="world-settings-error" role="status"></div>
+                <div class="world-settings-footer">
+                    <button id="world-settings-cancel" class="btn-secondary btn-sm" type="button">Close</button>
+                    <button id="world-settings-save" class="btn-primary btn-sm" type="button">Save</button>
+                </div>
+            </section>
         </div>
 
         <!-- Stacked toast and friend-ping notifications -->
@@ -1139,6 +1304,7 @@
 
         <!-- Chat hint -->
         <div id="chat-hint">Press Enter to chat</div>
+        <div id="build-hint">Press B to build</div>
     </div>
 
     <!-- Socket.IO client library (served by our server) -->
@@ -1159,6 +1325,11 @@
 
     <script type="module">
         import * as THREE from 'three';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { OutlinePass } from 'three/addons/postprocessing/OutlinePass.js';
+        import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
+        import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
         // ================================================================
         // ⚙️  CONFIGURATION — Adjust these values to tweak behaviour
@@ -1166,12 +1337,12 @@
 
         // --- Camera (Third-Person Pivot-Orbit) ---
         const CAMERA_FOV = 50;              // Field of view (degrees)
-        const CAMERA_PIVOT_HEIGHT = 1.5;   // Pivot point height above player feet (upper-chest level)
+        const CAMERA_PIVOT_HEIGHT = 1.7;   // Pivot point height above player feet (upper-chest level)
         const CAMERA_ARM_LENGTH = 4.25;      // Distance from pivot to camera (orbit radius)
-        const CAMERA_SHOULDER_OFFSET = 1.25; // Horizontal offset to the right (over-the-shoulder)
+        const CAMERA_SHOULDER_OFFSET = 1; // Horizontal offset to the right (over-the-shoulder)
         const CAMERA_PITCH_MIN = -1.0;      // Max look-down (radians, ~-57°)
-        const CAMERA_PITCH_MAX = 0.8;       // Max look-up (radians, ~46°)
-        const CAMERA_MIN_HEIGHT = 0.3;      // Minimum camera height above ground (avoid going underground)
+        const CAMERA_PITCH_MAX = 0.9;       // Max look-up (radians, ~46°)
+        const CAMERA_MIN_HEIGHT = 0.15;      // Minimum camera height above ground (avoid going underground)
         const CAMERA_COLLISION_RADIUS = 0.22; // Camera clearance around the lens to keep it out of block corners.
         const CAMERA_COLLISION_STEP = 0.08;   // Sweep spacing along the camera boom.
         const CAMERA_COLLISION_MARGIN = 0.12; // Extra pull-in after the first obstruction.
@@ -1207,7 +1378,7 @@
             : Promise.resolve();
         const CHAT_LINE_HEIGHT = 1.3;  // Line height multiplier (× font size)
         const CHAT_WRAP_WIDTH = 764;  // Max canvas width for word-wrap (px)
-        const CHAT_OUTLINE_WIDTH = 6;    // Text outline stroke width (px)
+        const CHAT_OUTLINE_WIDTH = 4;    // Shared outline width for regular and slash-prefixed chat.
         const CHAT_FLOAT_SPEED = 0.3;  // Released text float-up speed (units/s)
         const CHAT_FADE_DURATION = 4.0;  // Seconds before fully faded
         const CHAT_FADE_START = 0.4;  // Fraction of duration before fading begins
@@ -1376,9 +1547,9 @@
         let currentUser = null;
 
         try {
-            const [meRes, blocksRes] = await Promise.all([
+            const [meRes, objectsRes] = await Promise.all([
                 fetch('/api/me').catch((e) => ({ ok: false, error: e })),
-                fetch('/api/blocks').catch((e) => ({ ok: false, error: e })),
+                fetch('/api/objects').catch((e) => ({ ok: false, error: e })),
             ]);
 
             let meData = { loggedIn: false };
@@ -1386,13 +1557,13 @@
                 meData = await meRes.json().catch(() => ({ loggedIn: false }));
             }
 
-            let blocksData = { blocks: [], defaultRecent: [] };
-            if (blocksRes.ok) {
-                blocksData = await blocksRes.json().catch(() => ({ blocks: [], defaultRecent: [] }));
+            let objectsData = { objects: [], defaultRecent: [] };
+            if (objectsRes.ok) {
+                objectsData = await objectsRes.json().catch(() => ({ objects: [], defaultRecent: [] }));
             }
 
-            const blockCatalog = blocksData.blocks || [];
-            const defaultRecent = blocksData.defaultRecent || [];
+            const blockCatalog = objectsData.objects || [];
+            const defaultRecent = objectsData.defaultRecent || [];
 
             if (!meData.loggedIn) {
                 // Case A: User is NOT authenticated
@@ -1473,10 +1644,199 @@
             renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
             const scene = new THREE.Scene();
+            // Labels and chat render after the remove-mode outline.
+            const textOverlayScene = new THREE.Scene();
             scene.background = new THREE.Color(0x87ceeb); // sky blue
             scene.fog = new THREE.Fog(0x87ceeb, 30, 60);
 
             const camera = new THREE.PerspectiveCamera(CAMERA_FOV, window.innerWidth / window.innerHeight, 0.1, 100);
+            const composer = new EffectComposer(renderer);
+            composer.setPixelRatio(renderer.getPixelRatio());
+            composer.setSize(window.innerWidth, window.innerHeight);
+            composer.addPass(new RenderPass(scene, camera));
+            const CONTOUR_SETTINGS = window.CONTOUR_SETTINGS = {
+                normalThreshold: [0.25, 0.55],
+                depthThreshold: [0.035, 0.12],
+                opacity: 0.86,
+                width: 1.25,
+            };
+
+            class SceneContourPass extends Pass {
+                constructor(targetScene, targetCamera) {
+                    super();
+                    this.scene = targetScene;
+                    this.camera = targetCamera;
+                    this.needsSwap = true;
+                    this.normalTarget = new THREE.WebGLRenderTarget(1, 1, {
+                        minFilter: THREE.NearestFilter,
+                        magFilter: THREE.NearestFilter,
+                        format: THREE.RGBAFormat,
+                        type: THREE.UnsignedByteType,
+                    });
+                    this.normalTarget.depthTexture = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
+                    this.normalTarget.depthTexture.format = THREE.DepthFormat;
+                    this.normalMaterial = new THREE.ShaderMaterial({
+                        side: THREE.DoubleSide,
+                        vertexShader: `
+                            varying vec3 vViewNormal;
+                            void main() {
+                                vViewNormal = normalize(normalMatrix * normal);
+                                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                            }
+                        `,
+                        fragmentShader: `
+                            varying vec3 vViewNormal;
+                            void main() {
+                                vec3 n = normalize(vViewNormal);
+                                if (!gl_FrontFacing) n = -n;
+                                gl_FragColor = vec4(n * 0.5 + 0.5, 1.0);
+                            }
+                        `,
+                    });
+                    this.contourMaterial = new THREE.ShaderMaterial({
+                        uniforms: {
+                            tDiffuse: { value: null },
+                            tNormal: { value: this.normalTarget.texture },
+                            tDepth: { value: this.normalTarget.depthTexture },
+                            uResolution: { value: new THREE.Vector2(1, 1) },
+                            uNearFar: { value: new THREE.Vector2(targetCamera.near, targetCamera.far) },
+                            uNormalThreshold: { value: new THREE.Vector2(...CONTOUR_SETTINGS.normalThreshold) },
+                            uDepthThreshold: { value: new THREE.Vector2(...CONTOUR_SETTINGS.depthThreshold) },
+                            uContourOpacity: { value: CONTOUR_SETTINGS.opacity },
+                            uContourWidth: { value: CONTOUR_SETTINGS.width },
+                        },
+                        vertexShader: `
+                            varying vec2 vUv;
+                            void main() {
+                                vUv = uv;
+                                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                            }
+                        `,
+                        fragmentShader: `
+                            uniform sampler2D tDiffuse;
+                            uniform sampler2D tNormal;
+                            uniform sampler2D tDepth;
+                            uniform vec2 uResolution;
+                            uniform vec2 uNearFar;
+                            uniform vec2 uNormalThreshold;
+                            uniform vec2 uDepthThreshold;
+                            uniform float uContourOpacity;
+                            uniform float uContourWidth;
+                            varying vec2 vUv;
+
+                            float linearDepth(float depth) {
+                                float z = depth * 2.0 - 1.0;
+                                return (2.0 * uNearFar.x * uNearFar.y) /
+                                    (uNearFar.y + uNearFar.x - z * (uNearFar.y - uNearFar.x));
+                            }
+
+                            void main() {
+                                vec3 centerNormal = normalize(texture2D(tNormal, vUv).xyz * 2.0 - 1.0);
+                                float centerDepth = linearDepth(texture2D(tDepth, vUv).x);
+                                float normalEdge = 0.0;
+                                float depthEdge = 0.0;
+                                vec2 texel = uContourWidth / uResolution;
+
+                                for (int y = -1; y <= 1; y++) {
+                                    for (int x = -1; x <= 1; x++) {
+                                        if (x == 0 && y == 0) continue;
+                                        vec2 sampleUv = vUv + vec2(float(x), float(y)) * texel;
+                                        vec3 sampleNormal = normalize(texture2D(tNormal, sampleUv).xyz * 2.0 - 1.0);
+                                        float sampleDepth = linearDepth(texture2D(tDepth, sampleUv).x);
+                                        normalEdge = max(normalEdge, 1.0 - dot(centerNormal, sampleNormal));
+                                        float relativeDepth = abs(centerDepth - sampleDepth) / max(min(centerDepth, sampleDepth), 0.1);
+                                        depthEdge = max(depthEdge, relativeDepth);
+                                    }
+                                }
+
+                                float contour = max(
+                                    smoothstep(uNormalThreshold.x, uNormalThreshold.y, normalEdge),
+                                    smoothstep(uDepthThreshold.x, uDepthThreshold.y, depthEdge)
+                                );
+                                vec4 color = texture2D(tDiffuse, vUv);
+                                color.rgb = mix(color.rgb, vec3(0.012), contour * uContourOpacity);
+                                gl_FragColor = color;
+                            }
+                        `,
+                    });
+                    this.fsQuad = new FullScreenQuad(this.contourMaterial);
+                }
+
+                setSize(width, height) {
+                    this.normalTarget.setSize(width, height);
+                    this.contourMaterial.uniforms.uResolution.value.set(width, height);
+                }
+
+                render(renderingRenderer, writeBuffer, readBuffer) {
+                    const previousOverride = this.scene.overrideMaterial;
+                    const previousBackground = this.scene.background;
+                    const previousClearColor = renderingRenderer.getClearColor(new THREE.Color()).clone();
+                    const previousClearAlpha = renderingRenderer.getClearAlpha();
+                    const hiddenContourHelpers = [];
+                    this.scene.traverse((object) => {
+                        const materials = Array.isArray(object.material) ? object.material : [object.material];
+                        const hasOnlyNonSolidMaterials = materials.length > 0 && materials.every((material) =>
+                            material && (material.visible === false || material.colorWrite === false ||
+                                material.opacity <= 0.02 || (material.transparent && material.opacity < 0.98))
+                        );
+                        if (object.visible && (object.isSprite || hasOnlyNonSolidMaterials)) {
+                            hiddenContourHelpers.push(object);
+                            object.visible = false;
+                        }
+                        if (object.visible && object.userData.excludeFromContours) {
+                            hiddenContourHelpers.push(object);
+                            object.visible = false;
+                        }
+                    });
+
+                    try {
+                        this.scene.overrideMaterial = this.normalMaterial;
+                        this.scene.background = null;
+                        renderingRenderer.setClearColor(0x000000, 1);
+                        renderingRenderer.setRenderTarget(this.normalTarget);
+                        renderingRenderer.clear(true, true, true);
+                        renderingRenderer.render(this.scene, this.camera);
+                    } finally {
+                        this.scene.overrideMaterial = previousOverride;
+                        this.scene.background = previousBackground;
+                        renderingRenderer.setClearColor(previousClearColor, previousClearAlpha);
+                        for (const object of hiddenContourHelpers) object.visible = true;
+                    }
+
+                    this.contourMaterial.uniforms.tDiffuse.value = readBuffer.texture;
+                    this.contourMaterial.uniforms.uNormalThreshold.value.fromArray(CONTOUR_SETTINGS.normalThreshold);
+                    this.contourMaterial.uniforms.uDepthThreshold.value.fromArray(CONTOUR_SETTINGS.depthThreshold);
+                    this.contourMaterial.uniforms.uContourOpacity.value = CONTOUR_SETTINGS.opacity;
+                    this.contourMaterial.uniforms.uContourWidth.value = CONTOUR_SETTINGS.width;
+                    renderingRenderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
+                    if (this.clear) renderingRenderer.clear();
+                    this.fsQuad.render(renderingRenderer);
+                }
+
+                dispose() {
+                    this.normalTarget.dispose();
+                    this.normalMaterial.dispose();
+                    this.contourMaterial.dispose();
+                    this.fsQuad.dispose();
+                }
+            }
+
+            composer.addPass(new SceneContourPass(scene, camera));
+            const removeOutlinePass = new OutlinePass(
+                new THREE.Vector2(window.innerWidth, window.innerHeight), scene, camera
+            );
+            removeOutlinePass.edgeStrength = 2.25;
+            removeOutlinePass.edgeThickness = 2.0;
+            removeOutlinePass.edgeGlow = 0;
+            removeOutlinePass.downSampleRatio = 2;
+            removeOutlinePass.normalThreshold = 0.45;
+            removeOutlinePass.visibleEdgeColor.set(0xffffff);
+            removeOutlinePass.hiddenEdgeColor.set(0xffffff);
+            composer.addPass(removeOutlinePass);
+            // Restore the renderer's output color-space and tone-mapping
+            // transforms after the post-processing passes.
+            composer.addPass(new OutputPass());
+
 
             // ---- LIGHTING ----
 
@@ -1494,6 +1854,7 @@
                 lightOffsetY: 20,
                 lightOffsetZ: 10,
                 bias: -0.0001,
+                normalBias: 0.008,
             };
             sun.position.set(SHADOW_SETTINGS.lightOffsetX, SHADOW_SETTINGS.lightOffsetY, SHADOW_SETTINGS.lightOffsetZ);
             const shadowFadeWidth = { value: 0 };
@@ -1506,10 +1867,17 @@
                 shadowCamera.top = outerRadius;
                 shadowCamera.bottom = -outerRadius;
                 shadowCamera.near = 0.5;
-                shadowCamera.far = 100;
+                // Keep the depth range tight around the playable area so the
+                // shadow map has more precision on the block-sized geometry.
+                shadowCamera.far = Math.max(40, Math.hypot(
+                    SHADOW_SETTINGS.lightOffsetX,
+                    SHADOW_SETTINGS.lightOffsetY,
+                    SHADOW_SETTINGS.lightOffsetZ
+                ) + outerRadius * 2);
                 shadowCamera.updateProjectionMatrix();
                 sun.shadow.mapSize.set(SHADOW_SETTINGS.mapSize, SHADOW_SETTINGS.mapSize);
                 sun.shadow.bias = SHADOW_SETTINGS.bias;
+                sun.shadow.normalBias = SHADOW_SETTINGS.normalBias;
                 sun.position.set(
                     sun.target.position.x + SHADOW_SETTINGS.lightOffsetX,
                     sun.target.position.y + SHADOW_SETTINGS.lightOffsetY,
@@ -1549,6 +1917,25 @@
                 material.customProgramCacheKey = () => 'shadow-edge-fade-v1';
             }
 
+            // Shared stepped lighting ramp for the game's cel-shaded materials.
+            const toonGradientData = new Uint8Array([
+                48, 48, 48, 255,
+                105, 105, 105, 255,
+                176, 176, 176, 255,
+                255, 255, 255, 255,
+            ]);
+            const toonGradient = new THREE.DataTexture(toonGradientData, 4, 1, THREE.RGBAFormat);
+            toonGradient.magFilter = THREE.NearestFilter;
+            toonGradient.minFilter = THREE.NearestFilter;
+            toonGradient.generateMipmaps = false;
+            toonGradient.needsUpdate = true;
+
+            function makeToonMaterial(options = {}) {
+                const material = new THREE.MeshToonMaterial({ ...options, gradientMap: toonGradient });
+                addShadowEdgeFade(material);
+                return material;
+            }
+
             // ================================================================
             // THIRD-PERSON CAMERA + CUSTOM MOUSE LOOK
             // ================================================================
@@ -1586,7 +1973,8 @@
                     e.target.closest('#info-panel') ||
                     e.target.closest('#block-panel') ||
                     e.target.closest('#player-profile-card') ||
-                    e.target.closest('#notification-holder')
+                    e.target.closest('#notification-holder') ||
+                    e.target.closest('#world-settings-overlay')
                 )) return;
                 requestLock();
             });
@@ -1623,7 +2011,7 @@
 
             // ---- LOCAL PLAYER MESH ----
             const localPlayerGeo = new THREE.BoxGeometry(0.6, 1.8, 0.6);
-            const localPlayerMat = new THREE.MeshLambertMaterial({ color: 0x3a86ff }); // blue
+            const localPlayerMat = makeToonMaterial({ color: 0x3a86ff }); // blue
             const localPlayerMesh = new THREE.Mesh(localPlayerGeo, localPlayerMat);
             localPlayerMesh.castShadow = true;
             scene.add(localPlayerMesh);
@@ -1656,6 +2044,23 @@
             let currentPivotZ = null;
             let swayOffsetX = 0;
             let currentCameraArmDistance = Math.hypot(CAMERA_ARM_LENGTH, CAMERA_SHOULDER_OFFSET);
+            let targetShoulderSide = 1;
+            let currentShoulderSide = 1;
+            const CAMERA_IDLE_NOISE = window.CAMERA_IDLE_NOISE = {
+                horizontal: 0.036,
+                vertical: 0.024,
+                forward: 0.018,
+                speed: 2,
+            };
+            let cameraNoiseTime = 0;
+
+            function smoothCameraNoise(time, slowRate, fastRate, phase) {
+                return (
+                    Math.sin(time * slowRate + phase) +
+                    0.45 * Math.sin(time * fastRate + phase * 1.7) +
+                    0.2 * Math.sin(time * (slowRate + fastRate) * 0.63 + phase * 2.3)
+                ) / 1.65;
+            }
 
             function updateCamera(dt = 0.016) {
                 // ---- Player mesh ----
@@ -1710,6 +2115,17 @@
                 const cosP = Math.cos(cameraPitch);
                 const sinP = Math.sin(cameraPitch);
 
+                // Ease the shoulder offset across the player's center so the
+                // side swap stays smooth and the collision sweep sees every
+                // intermediate camera position.
+                if (dt > 0) {
+                    const sideBlend = 1 - Math.exp(-12 * dt);
+                    currentShoulderSide += (targetShoulderSide - currentShoulderSide) * sideBlend;
+                    if (Math.abs(targetShoulderSide - currentShoulderSide) < 0.001) {
+                        currentShoulderSide = targetShoulderSide;
+                    }
+                }
+
                 const armXZ = CAMERA_ARM_LENGTH * cosP;  // horizontal distance from pivot
                 const armY = -CAMERA_ARM_LENGTH * sinP; // vertical offset (pitch<0 → armY>0 → above)
 
@@ -1718,8 +2134,9 @@
                 let camZ = currentPivotZ + cosY * armXZ;
 
                 // ---- Shoulder offset (applied in camera-right direction) ----
-                camX += cosY * CAMERA_SHOULDER_OFFSET;
-                camZ -= sinY * CAMERA_SHOULDER_OFFSET;
+                const shoulderOffset = CAMERA_SHOULDER_OFFSET * currentShoulderSide;
+                camX += cosY * shoulderOffset;
+                camZ -= sinY * shoulderOffset;
 
                 // ---- Lateral momentum sway (smooth boom arm inertia) ----
                 if (CAMERA_SWAY_ENABLED && dt > 0) {
@@ -1740,6 +2157,17 @@
                     camX += cosY * swayOffsetX;
                     camZ -= sinY * swayOffsetX;
                 }
+
+                // Add a slow, low-amplitude organic drift without changing
+                // mouse aim. It is applied before the boom collision sweep.
+                if (dt > 0) cameraNoiseTime += Math.min(dt, 0.05);
+                const noiseTime = cameraNoiseTime * CAMERA_IDLE_NOISE.speed;
+                const noiseRight = smoothCameraNoise(noiseTime, 0.19, 0.41, 0.7) * CAMERA_IDLE_NOISE.horizontal;
+                const noiseUp = smoothCameraNoise(noiseTime, 0.16, 0.34, 2.1) * CAMERA_IDLE_NOISE.vertical;
+                const noiseForward = smoothCameraNoise(noiseTime, 0.13, 0.29, 4.0) * CAMERA_IDLE_NOISE.forward;
+                camX += cosY * noiseRight - sinY * noiseForward;
+                camY += noiseUp;
+                camZ -= sinY * noiseRight + cosY * noiseForward;
 
                 // ---- Clamp camera height above ground ----
                 if (camY < CAMERA_MIN_HEIGHT) camY = CAMERA_MIN_HEIGHT;
@@ -1794,99 +2222,470 @@
             }
 
             // ================================================================
-            // BLOCK MANAGEMENT (CLIENT SIDE)
+            // GRID OBJECTS (CLIENT SIDE)
             // ================================================================
 
-            // Build Three.js materials dynamically from the centralized block catalogue
-            const blockMaterials = {};
-            for (const b of blockCatalog) {
-                const material = new THREE.MeshLambertMaterial({
-                    color: b.color,
-                    transparent: !!b.transparent,
-                    opacity: b.opacity !== undefined ? b.opacity : 1.0,
+            const GRID_CELL_SIZE = 0.5;
+            // The catalogue includes the hidden world anchor so it can be
+            // displayed and raycast, but only buildable entries enter the picker.
+            const objectDefinitions = new Map(blockCatalog.map((definition) => [definition.id, definition]));
+            const objectsById = new Map();
+            const occupiedCellToObject = new Map();
+            const occupiedCellMeshes = new Map();
+            const objectVisualMeshes = new Map();
+            const anchorSurfaceMeshes = [];
+            const pendingObjectPlacements = new Map();
+            const pendingPlacementByObjectId = new Map();
+            const pendingObjectRemovals = new Map();
+            const pendingRemovalByObjectId = new Map();
+            let nextObjectRequestId = 1;
+            const occupiedCellGeometry = new THREE.BoxGeometry(GRID_CELL_SIZE, GRID_CELL_SIZE, GRID_CELL_SIZE);
+            const occupiedCellMaterial = new THREE.MeshBasicMaterial({
+                transparent: true, opacity: 0, colorWrite: false, depthWrite: false, side: THREE.DoubleSide,
+            });
+            function blockKey(x, y, z) { return `${x},${y},${z}`; }
+
+            function makePlaceholderObject(definition) {
+                const group = new THREE.Group();
+                const mat = (color) => makeToonMaterial({ color });
+                const addBox = (size, position, color) => {
+                    const mesh = new THREE.Mesh(new THREE.BoxGeometry(...size), mat(color));
+                    mesh.position.set(...position);
+                    mesh.castShadow = true; mesh.receiveShadow = true; group.add(mesh);
+                };
+                if (definition.visual.kind === 'vase') {
+                    const clay = mat(definition.visual.color);
+                    const profile = [
+                        new THREE.Vector2(0.12, -0.23), new THREE.Vector2(0.2, -0.18),
+                        new THREE.Vector2(0.23, -0.04), new THREE.Vector2(0.16, 0.08),
+                        new THREE.Vector2(0.12, 0.19), new THREE.Vector2(0.17, 0.22),
+                        new THREE.Vector2(0.17, 0.25), new THREE.Vector2(0.1, 0.25),
+                    ];
+                    const vase = new THREE.Mesh(new THREE.LatheGeometry(profile, 8), clay);
+                    vase.castShadow = true; vase.receiveShadow = true; group.add(vase);
+                } else if (definition.visual.kind === 'box') {
+                    addBox(definition.visual.size, definition.visual.center, definition.visual.color);
+                } else if (definition.visual.kind === 'bed') {
+                    const { center, size } = definition.visual;
+                    addBox(size, center, definition.visual.color);
+                    addBox([1.42, 0.1, 1.42], [center[0], 0.19, center[2] + 0.12], 0xe6dfd5);
+                    addBox([0.48, 0.12, 0.42], [-0.38, 0.16, center[2] + 0.58], 0xf4eee4);
+                    addBox([0.48, 0.12, 0.42], [0.38, 0.16, center[2] + 0.58], 0xf4eee4);
+                } else if (definition.visual.kind === 'tree') {
+                    const trunk = new THREE.Mesh(
+                        new THREE.CylinderGeometry(0.2, 0.24, 7, 8), mat(definition.visual.trunkColor)
+                    );
+                    trunk.position.y = 3.25; trunk.castShadow = true; trunk.receiveShadow = true; group.add(trunk);
+                    const leaves = new THREE.Mesh(
+                        new THREE.SphereGeometry(definition.visual.canopyRadius, 8, 6), mat(definition.visual.leafColor)
+                    );
+                    leaves.position.y = definition.visual.canopyCenterY; leaves.castShadow = true; leaves.receiveShadow = true; group.add(leaves);
+                }
+                return group;
+            }
+
+            function addObject(object, { optimistic = false, visualOnly = false } = {}) {
+                const definition = objectDefinitions.get(object.type);
+                if (!definition || objectsById.has(object.id)) return;
+                const group = makePlaceholderObject(definition);
+                const origin = new THREE.Vector3(object.gridX * GRID_CELL_SIZE, object.gridY * GRID_CELL_SIZE, object.gridZ * GRID_CELL_SIZE);
+                group.position.copy(origin);
+                group.userData.objectId = object.id;
+                group.userData.isAnchorObject = Boolean(definition.isAnchor);
+                scene.add(group);
+                objectVisualMeshes.set(object.id, group);
+                objectsById.set(object.id, object);
+                if (definition.isAnchor && !optimistic) {
+                    const rayProxy = new THREE.Mesh(
+                        new THREE.BoxGeometry(...definition.visual.size),
+                        occupiedCellMaterial
+                    );
+                    const center = definition.visual.center;
+                    rayProxy.position.set(origin.x + center[0], origin.y + center[1], origin.z + center[2]);
+                    rayProxy.userData = { objectId: object.id, isAnchorSurface: true };
+                    // Raycast-only collider: OutlinePass replaces materials
+                    // while building its depth mask, so keep this proxy out
+                    // of rendering or it becomes a fake occluding surface.
+                    rayProxy.visible = false;
+                    scene.add(rayProxy);
+                    anchorSurfaceMeshes.push(rayProxy);
+                }
+                if (visualOnly) return;
+                for (const [dx, dy, dz] of definition.occupiedCells) {
+                    const x = object.gridX + dx, y = object.gridY + dy, z = object.gridZ + dz;
+                    const key = blockKey(x, y, z);
+                    if (!definition.isAnchor) {
+                        const proxy = new THREE.Mesh(occupiedCellGeometry, occupiedCellMaterial);
+                        proxy.position.set(x * GRID_CELL_SIZE, y * GRID_CELL_SIZE, z * GRID_CELL_SIZE);
+                        proxy.userData = { objectId: object.id, cellX: x, cellY: y, cellZ: z };
+                        // Raycasting still tests invisible objects; keeping
+                        // these proxies hidden prevents post-process depth
+                        // passes from treating them as solid geometry.
+                        proxy.visible = false;
+                        scene.add(proxy);
+                        occupiedCellMeshes.set(key, proxy);
+                    }
+                    occupiedCellToObject.set(key, object.id);
+                }
+            }
+
+            function setObjectPendingRemoval(objectId, pending) {
+                const object = objectsById.get(objectId);
+                if (!object) return;
+                const group = objectVisualMeshes.get(objectId);
+                if (group) group.visible = !pending;
+            }
+
+            function releaseObjectGridOccupancy(objectId) {
+                const object = objectsById.get(objectId);
+                if (!object) return [];
+                const definition = objectDefinitions.get(object.type);
+                const releasedCells = [];
+                for (const [dx, dy, dz] of definition.occupiedCells) {
+                    const x = object.gridX + dx, y = object.gridY + dy, z = object.gridZ + dz;
+                    const key = blockKey(x, y, z);
+                    const proxy = occupiedCellMeshes.get(key);
+                    if (proxy?.userData.objectId === objectId) {
+                        scene.remove(proxy);
+                        if (occupiedCellMeshes.get(key) === proxy) occupiedCellMeshes.delete(key);
+                        releasedCells.push({ key, x, y, z, proxy });
+                    }
+                    if (occupiedCellToObject.get(key) === objectId) occupiedCellToObject.delete(key);
+                }
+                return releasedCells;
+            }
+
+            function restoreObjectGridOccupancy(objectId, releasedCells) {
+                const object = objectsById.get(objectId);
+                if (!object) return;
+                for (const cell of releasedCells || []) {
+                    if (occupiedCellToObject.has(cell.key)) continue;
+                    cell.proxy.userData.objectId = objectId;
+                    scene.add(cell.proxy);
+                    occupiedCellMeshes.set(cell.key, cell.proxy);
+                    occupiedCellToObject.set(cell.key, objectId);
+                }
+                setObjectPendingRemoval(objectId, false);
+            }
+
+            function emitPendingObjectPlacement(requestId) {
+                const pending = pendingObjectPlacements.get(requestId);
+                if (!pending || pending.sent || pending.waitingForRemovals.size) return;
+                pending.sent = true;
+                socket.emit('object:place', { ...pending.payload, requestId });
+            }
+
+            function flushPlacementsAfterRemoval(requestId) {
+                for (const [placementRequestId, pending] of pendingObjectPlacements) {
+                    pending.waitingForRemovals.delete(requestId);
+                    emitPendingObjectPlacement(placementRequestId);
+                }
+            }
+
+            function rollbackPlacementsAfterRemovalRejection(requestId) {
+                const dependentPlacements = [...pendingObjectPlacements]
+                    .filter(([, pending]) => pending.waitingForRemovals.has(requestId));
+                for (const [placementRequestId, pending] of dependentPlacements) {
+                    const objectId = pending.objectId;
+                    const chainedRemovalId = pendingRemovalByObjectId.get(objectId);
+                    if (chainedRemovalId) {
+                        const chainedRemoval = pendingObjectRemovals.get(chainedRemovalId);
+                        pendingObjectRemovals.delete(chainedRemovalId);
+                        pendingRemovalByObjectId.delete(objectId);
+                        settlePredictedObjectDust(chainedRemovalId, true);
+                        flushPlacementsAfterRemoval(chainedRemovalId);
+                    }
+                    pendingObjectPlacements.delete(placementRequestId);
+                    pendingPlacementByObjectId.delete(objectId);
+                    deleteObject(objectId);
+                    settlePredictedObjectDust(placementRequestId, false);
+                }
+            }
+
+            function clearPendingObjectRemoval(objectId, restore = false) {
+                const requestId = pendingRemovalByObjectId.get(objectId);
+                if (!requestId) return null;
+                const pending = pendingObjectRemovals.get(requestId) || null;
+                pendingRemovalByObjectId.delete(objectId);
+                pendingObjectRemovals.delete(requestId);
+                if (restore) setObjectPendingRemoval(objectId, false);
+                return pending;
+            }
+
+            let placementGhost = null;
+            let placementGhostType = null;
+            function setPlacementGhostType(type) {
+                if (placementGhostType === type) return;
+                if (placementGhost) {
+                    scene.remove(placementGhost);
+                    placementGhost.traverse((node) => {
+                        if (!node.isMesh) return;
+                        node.geometry.dispose();
+                        node.material.dispose();
+                    });
+                    placementGhost = null;
+                }
+                placementGhostType = type;
+                const definition = objectDefinitions.get(type);
+                if (!definition || definition.buildable === false) return;
+                placementGhost = makePlaceholderObject(definition);
+                placementGhost.traverse((node) => {
+                    if (!node.isMesh) return;
+                    node.userData.excludeFromContours = true;
+                    const sourceColor = node.material?.color?.clone() || new THREE.Color(definition.color);
+                    node.userData.ghostBaseColor = sourceColor.getHex();
+                    node.material = new THREE.MeshBasicMaterial({
+                        color: sourceColor,
+                        transparent: true,
+                        opacity: 0.38,
+                        // Keep the ghost depth-tested against world geometry,
+                        // but don't let it cover the target grid or its markers.
+                        // The depth bias separates its bottom face from the surface.
+                        depthWrite: false,
+                        depthTest: true,
+                        polygonOffset: true,
+                        polygonOffsetFactor: -1,
+                        polygonOffsetUnits: -1,
+                        toneMapped: false,
+                    });
+                    node.renderOrder = 4;
                 });
-                addShadowEdgeFade(material);
-                blockMaterials[b.id] = material;
-            }
-            // Legacy alias for starter blocks
-            if (blockMaterials['wood_planks']) {
-                blockMaterials['wood'] = blockMaterials['wood_planks'];
+                placementGhost.visible = false;
+                scene.add(placementGhost);
             }
 
-            // Map "x,y,z" -> THREE.Mesh
-            const blockMeshes = new Map();
-
-            // Shared geometry for all blocks (1x1x1 cube).
-            const blockGeometry = new THREE.BoxGeometry(1, 1, 1);
-
-            function blockKey(x, y, z) {
-                return `${x},${y},${z}`;
+            function updatePlacementGhost(cell, valid) {
+                if (!placementGhost) return;
+                placementGhost.visible = Boolean(cell);
+                if (!cell) return;
+                placementGhost.position.set(
+                    cell.x * GRID_CELL_SIZE,
+                    cell.y * GRID_CELL_SIZE,
+                    cell.z * GRID_CELL_SIZE
+                );
+                const tint = valid ? null : 0xff4545;
+                placementGhost.traverse((node) => {
+                    if (node.isMesh && node.material?.color) {
+                        node.material.color.setHex(tint ?? node.userData.ghostBaseColor);
+                    }
+                });
             }
 
-            // Treat the camera as a small volume rather than a point so it stays
-            // clear of block faces and corners while the boom is swept each frame.
-            function cameraPositionCollides(x, y, z) {
-                const radius = CAMERA_COLLISION_RADIUS;
-                const minX = Math.ceil(x - radius - 0.5);
-                const maxX = Math.floor(x + radius + 0.5);
-                const minY = Math.ceil(y - radius - 0.5);
-                const maxY = Math.floor(y + radius + 0.5);
-                const minZ = Math.ceil(z - radius - 0.5);
-                const maxZ = Math.floor(z + radius + 0.5);
+            function deleteObject(objectId) {
+                const object = objectsById.get(objectId);
+                if (!object) return;
+                if (highlightedObjectId === objectId) updateObjectHighlight(null);
+                const definition = objectDefinitions.get(object.type);
+                const group = objectVisualMeshes.get(objectId);
+                if (group) {
+                    scene.remove(group);
+                    group.traverse((node) => {
+                        if (node.isMesh) {
+                            node.geometry.dispose();
+                            node.material.dispose();
+                        }
+                    });
+                    objectVisualMeshes.delete(objectId);
+                }
+                for (let i = anchorSurfaceMeshes.length - 1; i >= 0; i--) {
+                    const rayProxy = anchorSurfaceMeshes[i];
+                    if (rayProxy.userData.objectId !== objectId) continue;
+                    scene.remove(rayProxy);
+                    rayProxy.geometry.dispose();
+                    anchorSurfaceMeshes.splice(i, 1);
+                }
+                for (const [dx, dy, dz] of definition.occupiedCells) {
+                    const key = blockKey(object.gridX + dx, object.gridY + dy, object.gridZ + dz);
+                    const proxy = occupiedCellMeshes.get(key);
+                    if (proxy?.userData.objectId === objectId) {
+                        scene.remove(proxy);
+                        occupiedCellMeshes.delete(key);
+                    }
+                    if (occupiedCellToObject.get(key) === objectId) occupiedCellToObject.delete(key);
+                }
+                objectsById.delete(objectId);
+            }
 
-                for (let bx = minX; bx <= maxX; bx++) {
-                    for (let by = minY; by <= maxY; by++) {
-                        for (let bz = minZ; bz <= maxZ; bz++) {
-                            if (
-                                blockMeshes.has(blockKey(bx, by, bz)) &&
-                                Math.abs(x - bx) <= 0.5 + radius &&
-                                Math.abs(y - by) <= 0.5 + radius &&
-                                Math.abs(z - bz) <= 0.5 + radius
-                            ) {
-                                return true;
-                            }
+            const dustEffects = [];
+            const pendingObjectDust = new Map();
+            const predictedObjectDustRequests = new Set();
+            const dustCanvas = document.createElement('canvas');
+            dustCanvas.width = dustCanvas.height = 64;
+            const dustContext = dustCanvas.getContext('2d');
+            // Build an irregular, soft-edged puff texture instead of using
+            // identical round dots. Overlapping these makes a continuous cloud.
+            dustContext.clearRect(0, 0, 64, 64);
+            const dustBlobs = [
+                [32, 32, 23, 0.42], [20, 34, 15, 0.30], [43, 33, 16, 0.30],
+                [29, 21, 14, 0.22], [38, 45, 12, 0.18], [15, 25, 9, 0.12],
+            ];
+            for (const [x, y, radius, alpha] of dustBlobs) {
+                const gradient = dustContext.createRadialGradient(x, y, radius * 0.12, x, y, radius);
+                gradient.addColorStop(0, `rgba(255,255,255,${alpha})`);
+                gradient.addColorStop(0.62, `rgba(255,255,255,${alpha * 0.62})`);
+                gradient.addColorStop(1, 'rgba(255,255,255,0)');
+                dustContext.fillStyle = gradient;
+                dustContext.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+            }
+            const dustTexture = new THREE.CanvasTexture(dustCanvas);
+            dustTexture.generateMipmaps = false;
+            dustTexture.minFilter = THREE.LinearFilter;
+            dustTexture.magFilter = THREE.LinearFilter;
+
+            function spawnObjectDust(object, requestId = null) {
+                const definition = objectDefinitions.get(object?.type);
+                if (!definition || definition.isAnchor) return;
+                const visual = definition.visual;
+                const footprint = visual.kind === 'tree'
+                    ? visual.canopyRadius * 2
+                    : Math.max(visual.size?.[0] || 0.8, visual.size?.[2] || 0.8);
+                const count = object.type === 'tree' ? 18 : object.type === 'bed' ? 15 : 12;
+                const material = new THREE.SpriteMaterial({
+                    map: dustTexture,
+                    color: new THREE.Color(0xc9b89a).lerp(new THREE.Color(definition.color), 0.18),
+                    transparent: true,
+                    opacity: 0.34,
+                    depthWrite: false,
+                    toneMapped: false,
+                });
+                const sprites = [];
+                const velocities = [];
+                const baseScales = [];
+                const spread = Math.max(0.28, Math.min(0.72, footprint * 0.32));
+                for (let i = 0; i < count; i++) {
+                    const sprite = new THREE.Sprite(material);
+                    const angle = Math.random() * Math.PI * 2;
+                    sprite.position.set(0, 0, 0);
+                    const baseScale = spread * (0.8 + Math.random() * 0.9);
+                    sprite.scale.set(baseScale, baseScale * (0.72 + Math.random() * 0.35), 1);
+                    scene.add(sprite);
+                    sprites.push(sprite);
+                    baseScales.push(baseScale);
+                    velocities.push(new THREE.Vector3(
+                        Math.cos(angle) * (0.12 + Math.random() * 0.28),
+                        0.18 + Math.random() * 0.28,
+                        Math.sin(angle) * (0.12 + Math.random() * 0.28)
+                    ));
+                }
+                const origin = new THREE.Vector3(
+                    object.gridX * GRID_CELL_SIZE,
+                    object.gridY * GRID_CELL_SIZE,
+                    object.gridZ * GRID_CELL_SIZE
+                );
+                for (const sprite of sprites) {
+                    sprite.position.add(origin);
+                    sprite.renderOrder = 8;
+                }
+                const effect = { sprites, velocities, baseScales, material, age: 0, lifetime: 1.05 };
+                dustEffects.push(effect);
+                if (requestId) {
+                    pendingObjectDust.set(requestId, effect);
+                    predictedObjectDustRequests.add(requestId);
+                }
+                return effect;
+            }
+
+            function settlePredictedObjectDust(requestId, accepted) {
+                predictedObjectDustRequests.delete(requestId);
+                const effect = pendingObjectDust.get(requestId);
+                if (!effect) return;
+                pendingObjectDust.delete(requestId);
+                if (accepted) return;
+                const activeIndex = dustEffects.indexOf(effect);
+                if (activeIndex === -1) return;
+                for (const sprite of effect.sprites) scene.remove(sprite);
+                effect.material.dispose();
+                dustEffects.splice(activeIndex, 1);
+            }
+
+            function updateDustEffects(dt) {
+                for (let i = dustEffects.length - 1; i >= 0; i--) {
+                    const effect = dustEffects[i];
+                    effect.age += dt;
+                    const progress = Math.min(1, effect.age / effect.lifetime);
+                    for (let p = 0; p < effect.sprites.length; p++) {
+                        const sprite = effect.sprites[p];
+                        sprite.position.addScaledVector(effect.velocities[p], dt);
+                        const scale = effect.baseScales[p] * (0.82 + progress * 1.2);
+                        sprite.scale.set(scale, scale * 0.84, 1);
+                    }
+                    effect.material.opacity = 0.34 * Math.pow(1 - progress, 1.7);
+                    if (effect.age >= effect.lifetime) {
+                        for (const sprite of effect.sprites) scene.remove(sprite);
+                        effect.material.dispose();
+                        dustEffects.splice(i, 1);
+                        for (const [requestId, pendingEffect] of pendingObjectDust) {
+                            if (pendingEffect === effect) pendingObjectDust.delete(requestId);
                         }
                     }
                 }
-                return false;
             }
 
-            function addBlock(x, y, z, type) {
-                const k = blockKey(x, y, z);
-                if (blockMeshes.has(k)) return; // already rendered
-
-                const mat = blockMaterials[type] || blockMaterials.dirt;
-                const mesh = new THREE.Mesh(blockGeometry, mat);
-                mesh.position.set(x, y, z);
-                mesh.castShadow = true;
-                mesh.receiveShadow = true;
-                // Store coordinates on the mesh so the raycaster can read them.
-                mesh.userData = { x, y, z, type };
-                scene.add(mesh);
-                blockMeshes.set(k, mesh);
+            function clearObjects() {
+                for (const id of [...objectsById.keys()]) deleteObject(id);
+                pendingObjectPlacements.clear();
+                pendingPlacementByObjectId.clear();
+                pendingObjectRemovals.clear();
+                pendingRemovalByObjectId.clear();
             }
 
-            function deleteBlock(x, y, z) {
-                const k = blockKey(x, y, z);
-                const mesh = blockMeshes.get(k);
-                if (mesh) {
-                    scene.remove(mesh);
-                    blockMeshes.delete(k);
+            let highlightedObjectId = null;
+            let highlightedObjectColors = [];
+            function updateObjectHighlight(nextObjectId) {
+                if (highlightedObjectId === nextObjectId) return;
+                for (const { material, color } of highlightedObjectColors) {
+                    material.color.copy(color);
                 }
+                highlightedObjectColors = [];
+                highlightedObjectId = nextObjectId;
+                const group = nextObjectId ? objectVisualMeshes.get(nextObjectId) : null;
+                removeOutlinePass.selectedObjects = group ? [group] : [];
+                if (!group) return;
+                group.traverse((node) => {
+                    if (!node.isMesh) return;
+                    const materials = Array.isArray(node.material) ? node.material : [node.material];
+                    for (const material of materials) {
+                        if (!material?.color) continue;
+                        highlightedObjectColors.push({ material, color: material.color.clone() });
+                        material.color.multiplyScalar(1.75);
+                    }
+                });
             }
 
-            // ================================================================
-            // CLIENT-SIDE COLLISION QUERY (mirrors worldState.isSolidAt)
-            // ================================================================
+            function makeClientCollider(part, origin) {
+                const [x, y, z] = part.center.map((value, i) => value + origin[i]);
+                if (part.shape === 'box') {
+                    const [hx, hy, hz] = part.halfExtents;
+                    return { shape: 'box', minX: x - hx, maxX: x + hx, minY: y - hy, maxY: y + hy, minZ: z - hz, maxZ: z + hz };
+                }
+                if (part.shape === 'sphere') return { shape: 'sphere', x, y, z, radius: part.radius,
+                    minX: x-part.radius, maxX: x+part.radius, minY: y-part.radius, maxY: y+part.radius, minZ: z-part.radius, maxZ: z+part.radius };
+                if (part.shape === 'cylinder') return { shape: 'cylinder', x, z, radius: part.radius,
+                    minX: x-part.radius, maxX: x+part.radius, minY: origin[1]+part.minY, maxY: origin[1]+part.maxY, minZ: z-part.radius, maxZ: z+part.radius };
+                return null;
+            }
 
-            // The physics engine needs to know which blocks are solid.
-            // On the client, we query the same blockMeshes map that
-            // drives rendering. This ensures collision always matches
-            // what the player sees.
-            function clientIsSolidAt(x, y, z) {
-                return blockMeshes.has(blockKey(
-                    Math.round(x), Math.round(y), Math.round(z)
-                ));
+            const clientCollisionSource = {
+                getColliders(bounds) {
+                    const found = [];
+                    for (const object of objectsById.values()) {
+                        const def = objectDefinitions.get(object.type);
+                        const origin = [object.gridX * GRID_CELL_SIZE, object.gridY * GRID_CELL_SIZE, object.gridZ * GRID_CELL_SIZE];
+                        for (const part of def.colliders || []) {
+                            const collider = makeClientCollider(part, origin);
+                            if (collider && bounds.maxX >= collider.minX && bounds.minX <= collider.maxX && bounds.maxY >= collider.minY && bounds.minY <= collider.maxY && bounds.maxZ >= collider.minZ && bounds.minZ <= collider.maxZ) found.push(collider);
+                        }
+                    }
+                    return found;
+                },
+            };
+
+            function cameraPositionCollides(x, y, z) {
+                const r = CAMERA_COLLISION_RADIUS;
+                return clientCollisionSource.getColliders({ minX:x-r,maxX:x+r,minY:y-r,maxY:y+r,minZ:z-r,maxZ:z+r })
+                    .some((c) => c.shape === 'box'
+                        ? x+r > c.minX && x-r < c.maxX && y+r > c.minY && y-r < c.maxY && z+r > c.minZ && z-r < c.maxZ
+                        : Math.hypot(x-c.x, z-c.z) < r + c.radius && y+r > c.minY && y-r < c.maxY);
             }
 
             // ================================================================
@@ -1897,7 +2696,7 @@
             const remotePlayers = new Map();
 
             const remoteGeometry = new THREE.BoxGeometry(0.6, 1.8, 0.6);
-            const remoteMaterial = new THREE.MeshLambertMaterial({ color: 0xff6b35 });
+            const remoteMaterial = makeToonMaterial({ color: 0xff6b35 });
             const PLAYER_NAME_TAG_OFFSET = window.PLAYER_NAME_TAG_OFFSET = { x: 0, y: -1.2, z: 0 };
 
             function createRemoteNameTag(name) {
@@ -1946,13 +2745,13 @@
 
             function updateRemoteNameTag(remote, name) {
                 if (remote.nameTag) {
-                    scene.remove(remote.nameTag);
+                    textOverlayScene.remove(remote.nameTag);
                     remote.nameTag.material.map.dispose();
                     remote.nameTag.material.dispose();
                 }
                 remote.name = name;
                 remote.nameTag = createRemoteNameTag(name);
-                scene.add(remote.nameTag);
+                textOverlayScene.add(remote.nameTag);
             }
 
             function addRemotePlayer(playerData) {
@@ -1984,11 +2783,11 @@
                 if (data) {
                     scene.remove(data.mesh);
                     if (data.nameTag) {
-                        scene.remove(data.nameTag);
+                        textOverlayScene.remove(data.nameTag);
                         data.nameTag.material.map.dispose();
                         data.nameTag.material.dispose();
                     }
-                    if (data.chatSprite) scene.remove(data.chatSprite);
+                    if (data.chatSprite) textOverlayScene.remove(data.chatSprite);
                     remotePlayers.delete(socketId);
                 }
             }
@@ -2692,6 +3491,61 @@
 
             const socket = io();
             let sessionWasReplaced = false;
+            let pendingWorldTravelResolver = null;
+            let worldTravelTransitionActive = false;
+
+            function resolvePendingWorldTravel(result) {
+                if (!pendingWorldTravelResolver) return false;
+                const resolve = pendingWorldTravelResolver;
+                pendingWorldTravelResolver = null;
+                resolve(result);
+                return true;
+            }
+
+            async function travelWithScreenTransition(target) {
+                if (!socket.connected || worldTravelTransitionActive) return;
+                worldTravelTransitionActive = true;
+                let result = null;
+                try {
+                    const check = await new Promise((resolve) => {
+                        socket.timeout(5000).emit('world:check', target, (error, response) => {
+                            resolve(error
+                                ? { exists: false, message: "Couldn't check that world. Try again." }
+                                : response);
+                        });
+                    });
+                    if (!check?.exists) {
+                        showToast(check?.message || 'No world has that name.');
+                        return;
+                    }
+                    if (check.id === currentWorldInfo?.id) {
+                        showToast(`You're already in ${check.name}.`);
+                        return;
+                    }
+
+                    await ScreenTransition.executeTransition(async () => {
+                        result = await new Promise((resolve) => {
+                            pendingWorldTravelResolver = resolve;
+                            // This is deliberately emitted inside the transition
+                            // operation: executeTransition runs it only after
+                            // the screen has reached full black.
+                            socket.emit('world:travel', target);
+                        });
+
+                        // world:travel_result follows world:entered, the full
+                        // block snapshot, and the destination player snapshot.
+                        // Give the renderer two frames to present that state
+                        // before the manager fades the screen back in.
+                        if (result.success) {
+                            await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                        }
+                    }, { fadeInDuration: 400, fadeOutDuration: 400 });
+                    if (result?.message) showToast(result.message);
+                } finally {
+                    resolvePendingWorldTravel({ success: false, message: 'World travel was interrupted.' });
+                    worldTravelTransitionActive = false;
+                }
+            }
 
             socket.on('session:replaced', () => {
                 sessionWasReplaced = true;
@@ -2700,6 +3554,173 @@
 
             // Initialize profile and friends system
             initProfileAndFriends(user, socket);
+
+            // World settings are loaded on demand so the owner can manage
+            // permissions and appearance without leaving the current world.
+            const worldSettingsOverlay = document.getElementById('world-settings-overlay');
+            const worldSettingsNote = document.getElementById('world-settings-note');
+            const worldNameInput = document.getElementById('world-name-input');
+            const worldSkyColor = document.getElementById('world-sky-color');
+            const worldEveryoneEdit = document.getElementById('world-everyone-edit');
+            const worldFriendsEdit = document.getElementById('world-friends-edit');
+            const worldEditorsSection = document.getElementById('world-editors-section');
+            const worldEditorList = document.getElementById('world-editor-list');
+            const worldEditorSelect = document.getElementById('world-editor-select');
+            const worldSettingsError = document.getElementById('world-settings-error');
+            const worldSettingsSave = document.getElementById('world-settings-save');
+            let worldSettingFriends = [];
+            let worldSettingEditorIds = [];
+            let worldSettingsCanEdit = false;
+
+            function applyWorldAppearance(worldInfo) {
+                if (!worldInfo) return;
+                currentWorldInfo = currentWorldInfo?.id === worldInfo.id
+                    ? { ...currentWorldInfo, ...worldInfo }
+                    : { ...worldInfo };
+                const title = document.getElementById('hud-world-name');
+                if (title) {
+                    title.textContent = currentWorldInfo.name || 'Somewhere';
+                    title.disabled = !currentWorldInfo.canManage;
+                    title.setAttribute('aria-label', currentWorldInfo.canManage ? 'Open world settings' : 'World name');
+                }
+                const color = currentWorldInfo.skyColor || '#87ceeb';
+                if (scene) {
+                    scene.background = new THREE.Color(color);
+                    if (scene.fog) scene.fog.color.set(color);
+                }
+                canBuild = Boolean(currentWorldInfo.canBuild);
+                setBuildMode(false);
+            }
+
+            function renderWorldEditors() {
+                worldEditorList.replaceChildren();
+                for (const editorId of worldSettingEditorIds) {
+                    const friend = worldSettingFriends.find((item) => item.id === editorId);
+                    const row = document.createElement('div');
+                    row.className = 'world-editor-item';
+                    const name = document.createElement('span');
+                    name.textContent = friend?.displayName || friend?.name || 'Friend';
+                    const remove = document.createElement('button');
+                    remove.type = 'button';
+                    remove.textContent = 'Remove';
+                    remove.addEventListener('click', () => {
+                        worldSettingEditorIds = worldSettingEditorIds.filter((id) => id !== editorId);
+                        renderWorldEditors();
+                    });
+                    row.append(name, remove);
+                    worldEditorList.appendChild(row);
+                }
+                worldEditorSelect.replaceChildren();
+                const available = worldSettingFriends.filter((friend) => !worldSettingEditorIds.includes(friend.id));
+                const placeholder = document.createElement('option');
+                placeholder.value = '';
+                placeholder.textContent = available.length ? 'Choose a friend…' : 'No more friends to add';
+                worldEditorSelect.appendChild(placeholder);
+                for (const friend of available) {
+                    const option = document.createElement('option');
+                    option.value = friend.id;
+                    option.textContent = friend.displayName || friend.name || 'Friend';
+                    worldEditorSelect.appendChild(option);
+                }
+                worldEditorSelect.disabled = !worldSettingsCanEdit || available.length === 0;
+                document.getElementById('world-editor-add').disabled = !worldSettingsCanEdit || available.length === 0;
+            }
+
+            function updateEditorVisibility() {
+                const showEditors = worldSettingsCanEdit && !worldEveryoneEdit.checked && !worldFriendsEdit.checked;
+                worldEditorsSection.hidden = !showEditors;
+            }
+
+            async function openWorldSettings() {
+                if (!currentWorldInfo?.id || !currentWorldInfo.canManage) return;
+                worldSettingsError.textContent = '';
+                try {
+                    const [settingsResponse, friendsResponse] = await Promise.all([
+                        fetch(`/api/worlds/${encodeURIComponent(currentWorldInfo.id)}/settings`),
+                        fetch('/api/friends'),
+                    ]);
+                    const settingsData = await settingsResponse.json();
+                    const friendsData = await friendsResponse.json();
+                    if (!settingsResponse.ok) throw new Error(settingsData.error || 'Could not load world settings.');
+                    const settings = settingsData.world;
+                    worldSettingsCanEdit = Boolean(settings.canManage && !settings.isDefault);
+                    worldSettingFriends = Array.isArray(friendsData.friends) ? friendsData.friends : [];
+                    worldSettingEditorIds = Array.isArray(settings.editorIds) ? [...settings.editorIds] : [];
+                    worldNameInput.value = settings.name || '';
+                    worldSkyColor.value = settings.skyColor || '#87ceeb';
+                    worldEveryoneEdit.checked = Boolean(settings.everyoneCanEdit);
+                    worldFriendsEdit.checked = Boolean(settings.friendsCanEdit);
+                    for (const element of [worldNameInput, worldSkyColor, worldEveryoneEdit, worldFriendsEdit]) {
+                        element.disabled = !worldSettingsCanEdit;
+                    }
+                    worldSettingsSave.hidden = !worldSettingsCanEdit;
+                    worldSettingsNote.textContent = worldSettingsCanEdit
+                        ? 'Choose who can build in your home world. Everyone and friends permissions are mutually exclusive.'
+                        : (settings.isDefault
+                            ? 'Somewhere is the shared public world. Building is available outside its protected center area.'
+                            : 'Only the owner can change this world’s settings.');
+                    renderWorldEditors();
+                    updateEditorVisibility();
+                    worldSettingsOverlay.classList.add('visible');
+                    worldSettingsOverlay.setAttribute('aria-hidden', 'false');
+                } catch (error) {
+                    showToast(error.message || 'Could not open world settings.');
+                }
+            }
+
+            function closeWorldSettings() {
+                worldSettingsOverlay.classList.remove('visible');
+                worldSettingsOverlay.setAttribute('aria-hidden', 'true');
+            }
+
+            document.getElementById('hud-world-name').addEventListener('click', openWorldSettings);
+            document.getElementById('world-settings-close').addEventListener('click', closeWorldSettings);
+            document.getElementById('world-settings-cancel').addEventListener('click', closeWorldSettings);
+            worldSettingsOverlay.addEventListener('click', (event) => {
+                if (event.target === worldSettingsOverlay) closeWorldSettings();
+            });
+            worldEveryoneEdit.addEventListener('change', () => {
+                if (worldEveryoneEdit.checked) worldFriendsEdit.checked = false;
+                updateEditorVisibility();
+            });
+            worldFriendsEdit.addEventListener('change', () => {
+                if (worldFriendsEdit.checked) worldEveryoneEdit.checked = false;
+                updateEditorVisibility();
+            });
+            document.getElementById('world-editor-add').addEventListener('click', () => {
+                const selected = worldEditorSelect.value;
+                if (selected && !worldSettingEditorIds.includes(selected)) {
+                    worldSettingEditorIds.push(selected);
+                    renderWorldEditors();
+                }
+            });
+            worldSettingsSave.addEventListener('click', async () => {
+                if (!currentWorldInfo?.id || !worldSettingsCanEdit) return;
+                worldSettingsSave.disabled = true;
+                worldSettingsError.textContent = '';
+                try {
+                    const response = await fetch(`/api/worlds/${encodeURIComponent(currentWorldInfo.id)}/settings`, {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            name: worldNameInput.value,
+                            skyColor: worldSkyColor.value,
+                            everyoneCanEdit: worldEveryoneEdit.checked,
+                            friendsCanEdit: worldFriendsEdit.checked,
+                            editorIds: worldSettingEditorIds,
+                        }),
+                    });
+                    const result = await response.json();
+                    if (!response.ok) throw new Error(result.error || 'Could not save world settings.');
+                    applyWorldAppearance({ ...result.world, canBuild: currentWorldInfo.canBuild });
+                    showToast('World settings saved.');
+                    closeWorldSettings();
+                } catch (error) {
+                    worldSettingsError.textContent = error.message || 'Could not save world settings.';
+                } finally {
+                    worldSettingsSave.disabled = false;
+                }
+            });
 
             let mySocketId = null;
 
@@ -2725,6 +3746,7 @@
                     const el = document.getElementById('hud-world-name');
                     if (el) el.textContent = data.worldName;
                 }
+                applyWorldAppearance(data.worldInfo);
                 if (typeof data.playerCount === 'number') {
                     const el = document.getElementById('hud-players');
                     if (el) el.textContent = `Players: ${data.playerCount}`;
@@ -2732,9 +3754,9 @@
                     updateHudPlayers();
                 }
 
-                // Load persistent recent blocks from server profile
-                if (data.recentBlocks && Array.isArray(data.recentBlocks)) {
-                    loadRecentBlocksFromServer(data.recentBlocks);
+                // Load persistent recent objects from server profile
+                if (data.recentObjects && Array.isArray(data.recentObjects)) {
+                    loadRecentObjectsFromServer(data.recentObjects);
                 }
 
                 // Authoritative welcome signal received
@@ -2742,22 +3764,76 @@
                 checkGameReady();
             });
 
-            // --- Initial world blocks ---
+            // --- Initial world objects ---
             socket.on('world_state', (data) => {
-                for (const b of data.blocks) {
-                    addBlock(b.x, b.y, b.z, b.type);
-                }
-                console.log(`Loaded ${data.blocks.length} blocks.`);
+                if (data.replace) clearObjects();
+                for (const object of (data.objects || [])) addObject(object);
+                console.log(`Loaded ${(data.objects || []).length} objects.`);
 
                 // World geometry built and loaded into scene
                 receivedWorldState = true;
                 checkGameReady();
             });
 
+            socket.on('world:entered', (data) => {
+                clearObjects();
+                for (const playerId of [...remotePlayers.keys()]) removeRemotePlayer(playerId);
+                for (const item of releasedChatSprites) textOverlayScene.remove(item.sprite);
+                releasedChatSprites.length = 0;
+                applyWorldAppearance(data.worldInfo);
+                const worldTitle = document.getElementById('hud-world-name');
+                if (worldTitle) worldTitle.textContent = data.worldName || data.worldInfo?.name || 'Somewhere';
+                const playersLabel = document.getElementById('hud-players');
+                if (playersLabel && typeof data.playerCount === 'number') playersLabel.textContent = `Players: ${data.playerCount}`;
+                if (data.position) {
+                    serverState = createPhysicsState(data.position.x, data.position.y, data.position.z);
+                    predictedState = clonePhysicsState(serverState);
+                    localPos.x = data.position.x;
+                    localPos.y = data.position.y;
+                    localPos.z = data.position.z;
+                    prevPhysPos.x = data.position.x;
+                    prevPhysPos.y = data.position.y;
+                    prevPhysPos.z = data.position.z;
+                    smoothOffsetX = 0; smoothOffsetY = 0; smoothOffsetZ = 0;
+                    inputHistory.length = 0;
+                    lastAckedSeq = -1;
+                    keys.w = false; keys.a = false; keys.s = false; keys.d = false;
+                    jumpPressed = false;
+                    if (localPlayerMesh) localPlayerMesh.position.set(localPos.x, localPos.y, localPos.z);
+                    currentPivotX = null;
+                    currentPivotY = null;
+                    currentPivotZ = null;
+                }
+            });
+
+            socket.on('world:settings_updated', (data) => {
+                if (!data.world || data.world.id !== currentWorldInfo?.id) return;
+                applyWorldAppearance({
+                    ...data.world,
+                    canManage: currentWorldInfo.canManage,
+                    canBuild: currentWorldInfo.canBuild,
+                });
+            });
+
+            socket.on('world:build_access', (data) => {
+                canBuild = Boolean(data.canBuild);
+                if (!canBuild) setBuildMode(false);
+                else setBuildMode(buildMode);
+            });
+
+            socket.on('world:travel_result', (data) => {
+                if (!resolvePendingWorldTravel(data) && data?.message) showToast(data.message);
+            });
+
             // --- Disconnect handling ---
             socket.on('disconnect', (reason) => {
                 console.warn('[Socket] Disconnected from server:', reason);
+                resolvePendingWorldTravel({ success: false, message: 'Connection lost during world travel.' });
                 if (sessionWasReplaced) return;
+                if (reason === 'ping timeout' || reason === 'transport close' || reason === 'transport error') {
+                    window.location.replace('/session-replaced.html?reason=connection-lost');
+                    return;
+                }
                 if (reason === 'io server disconnect') {
                     // Server forcefully terminated session
                     ScreenTransition.executeTransition(async () => {
@@ -2823,7 +3899,7 @@
                         let replayTime = clientSimTime - inputHistory.length * PHYSICS_DT;
                         for (const inp of inputHistory) {
                             replayTime += PHYSICS_DT;
-                            physicsStep(predictedState, inp, clientIsSolidAt, PC, PHYSICS_DT, replayTime);
+                            physicsStep(predictedState, inp, clientCollisionSource, PC, PHYSICS_DT, replayTime);
                         }
 
                         // 6. Compute visual correction offset (smooth, don't snap).
@@ -2862,18 +3938,82 @@
                 }
             });
 
-            // --- Block events ---
-            socket.on('block:placed', (data) => {
-                addBlock(data.x, data.y, data.z, data.type);
+            // --- Authoritative object events ---
+            socket.on('object:placed', (object) => {
+                if (object.requestId) {
+                    const pendingPlacement = pendingObjectPlacements.get(object.requestId);
+                    if (pendingPlacement) {
+                        const pendingObjectId = pendingPlacement.objectId;
+                        const queuedRemovalRequestId = pendingRemovalByObjectId.get(pendingObjectId);
+                        const queuedRemoval = queuedRemovalRequestId
+                            ? pendingObjectRemovals.get(queuedRemovalRequestId)
+                            : null;
+                        deleteObject(pendingObjectId);
+                        pendingPlacementByObjectId.delete(pendingObjectId);
+                        pendingObjectPlacements.delete(object.requestId);
+                        addObject(object, { visualOnly: Boolean(queuedRemoval) });
+                        if (queuedRemoval && queuedRemovalRequestId) {
+                            pendingRemovalByObjectId.delete(pendingObjectId);
+                            queuedRemoval.objectId = object.id;
+                            queuedRemoval.waitingForPlacement = false;
+                            pendingRemovalByObjectId.set(object.id, queuedRemovalRequestId);
+                            setObjectPendingRemoval(object.id, true);
+                            socket.emit('object:remove', { ...queuedRemoval.cell, requestId: queuedRemovalRequestId });
+                        }
+                    } else {
+                        addObject(object);
+                    }
+                } else {
+                    addObject(object);
+                }
             });
-
-            socket.on('block:removed', (data) => {
-                deleteBlock(data.x, data.y, data.z);
+            socket.on('object:removed', ({ objectId, requestId }) => {
+                const localRequestId = pendingRemovalByObjectId.get(objectId);
+                const predictedDustRequestId = localRequestId || requestId;
+                const hadPredictedDust = predictedDustRequestId && predictedObjectDustRequests.has(predictedDustRequestId);
+                if (localRequestId) clearPendingObjectRemoval(objectId, false);
+                if (hadPredictedDust) settlePredictedObjectDust(predictedDustRequestId, true);
+                const object = objectsById.get(objectId);
+                if (object && !hadPredictedDust) spawnObjectDust(object);
+                deleteObject(objectId);
+                if (localRequestId) flushPlacementsAfterRemoval(localRequestId);
             });
 
             // --- Rejected actions ---
             socket.on('request_rejected', (data) => {
                 console.warn(`[Rejected] ${data.action}: ${data.reason}`);
+                if (data.action === 'world:travel') {
+                    if (!resolvePendingWorldTravel({ success: false, message: data.reason || "Couldn't enter that world." })) {
+                        showToast(data.reason || "Couldn't enter that world.");
+                    }
+                    return;
+                }
+                if (data.action === 'object:place' && data.requestId) {
+                    const pendingPlacement = pendingObjectPlacements.get(data.requestId);
+                    const pendingObjectId = pendingPlacement?.objectId;
+                    if (pendingObjectId) {
+                        const queuedRemovalRequestId = pendingRemovalByObjectId.get(pendingObjectId);
+                        if (queuedRemovalRequestId) {
+                            pendingObjectRemovals.delete(queuedRemovalRequestId);
+                            pendingRemovalByObjectId.delete(pendingObjectId);
+                            settlePredictedObjectDust(queuedRemovalRequestId, false);
+                            flushPlacementsAfterRemoval(queuedRemovalRequestId);
+                        }
+                        pendingPlacementByObjectId.delete(pendingObjectId);
+                        deleteObject(pendingObjectId);
+                    }
+                    pendingObjectPlacements.delete(data.requestId);
+                    settlePredictedObjectDust(data.requestId, false);
+                } else if (data.action === 'object:remove' && data.requestId) {
+                    const pending = pendingObjectRemovals.get(data.requestId);
+                    if (pending) {
+                        clearPendingObjectRemoval(pending.objectId, false);
+                        rollbackPlacementsAfterRemovalRejection(data.requestId);
+                        restoreObjectGridOccupancy(pending.objectId, pending.releasedCells);
+                    }
+                    settlePredictedObjectDust(data.requestId, false);
+                }
+                if (data.action?.startsWith('object:')) showToast(data.reason || "You can't build there.");
             });
 
             // --- Chat (floating text from other players) ---
@@ -2927,13 +4067,69 @@
             // When chatMode is true, all alphabet/gameplay keys are disabled.
             let chatMode = false;
             let chatText = '';
+            let privateChatColorMix = 0;
+            let privateChatColorTarget = 0;
+            let privateChatColorFrom = 0;
+            let privateChatColorStartedAt = 0;
+            let privateChatColorFrame = 0;
+            const PRIVATE_CHAT_FILL_RGB = [169, 162, 176];
+            let publicTypingVisible = false;
             let chatEntryPending = false;
+            let buildMode = false;
+            let removeMode = false;
+            let canBuild = false;
+            let currentWorldInfo = null;
 
             const chatHintEl = document.getElementById('chat-hint');
+            const buildHintEl = document.getElementById('build-hint');
             const chatGradientEl = document.getElementById('chat-gradient-overlay');
+
+            function updateBuildHint() {
+                if (!buildHintEl) return;
+                if (!canBuild) buildHintEl.textContent = "You can't build here";
+                else if (!buildMode) buildHintEl.textContent = 'Press B to build';
+                else buildHintEl.textContent = removeMode
+                    ? 'Press X to build | B to hide'
+                    : 'Press X to remove | B to hide';
+            }
+
+            function updateChatTyping() {
+                if (chatText.startsWith('/')) {
+                    if (publicTypingVisible) socket.emit('chat:typing', { text: '' });
+                    publicTypingVisible = false;
+                    return;
+                }
+                socket.emit('chat:typing', { text: chatText });
+                publicTypingVisible = chatText.length > 0;
+            }
+
+            function clearPublicTyping() {
+                if (publicTypingVisible) socket.emit('chat:typing', { text: '' });
+                publicTypingVisible = false;
+            }
+
+            function setBuildMode(active) {
+                if (active && !canBuild) {
+                    buildMode = false;
+                    if (buildHintEl) buildHintEl.textContent = "You can't build here";
+                } else {
+                    buildMode = Boolean(active);
+                }
+                if (!buildMode) removeMode = false;
+                document.body.classList.toggle('build-mode', buildMode);
+                if (blockSearchInput) {
+                    blockSearchInput.disabled = !buildMode;
+                    if (!buildMode && document.activeElement === blockSearchInput) {
+                        blockSearchInput.blur();
+                    }
+                }
+                updateBuildHint();
+            }
 
             function setChatMode(active) {
                 chatMode = active;
+                if (active) removeMode = false;
+                updateBuildHint();
                 if (chatHintEl) {
                     if (active) {
                         chatHintEl.textContent = '. . .';
@@ -2965,11 +4161,16 @@
             }
 
             window.addEventListener('keydown', (e) => {
+                if (worldSettingsOverlay.classList.contains('visible')) {
+                    if (e.key === 'Escape') closeWorldSettings();
+                    return;
+                }
                 // --- CHAT MODE INPUT ---
                 if (chatMode) {
                     e.preventDefault();
                     if (e.key === 'Escape') {
                         // Cancel chat.
+                        clearPublicTyping();
                         chatText = '';
                         setChatMode(false);
                         updateLocalChatSprite();
@@ -2977,14 +4178,13 @@
                     }
                     if (e.key === 'Enter') {
                         // Release the chat message.
-                        releaseChat();
+                        releaseChat(true, true);
                         return;
                     }
                     if (e.key === 'Backspace') {
                         chatText = chatText.slice(0, -1);
                         updateLocalChatSprite();
-                        // Send typing update to server for real-time display.
-                        socket.emit('chat:typing', { text: chatText });
+                        updateChatTyping();
                         return;
                     }
                     // Only accept printable single characters.
@@ -2992,10 +4192,10 @@
                         if (chatText.length < CHAT_MAX_LENGTH) {
                             chatText += e.key;
                             updateLocalChatSprite();
-                            socket.emit('chat:typing', { text: chatText });
+                            updateChatTyping();
                         }
                         // Auto-release if at max length (stay in chat mode).
-                        if (chatText.length >= CHAT_MAX_LENGTH) {
+                        if (chatText.length >= CHAT_MAX_LENGTH && !chatText.startsWith('/')) {
                             releaseChat(false);
                         }
                     }
@@ -3012,18 +4212,45 @@
                     return;
                 }
 
+                // Toggle removal mode with X while building.
+                if (e.key.toLowerCase() === 'x') {
+                    if (buildMode && !e.repeat) {
+                        removeMode = !removeMode;
+                        updateBuildHint();
+                        e.preventDefault();
+                    }
+                    return;
+                }
+
+                // Flip the over-the-shoulder camera without changing its
+                // offset magnitude. Chat mode and focused text fields are
+                // handled above, so V remains available for normal gameplay.
+                if (e.key.toLowerCase() === 'v') {
+                    e.preventDefault();
+                    if (!e.repeat) targetShoulderSide *= -1;
+                    return;
+                }
+
                 // Press "Tab" to focus block search input (discovery system)
                 if (e.key === 'Tab' && !chatMode) {
+                    if (!buildMode) return;
                     e.preventDefault();
                     blockSearchInput.focus();
                     return;
                 }
 
                 // Number shortcuts 1-9 and 0 to select from visible block slots
-                if (!chatMode && ((e.key >= '1' && e.key <= '9') || e.key === '0')) {
+                if (buildMode && !chatMode && ((e.key >= '1' && e.key <= '9') || e.key === '0')) {
                     const slotIndex = e.key === '0' ? 9 : parseInt(e.key, 10) - 1;
                     selectSlotByIndex(slotIndex);
                     e.preventDefault();
+                    return;
+                }
+
+                if (e.key.toLowerCase() === 'b') {
+                    e.preventDefault();
+                    if (e.repeat) return;
+                    setBuildMode(!buildMode);
                     return;
                 }
 
@@ -3162,9 +4389,12 @@
 
             // Creates an outlined text sprite with word wrapping.
             // Uses the CHAT_* config constants for sizing.
-            function createTextSprite(text, maxWidth) {
+            function createTextSprite(text, maxWidth, options = {}) {
                 const cnv = document.createElement('canvas');
                 const ctx = cnv.getContext('2d');
+                const fillOpacity = Math.max(0, Math.min(1, options.fillOpacity ?? 1));
+                const fillColor = options.fillColor ?? '#ffffff';
+                const outlineColor = options.outlineColor ?? '#000000';
                 const fontSize = CHAT_FONT_SIZE;
                 const lineHeight = fontSize * CHAT_LINE_HEIGHT;
                 const padding = 16;
@@ -3236,12 +4466,15 @@
                 // Draw each line with smooth rounded outline stroke (eliminating miter spikes).
                 for (let i = 0; i < lines.length; i++) {
                     const cy = padding + lineHeight * (i + 0.5);
+                    ctx.globalAlpha = 1;
                     ctx.lineWidth = CHAT_OUTLINE_WIDTH;
-                    ctx.strokeStyle = '#000000';
+                    ctx.strokeStyle = outlineColor;
                     ctx.strokeText(lines[i], cx, cy);
-                    ctx.fillStyle = '#ffffff';
+                    ctx.globalAlpha = fillOpacity;
+                    ctx.fillStyle = fillColor;
                     ctx.fillText(lines[i], cx, cy);
                 }
+                ctx.globalAlpha = 1;
 
                 const texture = new THREE.CanvasTexture(cnv);
                 texture.minFilter = THREE.NearestFilter;
@@ -3270,17 +4503,55 @@
             function updateLocalChatSprite() {
                 // Remove old sprite.
                 if (localChatSprite) {
-                    scene.remove(localChatSprite);
+                    textOverlayScene.remove(localChatSprite);
                     localChatSprite.material.map.dispose();
                     localChatSprite.material.dispose();
                     localChatSprite = null;
                 }
 
-                if (!chatMode || chatText.length === 0) return;
+                if (!chatMode || chatText.length === 0) {
+                    chatGradientEl.classList.remove('private');
+                    privateChatColorTarget = 0;
+                    privateChatColorFrom = 0;
+                    privateChatColorMix = 0;
+                    if (privateChatColorFrame) cancelAnimationFrame(privateChatColorFrame);
+                    privateChatColorFrame = 0;
+                    return;
+                }
 
-                localChatSprite = createTextSprite(chatText, CHAT_WRAP_WIDTH);
-                scene.add(localChatSprite);
+                const isPrivate = chatText.startsWith('/');
+                chatGradientEl.classList.toggle('private', isPrivate);
+                const nextColorTarget = isPrivate ? 1 : 0;
+                if (nextColorTarget !== privateChatColorTarget) {
+                    privateChatColorFrom = privateChatColorMix;
+                    privateChatColorTarget = nextColorTarget;
+                    privateChatColorStartedAt = performance.now();
+                    if (!privateChatColorFrame) {
+                        privateChatColorFrame = requestAnimationFrame(animatePrivateChatColor);
+                    }
+                }
+
+                const colorProgress = privateChatColorMix;
+                const color = `rgb(${PRIVATE_CHAT_FILL_RGB.map(channel =>
+                    Math.round(255 + (channel - 255) * colorProgress)
+                ).join(',')})`;
+                localChatSprite = createTextSprite(chatText, CHAT_WRAP_WIDTH, { fillColor: color });
+                textOverlayScene.add(localChatSprite);
                 // Position will be updated each frame in animate().
+            }
+
+            function animatePrivateChatColor(now) {
+                const progress = Math.min(1, (now - privateChatColorStartedAt) / 240);
+                const eased = progress * progress * (3 - 2 * progress);
+                privateChatColorMix = privateChatColorFrom +
+                    (privateChatColorTarget - privateChatColorFrom) * eased;
+                updateLocalChatSprite();
+                if (progress < 1) {
+                    privateChatColorFrame = requestAnimationFrame(animatePrivateChatColor);
+                } else {
+                    privateChatColorMix = privateChatColorTarget;
+                    privateChatColorFrame = 0;
+                }
             }
 
             // Refresh any sprites drawn while the configured chat font loaded.
@@ -3289,12 +4560,12 @@
                 for (const remote of remotePlayers.values()) {
                     if (!remote.chatSprite || !remote.chatText) continue;
                     const position = remote.chatSprite.position.clone();
-                    scene.remove(remote.chatSprite);
+                    textOverlayScene.remove(remote.chatSprite);
                     remote.chatSprite.material.map.dispose();
                     remote.chatSprite.material.dispose();
                     remote.chatSprite = createTextSprite(remote.chatText, CHAT_WRAP_WIDTH);
                     remote.chatSprite.position.copy(position);
-                    scene.add(remote.chatSprite);
+                    textOverlayScene.add(remote.chatSprite);
                 }
             });
 
@@ -3302,7 +4573,7 @@
                 if (!text || text.trim().length === 0) return;
                 const sprite = createTextSprite(text, CHAT_WRAP_WIDTH);
                 sprite.position.set(worldX, worldY, worldZ);
-                scene.add(sprite);
+                textOverlayScene.add(sprite);
                 releasedChatSprites.push({
                     sprite,
                     age: 0,
@@ -3311,26 +4582,51 @@
                 });
             }
 
-            function releaseChat(exitChatMode = true) {
+            function releaseChat(exitChatMode = true, explicitSubmit = false) {
                 if (chatText.trim().length > 0) {
-                    // Send chat message to server.
-                    socket.emit('chat:message', { message: chatText.trim() });
+                    const message = chatText.trim();
+                    const isPrivate = message.startsWith('/');
+                    const commandText = isPrivate ? message.slice(1).trim() : message;
+                    const homeCommand = explicitSubmit && /^to\s+home$/i.test(commandText);
+                    const travelMatch = explicitSubmit && commandText.match(/^to\s+(.+)$/i);
+                    if (isPrivate) {
+                        clearPublicTyping();
+                        if (!explicitSubmit) {
+                            // Auto-release never sends slash-prefixed input as chat.
+                        } else if (homeCommand) {
+                            void travelWithScreenTransition({ home: true });
+                        } else if (travelMatch) {
+                            void travelWithScreenTransition({ name: travelMatch[1].trim() });
+                        } else {
+                            showToast('Unknown command.');
+                        }
+                    } else if (homeCommand) {
+                        clearPublicTyping();
+                        void travelWithScreenTransition({ home: true });
+                    } else if (travelMatch) {
+                        clearPublicTyping();
+                        void travelWithScreenTransition({ name: travelMatch[1].trim() });
+                    } else {
+                        // Send chat message to server.
+                        socket.emit('chat:message', { message });
+                        publicTypingVisible = false;
 
-                    // Release from the player's current position using the
-                    // same yaw-rotated offset the animate loop uses, so there
-                    // is zero positional jump.
-                    const off = chatWorldOffset(CHAT_OFFSET_X, CHAT_OFFSET_Y, CHAT_OFFSET_Z, cameraYaw);
-                    const releaseX = localPos.x + off.x;
-                    const releaseY = localPos.y + off.y;
-                    const releaseZ = localPos.z + off.z;
+                        // Release from the player's current position using the
+                        // same yaw-rotated offset the animate loop uses, so there
+                        // is zero positional jump.
+                        const off = chatWorldOffset(CHAT_OFFSET_X, CHAT_OFFSET_Y, CHAT_OFFSET_Z, cameraYaw);
+                        const releaseX = localPos.x + off.x;
+                        const releaseY = localPos.y + off.y;
+                        const releaseZ = localPos.z + off.z;
 
-                    createReleasedChatSprite(chatText.trim(), releaseX, releaseY, releaseZ);
+                        createReleasedChatSprite(message, releaseX, releaseY, releaseZ);
+                    }
                 }
                 chatText = '';
                 if (exitChatMode) setChatMode(false);
                 // Remove typing sprite.
                 if (localChatSprite) {
-                    scene.remove(localChatSprite);
+                    textOverlayScene.remove(localChatSprite);
                     localChatSprite.material.map.dispose();
                     localChatSprite.material.dispose();
                     localChatSprite = null;
@@ -3344,7 +4640,7 @@
                 remote.chatText = data.text || '';
                 // Remove old typing sprite.
                 if (remote.chatSprite) {
-                    scene.remove(remote.chatSprite);
+                    textOverlayScene.remove(remote.chatSprite);
                     remote.chatSprite.material.map.dispose();
                     remote.chatSprite.material.dispose();
                     remote.chatSprite = null;
@@ -3354,79 +4650,89 @@
                     // Initial position (updated each frame in animate loop).
                     const position = getRemoteChatPosition(remote);
                     remote.chatSprite.position.set(position.x, position.y, position.z);
-                    scene.add(remote.chatSprite);
+                    textOverlayScene.add(remote.chatSprite);
                 }
             });
 
             // ================================================================
-            // BLOCK DISCOVERY & SELECTION SYSTEM
+            // OBJECT DISCOVERY & SELECTION SYSTEM
             // ================================================================
 
-            const blockMap = new Map();
-            for (const b of blockCatalog) {
-                blockMap.set(b.id, b);
+            const objectMap = new Map();
+            for (const b of blockCatalog.filter((entry) => entry.buildable !== false)) {
+                objectMap.set(b.id, b);
             }
 
-            function getCatalogBlock(id) {
+            function getCatalogObject(id) {
                 if (!id) return null;
-                return blockMap.get(id) || (id === 'wood' ? blockMap.get('wood_planks') : null);
+                return objectMap.get(id) || null;
             }
 
-            // Player's 10 recently selected blocks (persisted in MongoDB user profile)
-            let recentBlocks = [];
-            if (user.recentBlocks && Array.isArray(user.recentBlocks) && user.recentBlocks.length > 0) {
-                recentBlocks = user.recentBlocks.filter(id => blockMap.has(id));
+            // Player's 10 recently selected objects (persisted in MongoDB user profile)
+            let recentObjects = [];
+            if (user.recentObjects && Array.isArray(user.recentObjects) && user.recentObjects.length > 0) {
+                recentObjects = user.recentObjects.filter(id => objectMap.has(id));
             }
-            if (recentBlocks.length < 10) {
+            if (recentObjects.length < 10) {
                 for (const defId of defaultRecent) {
-                    if (!recentBlocks.includes(defId) && blockMap.has(defId)) {
-                        recentBlocks.push(defId);
+                    if (!recentObjects.includes(defId) && objectMap.has(defId)) {
+                        recentObjects.push(defId);
                     }
-                    if (recentBlocks.length >= 10) break;
+                    if (recentObjects.length >= 10) break;
                 }
             }
 
-            function loadRecentBlocksFromServer(serverRecent) {
+            function loadRecentObjectsFromServer(serverRecent) {
                 if (!Array.isArray(serverRecent)) return;
-                const valid = serverRecent.filter(id => blockMap.has(id));
+                const valid = serverRecent.filter(id => objectMap.has(id));
                 if (valid.length > 0) {
-                    recentBlocks = valid;
-                    if (!recentBlocks.includes(selectedBlockId)) {
-                        selectedBlockId = recentBlocks[0];
+                    recentObjects = valid;
+                    if (!recentObjects.includes(selectedObjectId)) {
+                        selectedObjectId = recentObjects[0];
                     }
                     renderSlots();
                 }
             }
 
-            let selectedBlockId = recentBlocks[0] || 'dirt';
+            let selectedObjectId = recentObjects[0] || 'vase';
             let currentSearchQuery = '';
 
             const blockPanel = document.getElementById('block-panel');
             const blockSearchInput = document.getElementById('block-search-input');
             const blockSlotsContainer = document.getElementById('block-slots');
 
-            let currentSlots = []; // Currently displayed 10 slots (either search results or recent blocks)
+            const updateBuildHintPosition = () => {
+                if (!blockPanel || !buildHintEl) return;
+                const height = blockPanel.getBoundingClientRect().height;
+                document.documentElement.style.setProperty('--block-panel-height', `${height}px`);
+            };
+            if (blockPanel && typeof ResizeObserver !== 'undefined') {
+                new ResizeObserver(updateBuildHintPosition).observe(blockPanel);
+            }
+            window.addEventListener('resize', updateBuildHintPosition);
 
-            function updateRecentBlocks(blockId) {
-                const idx = recentBlocks.indexOf(blockId);
+            let currentSlots = []; // Currently displayed 10 slots (either search results or recent objects)
+
+            function updateRecentObjects(objectId) {
+                const idx = recentObjects.indexOf(objectId);
                 if (idx !== -1) {
-                    recentBlocks.splice(idx, 1);
+                    recentObjects.splice(idx, 1);
                 }
-                recentBlocks.unshift(blockId);
-                if (recentBlocks.length > 10) {
-                    recentBlocks = recentBlocks.slice(0, 10);
+                recentObjects.unshift(objectId);
+                if (recentObjects.length > 10) {
+                    recentObjects = recentObjects.slice(0, 10);
                 }
 
-                // Persist recent blocks to server (MongoDB profile)
+                // Persist recent objects to server (MongoDB profile)
                 if (socket.connected) {
-                    socket.emit('player:recent_blocks', { recentBlocks });
+                    socket.emit('player:recent_objects', { recentObjects });
                 }
             }
 
-            function selectBlock(blockId) {
-                if (!blockMap.has(blockId)) return;
-                selectedBlockId = blockId;
-                updateRecentBlocks(blockId);
+            function selectObject(objectId) {
+                if (!objectMap.has(objectId)) return;
+                selectedObjectId = objectId;
+                updateRecentObjects(objectId);
                 renderSlots();
             }
 
@@ -3434,18 +4740,18 @@
                 if (index < 0 || index >= currentSlots.length) return;
                 const block = currentSlots[index];
                 if (block) {
-                    selectBlock(block.id);
+                    selectObject(block.id);
                 }
             }
 
             function getActiveSlots() {
                 if (currentSearchQuery === '') {
-                    return recentBlocks.map(id => getCatalogBlock(id)).filter(Boolean);
+                    return recentObjects.map(id => getCatalogObject(id)).filter(Boolean);
                 }
                 const q = currentSearchQuery.toLowerCase();
-                const matches = blockCatalog.filter(b =>
+                const matches = blockCatalog.filter(b => b.buildable !== false && (
                     b.name.toLowerCase().includes(q) || b.id.toLowerCase().includes(q)
-                );
+                ));
                 return matches.slice(0, 10);
             }
 
@@ -3459,7 +4765,7 @@
 
                     const slotEl = document.createElement('div');
                     slotEl.className = 'block-slot' + (block ? '' : ' empty');
-                    if (block && block.id === selectedBlockId) {
+                    if (block && block.id === selectedObjectId) {
                         slotEl.classList.add('active');
                     }
 
@@ -3483,7 +4789,8 @@
 
                         slotEl.addEventListener('click', (e) => {
                             e.stopPropagation();
-                            selectBlock(block.id);
+                            if (!buildMode) return;
+                            selectObject(block.id);
                         });
                     } else {
                         const emptyNameEl = document.createElement('span');
@@ -3499,75 +4806,132 @@
 
             // Search input live filtering
             blockSearchInput.addEventListener('input', () => {
+                if (!buildMode) return;
                 currentSearchQuery = blockSearchInput.value.trim();
                 renderSlots();
             });
 
             // Enter auto-selects top result (if present) and exits search input mode; Escape or Tab blurs
             blockSearchInput.addEventListener('keydown', (e) => {
+                if (!buildMode) return;
                 if (e.key === 'Enter') {
                     e.preventDefault();
                     e.stopPropagation();
                     if (currentSlots.length > 0 && currentSlots[0]) {
-                        selectBlock(currentSlots[0].id);
+                        selectObject(currentSlots[0].id);
                     }
                     blockSearchInput.blur();
                 } else if (e.key === 'Escape' || e.key === 'Tab') {
                     e.preventDefault();
+                    e.stopPropagation();
                     blockSearchInput.blur();
                 }
             });
 
             // Initial slot rendering
+            setBuildMode(false);
             renderSlots();
 
             // ================================================================
-            // BLOCK INTERACTION (RAYCASTING, PLACEMENT & REMOVAL)
+            // GRID SURFACE INTERACTION (RAYCASTING, PLACEMENT & REMOVAL)
             // ================================================================
 
             // In 3rd person, the camera is ~4.5 units behind the player.
-            // raycaster.far = 30 ensures rays from the camera reach the world in front,
-            // while PLAYER_REACH ensures blocks are only placed/removed within 7.5 units of the character.
+            // Occupancy proxies provide the build ray targets; visible meshes are not raycast targets.
             const raycaster = new THREE.Raycaster();
             raycaster.far = 30;
-            const PLAYER_REACH = 7.5; // Max interaction distance from player
-            const PLAYER_INTERACTION_RANGE = 7.5; // Max distance from player to target another player; tune here.
-
-            // Highlight box that displays a clean, bright white outer silhouette
-            // around the currently targeted block.
-            // Uses EdgesGeometry to extract only the 12 outer box edges (eliminating all diagonal face/triangle lines)
-            // with solid bright white color and depth testing so back edges inside the block stay hidden.
-            const highlightGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.004, 1.004, 1.004));
-            const highlightMat = new THREE.LineBasicMaterial({
-                color: 0xffffff,
-                transparent: false,
-                depthTest: true,
-                depthWrite: false,
+            const PLAYER_REACH = 15; // Build interactions reach twice as far as before.
+            const PLAYER_INTERACTION_RANGE = 22.5; // Player profile targeting reach is three times the original range.
+            const surfaceGridMaterial = new THREE.ShaderMaterial({
+                transparent: true, depthWrite: false, side: THREE.DoubleSide,
+                uniforms: {
+                    uHit: { value: new THREE.Vector2() },
+                    uCell: { value: GRID_CELL_SIZE },
+                    uInvalid: { value: 0 },
+                },
+                vertexShader: `varying vec2 vLocal; void main(){ vLocal=position.xy; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+                fragmentShader: `
+                    varying vec2 vLocal; uniform vec2 uHit; uniform float uCell; uniform float uInvalid;
+                    void main(){
+                        vec2 cellPhase = fract(vLocal/uCell);
+                        vec2 grid = min(cellPhase, 1.0-cellPhase);
+                        float line = min(grid.x,grid.y);
+                        float pixelWidth = max(fwidth(line), 0.00001);
+                        float fade = 1.0-smoothstep(0.08,1.25,distance(vLocal,uHit));
+                        float alpha = (1.0-smoothstep(pixelWidth*0.5,pixelWidth*2.5,line))*fade*0.75;
+                        if(alpha<0.015) discard;
+                        vec3 validColor=vec3(0.88,0.96,0.9);
+                        vec3 invalidColor=vec3(1.0,0.12,0.12);
+                        gl_FragColor=vec4(mix(validColor,invalidColor,uInvalid),alpha);
+                    }`,
             });
-            const highlightBox = new THREE.LineSegments(highlightGeo, highlightMat);
-            highlightBox.renderOrder = 10;
-            highlightBox.visible = false;
-            scene.add(highlightBox);
+            const surfaceGrid = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), surfaceGridMaterial);
+            surfaceGrid.userData.excludeFromContours = true;
+            surfaceGrid.visible = false;
+            surfaceGrid.renderOrder = 5;
+            scene.add(surfaceGrid);
+            const nearestGridPoint = new THREE.Mesh(
+                new THREE.CircleGeometry(0.045, 16),
+                new THREE.MeshBasicMaterial({ color: 0xd8f5df, transparent: true, opacity: 0.72, depthWrite: false, side: THREE.DoubleSide })
+            );
+            nearestGridPoint.userData.excludeFromContours = true;
+            nearestGridPoint.visible = false;
+            nearestGridPoint.renderOrder = 6;
+            scene.add(nearestGridPoint);
+            const objectOriginPoint = new THREE.Mesh(
+                new THREE.SphereGeometry(0.045, 16, 12),
+                new THREE.MeshBasicMaterial({ color: 0xd8f5df, transparent: true, opacity: 0.72, depthWrite: false })
+            );
+            objectOriginPoint.userData.excludeFromContours = true;
+            objectOriginPoint.visible = false;
+            objectOriginPoint.renderOrder = 7;
+            scene.add(objectOriginPoint);
+            let currentBuildTarget = null;
 
-            // Cast a ray from crosshair (center of screen) and find the closest reachable block.
-            function getTargetBlock() {
-                raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
-
-                const meshArray = Array.from(blockMeshes.values());
-                const intersects = raycaster.intersectObjects(meshArray);
-
-                for (const hit of intersects) {
-                    // Check reach distance from player's body, not from the camera
-                    const distFromPlayer = Math.hypot(
-                        hit.point.x - localPos.x,
-                        hit.point.y - localPos.y,
-                        hit.point.z - localPos.z
-                    );
-                    if (distFromPlayer <= PLAYER_REACH) {
-                        return hit;
-                    }
+            function updateBuildMarkerScreenSize() {
+                const viewportHeight = canvas.clientHeight || window.innerHeight;
+                const worldUnitsPerPixelAtDistance = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)) / viewportHeight;
+                const markerDiameterPixels = 10;
+                for (const marker of [nearestGridPoint, objectOriginPoint]) {
+                    const distance = camera.position.distanceTo(marker.position);
+                    const worldDiameter = distance * worldUnitsPerPixelAtDistance * markerDiameterPixels;
+                    marker.scale.setScalar(worldDiameter / 0.09);
                 }
+            }
 
+            function getTargetBuildSurface() {
+                raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+                const targets = [...occupiedCellMeshes.values(), ...anchorSurfaceMeshes];
+                for (const hit of raycaster.intersectObjects(targets, false)) {
+                    const distFromPlayer = hit.point.distanceTo(new THREE.Vector3(localPos.x, localPos.y, localPos.z));
+                    if (distFromPlayer > PLAYER_REACH) continue;
+                    const normal = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+                    const axes = [normal.x, normal.y, normal.z];
+                    let axis = 0;
+                    if (Math.abs(axes[1]) > Math.abs(axes[axis])) axis = 1;
+                    if (Math.abs(axes[2]) > Math.abs(axes[axis])) axis = 2;
+                    normal.set(0, 0, 0);
+                    if (axis === 0) normal.x = Math.sign(axes[axis]);
+                    else if (axis === 1) normal.y = Math.sign(axes[axis]);
+                    else normal.z = Math.sign(axes[axis]);
+                    const ud = hit.object.userData;
+                    if (ud.isAnchorSurface) {
+                        const insidePoint = hit.point.clone().addScaledVector(normal, -0.001);
+                        const hitCell = new THREE.Vector3(
+                            Math.round(insidePoint.x / GRID_CELL_SIZE) * GRID_CELL_SIZE,
+                            Math.round(insidePoint.y / GRID_CELL_SIZE) * GRID_CELL_SIZE,
+                            Math.round(insidePoint.z / GRID_CELL_SIZE) * GRID_CELL_SIZE
+                        );
+                        return { hit, normal, objectId: ud.objectId, cell: {
+                            x: Math.round(insidePoint.x / GRID_CELL_SIZE) + normal.x,
+                            y: Math.round(insidePoint.y / GRID_CELL_SIZE) + normal.y,
+                            z: Math.round(insidePoint.z / GRID_CELL_SIZE) + normal.z,
+                        }, hitCellPosition: hitCell };
+                    }
+                    return { hit, normal, objectId: ud.objectId, cell: {
+                        x: ud.cellX + normal.x, y: ud.cellY + normal.y, z: ud.cellZ + normal.z,
+                    }, hitCellPosition: hit.object.position };
+                }
                 return null;
             }
 
@@ -3589,67 +4953,244 @@
                 return null;
             }
 
-            // Left-click (button 0): remove block
-            // Right-click (button 2): place block
+            function getPlacementValidation(surface, cell = surface?.cell) {
+                if (!surface || !cell || !canBuild) return { valid: false, reason: 'permission', overlapIds: new Set() };
+                const definition = objectDefinitions.get(selectedObjectId);
+                if (!definition || definition.buildable === false) return { valid: false, reason: 'object', overlapIds: new Set() };
+                for (const [dx, dy, dz] of definition.occupiedCells) {
+                    const x = cell.x + dx;
+                    const y = cell.y + dy;
+                    const z = cell.z + dz;
+                    if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(z) ||
+                        x < -60 || x > 60 || z < -60 || z > 60 || y < -20 || y > 200) {
+                        return { valid: false, reason: 'bounds', overlapIds: new Set() };
+                    }
+                }
+                if (isProtectedObjectTarget(selectedObjectId, cell.x, cell.z)) {
+                    return { valid: false, reason: 'protected', overlapIds: new Set() };
+                }
+
+                const overlapIds = new Set();
+                let overlapCount = 0;
+                for (const [dx, dy, dz] of definition.occupiedCells) {
+                    const occupyingId = occupiedCellToObject.get(blockKey(cell.x + dx, cell.y + dy, cell.z + dz));
+                    if (occupyingId) {
+                        overlapIds.add(occupyingId);
+                        overlapCount++;
+                    }
+                }
+                if (overlapCount) return { valid: false, reason: 'overlap', overlapIds, overlapCount };
+
+                const halfHeight = window.Physics.capsuleHalfHeight(PC);
+                const radius = PC.capsuleRadius;
+                const minY = localPos.y - halfHeight;
+                const maxY = localPos.y + halfHeight;
+                const intersectsPlayer = definition.occupiedCells.some(([dx, dy, dz]) => {
+                    const cx = (cell.x + dx) * GRID_CELL_SIZE;
+                    const cy = (cell.y + dy) * GRID_CELL_SIZE;
+                    const cz = (cell.z + dz) * GRID_CELL_SIZE;
+                    return Math.abs(localPos.x - cx) < GRID_CELL_SIZE / 2 + radius &&
+                        Math.abs(localPos.z - cz) < GRID_CELL_SIZE / 2 + radius &&
+                        cy + GRID_CELL_SIZE / 2 > minY && cy - GRID_CELL_SIZE / 2 < maxY;
+                });
+                return intersectsPlayer
+                    ? { valid: false, reason: 'player', overlapIds: new Set() }
+                    : { valid: true, reason: null, overlapIds: new Set() };
+            }
+
+            function getPlacementCandidate(surface) {
+                const requestedCell = { ...surface.cell };
+                const original = getPlacementValidation(surface, requestedCell);
+                if (original.valid || original.reason !== 'overlap') {
+                    return { cell: requestedCell, valid: original.valid, reason: original.reason, corrected: false };
+                }
+
+                const delta = {
+                    x: Math.round(surface.normal.x),
+                    y: Math.round(surface.normal.y),
+                    z: Math.round(surface.normal.z),
+                };
+                if (Math.abs(delta.x) + Math.abs(delta.y) + Math.abs(delta.z) !== 1) {
+                    return { cell: requestedCell, valid: false, reason: 'overlap', corrected: false };
+                }
+
+                let bestCell = requestedCell;
+                let bestOverlapCount = original.overlapCount;
+                for (let distance = 1; distance <= 240; distance++) {
+                    const cell = {
+                        x: requestedCell.x + delta.x * distance,
+                        y: requestedCell.y + delta.y * distance,
+                        z: requestedCell.z + delta.z * distance,
+                    };
+                    const validation = getPlacementValidation(surface, cell);
+                    if (validation.valid) return { cell, valid: true, reason: null, corrected: true };
+                    if (validation.reason !== 'overlap') break;
+                    // Keep stepping outward only while each grid step reduces
+                    // the number of occupied placement cells that collide.
+                    if (validation.overlapCount >= bestOverlapCount) break;
+                    bestCell = cell;
+                    bestOverlapCount = validation.overlapCount;
+                }
+                const corrected = bestCell !== requestedCell;
+                return { cell: bestCell, valid: false, reason: 'overlap', corrected };
+            }
+
+            function updateInteractionHighlights() {
+                const canTarget = pointerLocked && !chatMode;
+                const targetPlayer = canTarget ? getTargetPlayer() : null;
+                const surface = buildMode && canTarget ? getTargetBuildSurface() : null;
+                const surfaceWins = surface && (!targetPlayer || surface.hit.distance < targetPlayer.hit.distance);
+                currentBuildTarget = surfaceWins ? surface : null;
+                const placement = surfaceWins && !removeMode ? getPlacementCandidate(surface) : null;
+                const hitObject = surfaceWins ? objectsById.get(surface.objectId) : null;
+                const hitDefinition = hitObject ? objectDefinitions.get(hitObject.type) : null;
+                const highlightedTargetId = buildMode && removeMode && surfaceWins && !hitDefinition?.isAnchor
+                    ? surface.objectId
+                    : null;
+                updateObjectHighlight(highlightedTargetId);
+                surfaceGrid.visible = Boolean(surfaceWins && !removeMode);
+                nearestGridPoint.visible = Boolean(surfaceWins && !removeMode);
+                objectOriginPoint.visible = Boolean(surfaceWins && placement && !removeMode);
+                const placementInvalid = Boolean(surfaceWins) && !placement?.valid;
+                surfaceGridMaterial.uniforms.uInvalid.value = placementInvalid ? 1 : 0;
+                nearestGridPoint.material.color.setHex(placementInvalid ? 0xff3333 : 0xd8f5df);
+                objectOriginPoint.material.color.setHex(placementInvalid ? 0xff3333 : 0xd8f5df);
+                setPlacementGhostType(selectedObjectId);
+                updatePlacementGhost(surfaceWins && !removeMode && placement ? placement.cell : null, Boolean(placement?.valid));
+                if (surfaceWins) {
+                    const normal = surface.normal;
+                    surfaceGrid.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
+                    nearestGridPoint.quaternion.copy(surfaceGrid.quaternion);
+                    const hitCell = surface.hitCellPosition || surface.hit.object.position;
+                    surfaceGrid.position.copy(hitCell).addScaledVector(normal, GRID_CELL_SIZE / 2 + 0.006);
+                    const gridQuaternionInverse = surfaceGrid.quaternion.clone().invert();
+                    const localHit = surface.hit.point.clone().sub(surfaceGrid.position).applyQuaternion(gridQuaternionInverse);
+                    const snappedGridPoint = new THREE.Vector3(
+                        Math.round(localHit.x / GRID_CELL_SIZE) * GRID_CELL_SIZE,
+                        Math.round(localHit.y / GRID_CELL_SIZE) * GRID_CELL_SIZE,
+                        0.009
+                    );
+                    const gridPointPosition = snappedGridPoint.clone()
+                        .applyQuaternion(surfaceGrid.quaternion)
+                        .add(surfaceGrid.position);
+                    nearestGridPoint.position.copy(gridPointPosition);
+                    if (placement) {
+                        const correctionOnGrid = new THREE.Vector3(
+                            (placement.cell.x - surface.cell.x) * GRID_CELL_SIZE,
+                            (placement.cell.y - surface.cell.y) * GRID_CELL_SIZE,
+                            (placement.cell.z - surface.cell.z) * GRID_CELL_SIZE
+                        );
+                        // The sphere represents the corrected placement cell,
+                        // so preserve the helper's full 3D cell offset even
+                        // when it moves away from the visible grid plane.
+                        objectOriginPoint.position.copy(gridPointPosition).add(correctionOnGrid);
+                    }
+                    surfaceGridMaterial.uniforms.uHit.value.set(localHit.x, localHit.y);
+                }
+                for (const remote of remotePlayers.values()) {
+                    if (remote.nameTag) remote.nameTag.material.color.setHex(targetPlayer?.player === remote ? 0xfff2cc : 0xffffff);
+                }
+            }
+
+            function isProtectedObjectTarget(type, x, z) {
+                const { center, protectedRadius = 0 } = currentWorldInfo || {};
+                const definition = objectDefinitions.get(type);
+                if (!center || protectedRadius <= 0 || !definition) return false;
+                return definition.occupiedCells.some(([dx, , dz]) => {
+                    const cellX = x + dx, cellZ = z + dz;
+                    const worldX = cellX * GRID_CELL_SIZE, worldZ = cellZ * GRID_CELL_SIZE;
+                    const nearestX = Math.max(Math.abs(worldX - center.x) - GRID_CELL_SIZE / 2, 0);
+                    const nearestZ = Math.max(Math.abs(worldZ - center.z) - GRID_CELL_SIZE / 2, 0);
+                    return Math.hypot(nearestX, nearestZ) < protectedRadius;
+                });
+            }
+
             document.addEventListener('mousedown', (e) => {
                 const isTyping = document.activeElement && (
-                    document.activeElement.tagName === 'INPUT' ||
-                    document.activeElement.tagName === 'TEXTAREA'
+                    document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA'
                 );
-                if (!pointerLocked || chatMode || isTyping) return;
-
-                if (e.button === 0) {
-                    const targetPlayer = getTargetPlayer();
-                    const targetBlock = getTargetBlock();
-                    if (targetPlayer && (!targetBlock || targetPlayer.hit.distance < targetBlock.distance)) {
-                        e.preventDefault();
-                        window.openPlayerProfile(targetPlayer.socketId);
-                        if (document.pointerLockElement) document.exitPointerLock();
-                        return;
-                    }
-                    // Left-click: remove the block you're looking at
-                    const hit = getTargetBlock();
-                    if (!hit) return;
-
-                    const { x, y, z } = hit.object.userData;
-                    socket.emit('block:remove', { x, y, z });
-                    // Optimistic local removal
-                    deleteBlock(x, y, z);
-                } else if (e.button === 2) {
-                    // Right-click: place a block adjacent to the targeted face
-                    const hit = getTargetBlock();
-                    if (!hit || !hit.face) return;
-
-                    const normal = hit.face.normal.clone();
-                    normal.transformDirection(hit.object.matrixWorld);
-
-                    const { x, y, z } = hit.object.userData;
-                    const nx = Math.round(x + normal.x);
-                    const ny = Math.round(y + normal.y);
-                    const nz = Math.round(z + normal.z);
-
-                    // Don't place a block inside the player character
-                    const _hh = window.Physics.capsuleHalfHeight(window.Physics.PHYSICS_CONFIG);
-                    const _r = window.Physics.PHYSICS_CONFIG.capsuleRadius;
-                    const feetY = localPos.y - _hh;
-                    const headY = localPos.y + _hh;
-                    if (Math.abs(localPos.x - nx) < (0.5 + _r) &&
-                        Math.abs(localPos.z - nz) < (0.5 + _r) &&
-                        ny >= Math.floor(feetY) && ny <= Math.ceil(headY)) {
-                        return;
-                    }
-
-                    const blockType = selectedBlockId || 'dirt';
-                    socket.emit('block:place', { x: nx, y: ny, z: nz, type: blockType });
-                    // Optimistic local add
-                    addBlock(nx, ny, nz, blockType);
+                if (!pointerLocked || chatMode || isTyping || e.button !== 0) return;
+                // Recast on the click: currentBuildTarget is updated once per
+                // animation frame and can still refer to the previous aim.
+                const target = buildMode ? getTargetBuildSurface() : null;
+                const targetPlayer = getTargetPlayer();
+                // In remove mode a player is an intentional profile target;
+                // don't let a nearby build collider steal that click.
+                if (targetPlayer && (removeMode || !target || targetPlayer.hit.distance < target.hit.distance)) {
+                    e.preventDefault(); window.openPlayerProfile(targetPlayer.socketId);
+                    if (document.pointerLockElement) document.exitPointerLock();
+                    return;
                 }
+                if (!buildMode || !target) return;
+                e.preventDefault();
+                if (removeMode) {
+                    const hitCell = target.hit.object.userData;
+                    const object = objectsById.get(hitCell.objectId);
+                    if (object?.type === 'world_anchor') {
+                        showToast("The world anchor can't be removed.");
+                        return;
+                    }
+                    if (!object || pendingRemovalByObjectId.has(object.id)) return;
+                    const requestId = `remove-${socket.id || 'client'}-${nextObjectRequestId++}`;
+                    const placementRequestId = pendingPlacementByObjectId.get(object.id);
+                    const removal = {
+                        objectId: object.id,
+                        cell: { x: hitCell.cellX, y: hitCell.cellY, z: hitCell.cellZ },
+                        waitingForPlacement: Boolean(placementRequestId),
+                        releasedCells: releaseObjectGridOccupancy(object.id),
+                    };
+                    pendingObjectRemovals.set(requestId, removal);
+                    pendingRemovalByObjectId.set(object.id, requestId);
+                    setObjectPendingRemoval(object.id, true);
+                    spawnObjectDust(object, requestId);
+                    if (!placementRequestId) {
+                        socket.emit('object:remove', { ...removal.cell, requestId });
+                    }
+                    return;
+                }
+                const type = selectedObjectId;
+                const definition = objectDefinitions.get(type);
+                if (!definition) return;
+                const placement = getPlacementCandidate(target);
+                if (!placement?.valid) {
+                    if (placement?.reason === 'protected') showToast("You can't build there");
+                    else if (placement?.reason === 'overlap') showToast('That object overlaps something else.');
+                    return;
+                }
+                const requestId = `place-${socket.id || 'client'}-${nextObjectRequestId++}`;
+                const optimisticObjectId = `pending-${requestId}`;
+                const occupiedKeys = new Set(definition.occupiedCells.map(([dx, dy, dz]) =>
+                    blockKey(placement.cell.x + dx, placement.cell.y + dy, placement.cell.z + dz)
+                ));
+                const waitingForRemovals = new Set();
+                for (const [removalRequestId, removal] of pendingObjectRemovals) {
+                    if (removal.releasedCells.some((cell) => occupiedKeys.has(cell.key))) {
+                        waitingForRemovals.add(removalRequestId);
+                    }
+                }
+                pendingObjectPlacements.set(requestId, {
+                    objectId: optimisticObjectId,
+                    payload: {
+                        x: placement.cell.x,
+                        y: placement.cell.y,
+                        z: placement.cell.z,
+                        type,
+                    },
+                    waitingForRemovals,
+                    sent: false,
+                });
+                addObject({
+                    id: optimisticObjectId,
+                    type,
+                    gridX: placement.cell.x,
+                    gridY: placement.cell.y,
+                    gridZ: placement.cell.z,
+                }, { optimistic: true });
+                pendingPlacementByObjectId.set(optimisticObjectId, requestId);
+                emitPendingObjectPlacement(requestId);
             });
 
-            // Prevent native browser context menu from triggering on right click
-            document.addEventListener('contextmenu', (e) => {
-                e.preventDefault();
-            });
+            document.addEventListener('contextmenu', (e) => e.preventDefault());
 
             // ================================================================
             // RENDER LOOP (with client-side physics prediction)
@@ -3814,6 +5355,7 @@
                 requestAnimationFrame(animate);
 
                 const dt = clock.getDelta();
+                updateDustEffects(dt);
 
                 // --- CLIENT-SIDE PHYSICS PREDICTION ---
                 // Run the same physics step locally so movement feels instant.
@@ -3842,7 +5384,7 @@
                         jump: jumpPressed,
                     };
 
-                    physicsStep(predictedState, currentInput, clientIsSolidAt,
+                    physicsStep(predictedState, currentInput, clientCollisionSource,
                         PC, PHYSICS_DT, clientSimTime);
                 }
 
@@ -3872,20 +5414,6 @@
                 // --- UPDATE THIRD-PERSON CAMERA ---
                 updateCamera(dt);
 
-                // --- UPDATE TARGET BLOCK HIGHLIGHT ---
-                const targetHit = (pointerLocked && !chatMode) ? getTargetBlock() : null;
-                const targetPlayer = (pointerLocked && !chatMode) ? getTargetPlayer() : null;
-                if (targetHit && (!targetPlayer || targetHit.distance < targetPlayer.hit.distance)) {
-                    highlightBox.position.set(
-                        targetHit.object.userData.x,
-                        targetHit.object.userData.y,
-                        targetHit.object.userData.z
-                    );
-                    highlightBox.visible = true;
-                } else {
-                    highlightBox.visible = false;
-                }
-
                 // --- POSITION LOCAL CHAT SPRITE (follows player each frame) ---
                 if (localChatSprite) {
                     const off = chatWorldOffset(CHAT_OFFSET_X, CHAT_OFFSET_Y, CHAT_OFFSET_Z, cameraYaw);
@@ -3910,7 +5438,7 @@
                     }
                     // Remove when fully faded.
                     if (rc.age >= rc.maxAge) {
-                        scene.remove(rc.sprite);
+                        textOverlayScene.remove(rc.sprite);
                         rc.sprite.material.map.dispose();
                         rc.sprite.material.dispose();
                         releasedChatSprites.splice(i, 1);
@@ -3957,6 +5485,9 @@
                     }
                 }
 
+                updateInteractionHighlights();
+                updateBuildMarkerScreenSize();
+
                 // --- UPDATE HUD ---
                 const hudCoords = document.getElementById('hud-coords');
                 if (hudCoords) {
@@ -3977,7 +5508,12 @@
                     shadowZ + SHADOW_SETTINGS.lightOffsetZ
                 );
 
-                renderer.render(scene, camera);
+                composer.render();
+                const previousAutoClear = renderer.autoClear;
+                renderer.autoClear = false;
+                renderer.clearDepth();
+                renderer.render(textOverlayScene, camera);
+                renderer.autoClear = previousAutoClear;
             }
 
             animate();
@@ -3997,6 +5533,7 @@
                 camera.aspect = window.innerWidth / window.innerHeight;
                 camera.updateProjectionMatrix();
                 renderer.setSize(window.innerWidth, window.innerHeight);
+                composer.setSize(window.innerWidth, window.innerHeight);
             });
 
             }); // end return new Promise((resolveGameReady) =>

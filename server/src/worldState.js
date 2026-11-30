@@ -1,190 +1,133 @@
-// worldState.js — Block world management.
-//
-// The authoritative block world lives in this module.
-// On server startup, we load all blocks from MongoDB.
-// When a block changes, we immediately save to MongoDB.
-//
-// Blocks are stored in a Map keyed by "x,y,z" strings for fast lookup.
-// The initial world (a flat grass floor with some raised blocks) is seeded
-// once if the database is empty.
-
+// Persistent per-dimension block worlds.
 const prisma = require("./db");
 const blockCatalog = require("./blockCatalog");
 
-// In-memory store: "x,y,z" -> { x, y, z, type, id }
-const blocks = new Map();
-
-// --------------------------------------------------
-// KEY HELPER
-// --------------------------------------------------
+// worldId -> ("x,y,z" -> block)
+const worlds = new Map();
 
 function key(x, y, z) {
     return `${x},${y},${z}`;
 }
 
-// --------------------------------------------------
-// INITIAL WORLD SEED
-// --------------------------------------------------
+function getMap(worldId) {
+    const id = String(worldId || "");
+    if (!id) throw new Error("A world ID is required.");
+    if (!worlds.has(id)) worlds.set(id, new Map());
+    return worlds.get(id);
+}
 
-// Called once when the database is empty.
-// Creates a 20x20 flat floor of grass blocks at y=0,
-// plus a few raised "stone" blocks for decoration.
-async function seedInitialWorld() {
-    console.log("No blocks found — seeding initial world...");
+async function migrateLegacyBlocks(defaultWorldId) {
+    // Older installations stored all blocks without a world ID. Adopt those
+    // blocks into the shared Somewhere dimension on the first upgraded boot.
+    await prisma.block.updateMany({
+        where: { worldId: null },
+        data: { worldId: defaultWorldId },
+    });
+}
 
+async function seedWorld(worldId) {
     const blocksToCreate = [];
-
-    // 20 x 20 flat floor at y = 0
+    // Simple personal dimensions start with a 20x20 grass platform. The
+    // center grass block is the permanent spawn anchor.
     for (let x = -10; x < 10; x++) {
         for (let z = -10; z < 10; z++) {
-            blocksToCreate.push({ x, y: 0, z, type: "grass" });
+            blocksToCreate.push({ worldId, x, y: 0, z, type: "grass" });
         }
     }
-
-    // A small raised platform in the center for demonstration
-    for (let x = -2; x <= 2; x++) {
-        for (let z = -2; z <= 2; z++) {
-            blocksToCreate.push({ x, y: 1, z, type: "stone" });
-        }
-    }
-
-    // A few "wood" blocks sticking up
-    blocksToCreate.push({ x: 0, y: 2, z: 0, type: "wood" });
-    blocksToCreate.push({ x: 0, y: 3, z: 0, type: "wood" });
-
-    // Insert all at once
     await prisma.block.createMany({ data: blocksToCreate });
-
-    console.log(`Seeded ${blocksToCreate.length} blocks.`);
 }
 
-// --------------------------------------------------
-// LOAD FROM DATABASE
-// --------------------------------------------------
-
-async function loadWorld() {
-    // Clear in-memory state
+async function loadWorld(worldId, { seedIfEmpty = true } = {}) {
+    const id = String(worldId || "");
+    if (!id) throw new Error("A world ID is required.");
+    const blocks = getMap(id);
     blocks.clear();
 
-    const dbBlocks = await prisma.block.findMany();
-
-    if (dbBlocks.length === 0) {
-        // First run — create a starter world.
-        await seedInitialWorld();
-        // Load again after seeding.
-        const seeded = await prisma.block.findMany();
-        for (const b of seeded) {
-            blocks.set(key(b.x, b.y, b.z), b);
-        }
-    } else {
-        for (const b of dbBlocks) {
-            blocks.set(key(b.x, b.y, b.z), b);
-        }
+    let dbBlocks = await prisma.block.findMany({ where: { worldId: id } });
+    if (dbBlocks.length === 0 && seedIfEmpty) {
+        await seedWorld(id);
+        dbBlocks = await prisma.block.findMany({ where: { worldId: id } });
     }
-
-    console.log(`World loaded: ${blocks.size} blocks.`);
+    for (const block of dbBlocks) blocks.set(key(block.x, block.y, block.z), block);
+    return blocks.size;
 }
 
-// --------------------------------------------------
-// PLACE A BLOCK
-// --------------------------------------------------
+async function ensureWorldLoaded(worldId) {
+    const blocks = getMap(worldId);
+    if (blocks.size === 0) await loadWorld(worldId);
+    return blocks;
+}
 
-// Returns the new block object on success, null if position is already occupied.
-async function placeBlock(x, y, z, type = "dirt") {
-    const k = key(x, y, z);
-    if (blocks.has(k)) {
-        return null; // Already a block here.
+async function ensureCenterBlock(worldId, center) {
+    const blocks = await ensureWorldLoaded(worldId);
+    const blockKey = key(center.x, center.y, center.z);
+    const existing = blocks.get(blockKey);
+    if (existing?.type === "grass") return existing;
+    if (existing) {
+        const updated = await prisma.block.update({ where: { id: existing.id }, data: { type: "grass" } });
+        blocks.set(blockKey, updated);
+        return updated;
     }
-
-    // Save to database first.
-    const dbBlock = await prisma.block.create({
-        data: { x, y, z, type },
+    const anchor = await prisma.block.create({
+        data: { worldId, x: center.x, y: center.y, z: center.z, type: "grass" },
     });
+    blocks.set(blockKey, anchor);
+    return anchor;
+}
 
-    // Then update in-memory state.
-    blocks.set(k, dbBlock);
-
+async function placeBlock(worldId, x, y, z, type = "dirt") {
+    const blocks = await ensureWorldLoaded(worldId);
+    const blockKey = key(x, y, z);
+    if (blocks.has(blockKey)) return null;
+    const dbBlock = await prisma.block.create({ data: { worldId, x, y, z, type } });
+    blocks.set(blockKey, dbBlock);
     return dbBlock;
 }
 
-// --------------------------------------------------
-// REMOVE A BLOCK
-// --------------------------------------------------
-
-// Returns true if the block existed and was removed, false otherwise.
-async function removeBlock(x, y, z) {
-    const k = key(x, y, z);
-    const existing = blocks.get(k);
-
-    if (!existing) {
-        return false; // Nothing to remove.
-    }
-
-    // Delete from database.
+async function removeBlock(worldId, x, y, z) {
+    const blocks = await ensureWorldLoaded(worldId);
+    const blockKey = key(x, y, z);
+    const existing = blocks.get(blockKey);
+    if (!existing) return false;
     await prisma.block.delete({ where: { id: existing.id } });
-
-    // Update in-memory state.
-    blocks.delete(k);
-
+    blocks.delete(blockKey);
     return true;
 }
 
-// --------------------------------------------------
-// GET ALL BLOCKS (for sending initial world state to new clients)
-// --------------------------------------------------
-
-function getAllBlocks() {
-    return Array.from(blocks.values()).map((b) => ({
-        x: b.x,
-        y: b.y,
-        z: b.z,
-        type: b.type,
-    }));
+function getAllBlocks(worldId) {
+    return Array.from(getMap(worldId).values()).map(({ x, y, z, type }) => ({ x, y, z, type }));
 }
 
-// --------------------------------------------------
-// COORDINATE VALIDATION
-// --------------------------------------------------
-
-// Reasonable limits to prevent griefing or malformed data.
-// The world is a 60x20x60 box centered at origin.
-const WORLD_LIMIT_XZ = 30; // x and z must be in [-30, 30]
-const WORLD_LIMIT_Y_MIN = 0; // can't place underground
-const WORLD_LIMIT_Y_MAX = 20; // can't build too high
+const WORLD_LIMIT_XZ = 30;
+const WORLD_LIMIT_Y_MIN = 0;
+const WORLD_LIMIT_Y_MAX = 20;
 
 function isValidBlockCoord(x, y, z) {
-    return (
-        Number.isInteger(x) &&
-        Number.isInteger(y) &&
-        Number.isInteger(z) &&
+    return Number.isInteger(x) && Number.isInteger(y) && Number.isInteger(z) &&
         x >= -WORLD_LIMIT_XZ && x <= WORLD_LIMIT_XZ &&
         y >= WORLD_LIMIT_Y_MIN && y <= WORLD_LIMIT_Y_MAX &&
-        z >= -WORLD_LIMIT_XZ && z <= WORLD_LIMIT_XZ
-    );
+        z >= -WORLD_LIMIT_XZ && z <= WORLD_LIMIT_XZ;
 }
 
 function isValidBlockType(type) {
     return blockCatalog.isValidBlockId(type);
 }
 
-// --------------------------------------------------
-// COLLISION QUERIES (used by physics engine)
-// --------------------------------------------------
-
-// Returns true if there is a solid block at the given integer coordinates.
-// This is the bridge between the world representation and the physics engine.
-// All blocks in the world are considered solid unless we add a non-solid flag later.
-function isSolidAt(x, y, z) {
-    return blocks.has(key(Math.round(x), Math.round(y), Math.round(z)));
+function isSolidAt(worldId, x, y, z) {
+    const blocks = worlds.get(String(worldId || ""));
+    return !!blocks && blocks.has(key(Math.round(x), Math.round(y), Math.round(z)));
 }
 
-// Returns the raw block at integer coordinates, or null.
-function getBlockAt(x, y, z) {
-    return blocks.get(key(x, y, z)) || null;
+function getBlockAt(worldId, x, y, z) {
+    const blocks = worlds.get(String(worldId || ""));
+    return blocks ? blocks.get(key(x, y, z)) || null : null;
 }
 
 module.exports = {
+    migrateLegacyBlocks,
     loadWorld,
+    ensureWorldLoaded,
+    ensureCenterBlock,
     getAllBlocks,
     placeBlock,
     removeBlock,

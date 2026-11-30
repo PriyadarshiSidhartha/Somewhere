@@ -46,6 +46,7 @@ passport.use(
                             googleId: profile.id,
                             displayName: profile.displayName || "Player",
                             avatar: avatarUrl,
+                            hasSpawned: false,
                             lastActive: new Date(),
                         },
                     });
@@ -149,6 +150,7 @@ function mountAuthRoutes(app) {
                         z: req.user.posZ,
                     },
                     recentBlocks: req.user.recentBlocks || [],
+                    recentObjects: req.user.recentObjects || [],
                 },
             });
         } else {

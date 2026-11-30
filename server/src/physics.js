@@ -187,6 +187,119 @@ function capsuleVsBlock(cx, cy, cz, config, bx, by, bz) {
     return { nx, ny, nz, penetration };
 }
 
+function capsuleVsAABB(cx, cy, cz, config, box) {
+    const r = config.capsuleRadius;
+    const hh = capsuleHalfHeight(config);
+    const segBottom = cy - hh + r;
+    const segTop = cy + hh - r;
+    const closestX = Math.max(box.minX, Math.min(box.maxX, cx));
+    const closestZ = Math.max(box.minZ, Math.min(box.maxZ, cz));
+    let segmentY;
+    let boxY;
+    if (segTop < box.minY) {
+        segmentY = segTop;
+        boxY = box.minY;
+    } else if (segBottom > box.maxY) {
+        segmentY = segBottom;
+        boxY = box.maxY;
+    } else {
+        segmentY = Math.max(segBottom, Math.min(segTop, (box.minY + box.maxY) / 2));
+        boxY = segmentY;
+    }
+
+    const dx = cx - closestX;
+    const dy = segmentY - boxY;
+    const dz = cz - closestZ;
+    const distance = Math.hypot(dx, dy, dz);
+    const limit = r + config.collisionSkin;
+    if (distance >= limit) return null;
+    if (distance > 1e-8) {
+        return { nx: dx / distance, ny: dy / distance, nz: dz / distance, penetration: limit - distance };
+    }
+
+    const pushes = [
+        { amount: box.maxX - (cx - r) + config.collisionSkin, nx: 1, ny: 0, nz: 0 },
+        { amount: (cx + r) - box.minX + config.collisionSkin, nx: -1, ny: 0, nz: 0 },
+        { amount: box.maxY - (cy - hh) + config.collisionSkin, nx: 0, ny: 1, nz: 0 },
+        { amount: (cy + hh) - box.minY + config.collisionSkin, nx: 0, ny: -1, nz: 0 },
+        { amount: box.maxZ - (cz - r) + config.collisionSkin, nx: 0, ny: 0, nz: 1 },
+        { amount: (cz + r) - box.minZ + config.collisionSkin, nx: 0, ny: 0, nz: -1 },
+    ].filter((entry) => entry.amount > 0);
+    pushes.sort((a, b) => a.amount - b.amount);
+    return pushes.length ? { ...pushes[0], penetration: pushes[0].amount } : null;
+}
+
+function capsuleVsSphere(cx, cy, cz, config, sphere) {
+    const r = config.capsuleRadius;
+    const hh = capsuleHalfHeight(config);
+    const segBottom = cy - hh + r;
+    const segTop = cy + hh - r;
+    const closestY = Math.max(segBottom, Math.min(segTop, sphere.y));
+    let dx = cx - sphere.x;
+    let dy = closestY - sphere.y;
+    let dz = cz - sphere.z;
+    let distance = Math.hypot(dx, dy, dz);
+    const limit = r + sphere.radius + config.collisionSkin;
+    if (distance >= limit) return null;
+    if (distance < 1e-8) {
+        dx = 1; dy = 0; dz = 0; distance = 0;
+    }
+    return { nx: dx / (distance || 1), ny: dy / (distance || 1), nz: dz / (distance || 1), penetration: limit - distance };
+}
+
+function capsuleVsCylinder(cx, cy, cz, config, cylinder) {
+    const r = config.capsuleRadius;
+    const hh = capsuleHalfHeight(config);
+    const segBottom = cy - hh + r;
+    const segTop = cy + hh - r;
+    let segmentY;
+    let cylinderY;
+    if (segTop < cylinder.minY) {
+        segmentY = segTop;
+        cylinderY = cylinder.minY;
+    } else if (segBottom > cylinder.maxY) {
+        segmentY = segBottom;
+        cylinderY = cylinder.maxY;
+    } else {
+        segmentY = Math.max(segBottom, Math.min(segTop, (cylinder.minY + cylinder.maxY) / 2));
+        cylinderY = segmentY;
+    }
+
+    let dx = cx - cylinder.x;
+    let dz = cz - cylinder.z;
+    const radialDistance = Math.hypot(dx, dz);
+    const radialGap = Math.max(0, radialDistance - cylinder.radius);
+    const verticalGap = segmentY - cylinderY;
+    const distance = Math.hypot(radialGap, verticalGap);
+    const limit = r + config.collisionSkin;
+    if (distance >= limit) return null;
+
+    if (radialDistance < 1e-8) {
+        dx = 1;
+        dz = 0;
+    } else {
+        dx /= radialDistance;
+        dz /= radialDistance;
+    }
+
+    if (distance < 1e-8) {
+        return { nx: dx, ny: 0, nz: dz, penetration: limit + cylinder.radius };
+    }
+    const horizontalScale = radialGap > 0 ? radialGap / distance : 0;
+    return {
+        nx: dx * horizontalScale,
+        ny: verticalGap / distance,
+        nz: dz * horizontalScale,
+        penetration: limit - distance,
+    };
+}
+
+function capsuleVsCollider(cx, cy, cz, config, collider) {
+    if (collider.shape === 'sphere') return capsuleVsSphere(cx, cy, cz, config, collider);
+    if (collider.shape === 'cylinder') return capsuleVsCylinder(cx, cy, cz, config, collider);
+    return capsuleVsAABB(cx, cy, cz, config, collider);
+}
+
 // --------------------------------------------------
 // COLLISION RESOLUTION
 // --------------------------------------------------
@@ -224,18 +337,26 @@ function resolveCollisions(cx, cy, cz, config, isSolidAt) {
         let deepestPen = 0;
         let bestNx = 0, bestNy = 0, bestNz = 0;
 
-        // Narrow phase: test each candidate block.
-        for (let bx = minBX; bx <= maxBX; bx++) {
-            for (let by = minBY; by <= maxBY; by++) {
-                for (let bz = minBZ; bz <= maxBZ; bz++) {
-                    if (!isSolidAt(bx, by, bz)) continue;
+        const considerHit = (hit) => {
+            if (hit && hit.penetration > deepestPen) {
+                deepestPen = hit.penetration;
+                bestNx = hit.nx;
+                bestNy = hit.ny;
+                bestNz = hit.nz;
+            }
+        };
 
-                    const hit = capsuleVsBlock(cx, cy, cz, config, bx, by, bz);
-                    if (hit && hit.penetration > deepestPen) {
-                        deepestPen = hit.penetration;
-                        bestNx = hit.nx;
-                        bestNy = hit.ny;
-                        bestNz = hit.nz;
+        if (isSolidAt && typeof isSolidAt.getColliders === 'function') {
+            for (const collider of isSolidAt.getColliders(aabb)) {
+                considerHit(capsuleVsCollider(cx, cy, cz, config, collider));
+            }
+        } else {
+            // Backwards-compatible cell collision for existing callers.
+            for (let bx = minBX; bx <= maxBX; bx++) {
+                for (let by = minBY; by <= maxBY; by++) {
+                    for (let bz = minBZ; bz <= maxBZ; bz++) {
+                        if (!isSolidAt(bx, by, bz)) continue;
+                        considerHit(capsuleVsBlock(cx, cy, cz, config, bx, by, bz));
                     }
                 }
             }
@@ -271,6 +392,14 @@ function probeGrounded(cx, cy, cz, config, isSolidAt) {
     // Check a small distance below the capsule bottom.
     const probeDepth = 0.05;
     const probeY = feetY - probeDepth;
+
+    if (isSolidAt && typeof isSolidAt.getColliders === 'function') {
+        const probeBounds = capsuleAABB(cx, cy - probeDepth, cz, config);
+        return isSolidAt.getColliders(probeBounds).some((collider) => {
+            const hit = capsuleVsCollider(cx, cy - probeDepth, cz, config, collider);
+            return Boolean(hit && hit.ny > 0.5);
+        });
+    }
 
     // Check the block cells the capsule footprint overlaps at the probe Y.
     const minBX = Math.round(cx - r);

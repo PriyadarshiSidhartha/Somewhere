@@ -45,5 +45,20 @@
         }
     </style>
 </head>
-<body><main>Looks like you joined from somewhere else</main></body>
+<body>
+    <main id="session-message">Looks like you joined from somewhere else</main>
+    <script>
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('reason') === 'connection-lost') {
+            document.getElementById('session-message').textContent = 'Connection lost';
+            document.title = 'Connection lost · Somewhere';
+        }
+
+        // Reloading this notice should retry the normal authenticated game startup.
+        const navigation = performance.getEntriesByType('navigation')[0];
+        if (navigation?.type === 'reload') {
+            window.location.replace('/');
+        }
+    </script>
+</body>
 </html>
