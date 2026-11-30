@@ -1344,7 +1344,8 @@
         import { OutlinePass } from 'three/addons/postprocessing/OutlinePass.js';
         import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
         import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-        import { CLOUDS_COMMON_GLSL } from './vendor/fx-lab-clouds/atmosphere.js';
+        import { CLOUDS_COMMON_GLSL, VOL_RES } from './vendor/fx-lab-clouds/atmosphere.js';
+        import { bakeCloudNoiseVolume, CLOUDS_FRAGMENT_SHADER } from './vendor/fx-lab-clouds/clouds.js';
 
         // ================================================================
         // ⚙️  CONFIGURATION — Adjust these values to tweak behaviour
@@ -1888,61 +1889,16 @@
             const sceneContourPass = new SceneContourPass(scene, camera);
             composer.addPass(sceneContourPass);
 
-            function createCloudNoiseTexture(size = 64) {
-                const data = new Uint8Array(size * size * size * 4);
-                let state = 0x51f15e;
-                const random = () => {
-                    state ^= state << 13;
-                    state ^= state >>> 17;
-                    state ^= state << 5;
-                    return (state >>> 0) / 4294967295;
-                };
-                // Each channel is a smooth periodic 3D noise field at a
-                // different lattice scale: broad weather, body, wisps, edges.
-                const frequencies = [8, 16, 32, 48];
-                const lattices = frequencies.map((frequency) => {
-                    const values = new Float32Array(frequency * frequency * frequency);
-                    for (let i = 0; i < values.length; i++) values[i] = random();
-                    return values;
-                });
-                const smooth = (value) => value * value * (3 - 2 * value);
-                const sampleLattice = (values, frequency, x, y, z) => {
-                    const px = (x / size) * frequency;
-                    const py = (y / size) * frequency;
-                    const pz = (z / size) * frequency;
-                    const ix = Math.floor(px), iy = Math.floor(py), iz = Math.floor(pz);
-                    const fx = smooth(px - ix), fy = smooth(py - iy), fz = smooth(pz - iz);
-                    const wrap = (value) => value % frequency;
-                    const at = (dx, dy, dz) => values[
-                        wrap(iz + dz) * frequency * frequency + wrap(iy + dy) * frequency + wrap(ix + dx)
-                    ];
-                    const x00 = at(0, 0, 0) * (1 - fx) + at(1, 0, 0) * fx;
-                    const x10 = at(0, 1, 0) * (1 - fx) + at(1, 1, 0) * fx;
-                    const x01 = at(0, 0, 1) * (1 - fx) + at(1, 0, 1) * fx;
-                    const x11 = at(0, 1, 1) * (1 - fx) + at(1, 1, 1) * fx;
-                    const y0 = x00 * (1 - fy) + x10 * fy;
-                    const y1 = x01 * (1 - fy) + x11 * fy;
-                    return y0 * (1 - fz) + y1 * fz;
-                };
-                for (let z = 0; z < size; z++) {
-                    for (let y = 0; y < size; y++) {
-                        for (let x = 0; x < size; x++) {
-                            const i = ((z * size + y) * size + x) * 4;
-                            for (let channel = 0; channel < 4; channel++) {
-                                data[i + channel] = Math.round(sampleLattice(
-                                    lattices[channel], frequencies[channel], x, y, z
-                                ) * 255);
-                            }
-                        }
-                    }
-                }
-                const texture = new THREE.Data3DTexture(data, size, size, size);
+            function createCloudNoiseTexture() {
+                const data = bakeCloudNoiseVolume(renderer.getContext());
+                renderer.resetState();
+                const texture = new THREE.Data3DTexture(data, VOL_RES, VOL_RES, VOL_RES);
                 texture.format = THREE.RGBAFormat;
                 texture.type = THREE.UnsignedByteType;
                 texture.wrapS = texture.wrapT = texture.wrapR = THREE.RepeatWrapping;
-                texture.minFilter = THREE.LinearMipmapLinearFilter;
+                texture.minFilter = THREE.LinearFilter;
                 texture.magFilter = THREE.LinearFilter;
-                texture.generateMipmaps = true;
+                texture.generateMipmaps = false;
                 texture.unpackAlignment = 1;
                 texture.needsUpdate = true;
                 return texture;
@@ -1969,150 +1925,23 @@
                         glslVersion: THREE.GLSL3,
                         uniforms: {
                             tDepth: { value: this.sceneDepthTexture },
-                            tNoise: { value: this.noiseTexture },
+                            tCloudTex3D: { value: this.noiseTexture },
                             uInverseViewProjection: { value: new THREE.Matrix4() },
                             uCameraPosition: { value: new THREE.Vector3() },
                             uSunDirection: skyUniforms.uSunDirection,
-                            uSkyTint: skyUniforms.uSkyTint,
-                            uResolution: { value: new THREE.Vector2(1, 1) },
-                            uLayerBase: { value: new THREE.Vector2(9, -23) },
+                            uLayerBase: { value: new THREE.Vector2(17, -15) },
                             uLayerHeight: { value: new THREE.Vector2(14, 16) },
                             uCoverage: { value: 0.72 },
                             uTime: { value: 0 },
-                            uSunElevation: { value: 18 },
                         },
                         vertexShader: `
-                            varying vec2 vUv;
+                            out vec2 vUv;
                             void main() {
                                 vUv = uv;
                                 gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
                             }
                         `,
-                        fragmentShader: `
-                            uniform sampler2D tDepth;
-                            uniform sampler3D tNoise;
-                            uniform mat4 uInverseViewProjection;
-                            uniform vec3 uCameraPosition;
-                            uniform vec3 uSunDirection;
-                            uniform vec3 uSkyTint;
-                            uniform vec2 uResolution;
-                            uniform vec2 uLayerBase;
-                            uniform vec2 uLayerHeight;
-                            uniform float uCoverage;
-                            uniform float uTime;
-                            uniform float uSunElevation;
-                            varying vec2 vUv;
-                            out vec4 cloudOutput;
-
-                            float cloudDensity(vec3 p, float baseHeight, float layerHeight) {
-                                float h = (p.y - baseHeight) / layerHeight;
-                                if (h <= 0.0 || h >= 1.0) return 0.0;
-                                float verticalProfile = smoothstep(0.0, 0.2, h) * (1.0 - smoothstep(0.66, 1.0, h));
-                                vec2 wind = vec2(uTime * 0.00165, -uTime * 0.00096);
-                                // Increase horizontal tiling so the weather field
-                                // produces many separate formations across the
-                                // visible sky instead of a few long cloud banks.
-                                vec3 q = p * vec3(0.026, 0.03, 0.026) + vec3(wind.x, uTime * 0.0003, wind.y);
-                                vec4 cloudNoise = texture(tNoise, q);
-                                float broad = cloudNoise.r;
-                                float medium = cloudNoise.g;
-                                float fine = cloudNoise.b;
-                                float erosion = cloudNoise.a;
-                                float shape = broad * 0.70 + medium * 0.22 + fine * 0.08;
-                                // Coverage controls how much of the sky reaches
-                                // cloud density, while density itself stays stable.
-                                float coverageCurve = pow(uCoverage, 1.35);
-                                float threshold = mix(0.97, 0.70, coverageCurve);
-                                float body = smoothstep(threshold - 0.025, threshold + 0.045, shape);
-                                body = max(body - max(erosion - 0.52, 0.0) * 0.34, 0.0);
-                                return body * verticalProfile * 1.35;
-                            }
-
-                            float rayPhase(float mu) {
-                                float g = 0.62;
-                                float denom = pow(max(1.0 + g * g - 2.0 * g * mu, 0.02), 1.5);
-                                return (1.0 - g * g) / (12.56637 * denom);
-                            }
-
-                            void marchLayer(vec3 rayOrigin, vec3 rayDirection, float rayStart, float rayEnd,
-                                            float baseHeight, float layerHeight, inout vec3 light,
-                                            inout float transmittance) {
-                                if (rayEnd <= rayStart || transmittance < 0.04) return;
-                                rayEnd = min(rayEnd, rayStart + 58.0);
-                                float stepLength = (rayEnd - rayStart) / 12.0;
-                                float phase = rayPhase(dot(rayDirection, normalize(uSunDirection)));
-                                for (int i = 0; i < 12; i++) {
-                                    float distanceAlongRay = rayStart + (float(i) + 0.5) * stepLength;
-                                    vec3 samplePosition = rayOrigin + rayDirection * distanceAlongRay;
-                                    float density = cloudDensity(samplePosition, baseHeight, layerHeight);
-                                    if (density > 0.015) {
-                                        float lightDepth = 0.0;
-                                        for (int j = 0; j < 3; j++) {
-                                            vec3 lightPosition = samplePosition + normalize(uSunDirection) * (float(j) + 1.0) * 2.5;
-                                            lightDepth += cloudDensity(lightPosition, baseHeight, layerHeight) * 2.5;
-                                        }
-                                        float sunTransmittance = exp(-lightDepth * 0.12);
-                                        float sampleAlpha = 1.0 - exp(-density * stepLength * 0.075);
-                                        float dusk = 1.0 - smoothstep(12.0, 55.0, uSunElevation);
-                                        vec3 shadowColor = mix(vec3(0.22, 0.24, 0.38), vec3(0.38, 0.24, 0.38), dusk * 0.45);
-                                        vec3 sunColor = mix(vec3(1.0, 0.36, 0.19), vec3(1.0, 0.86, 0.66), 1.0 - dusk);
-                                        vec3 ambient = mix(shadowColor, uSkyTint, 0.14);
-                                        vec3 direct = sunColor * sunTransmittance * (0.18 + phase * 7.0);
-                                        vec3 powder = sunColor * (1.0 - exp(-density * stepLength * 0.04)) * 0.12;
-                                        light += transmittance * sampleAlpha * (ambient + direct + powder);
-                                        transmittance *= 1.0 - sampleAlpha;
-                                    }
-                                }
-                            }
-
-                            vec2 slabInterval(vec3 rayOrigin, vec3 rayDirection, float baseHeight, float layerHeight) {
-                                if (abs(rayDirection.y) < 0.0001) return vec2(-1.0);
-                                float a = (baseHeight - rayOrigin.y) / rayDirection.y;
-                                float b = (baseHeight + layerHeight - rayOrigin.y) / rayDirection.y;
-                                return vec2(max(min(a, b), 0.0), max(a, b));
-                            }
-
-                            void main() {
-                                vec2 ndc = vUv * 2.0 - 1.0;
-                                vec4 farPoint = uInverseViewProjection * vec4(ndc, 1.0, 1.0);
-                                farPoint.xyz /= farPoint.w;
-                                vec3 rayDirection = normalize(farPoint.xyz - uCameraPosition);
-
-                                float sceneDistance = 100.0;
-                                float depth = texture(tDepth, vUv).x;
-                                if (depth < 0.999999) {
-                                    vec4 scenePoint = uInverseViewProjection * vec4(ndc, depth * 2.0 - 1.0, 1.0);
-                                    scenePoint.xyz /= scenePoint.w;
-                                    sceneDistance = max(dot(scenePoint.xyz - uCameraPosition, rayDirection), 0.0);
-                                }
-
-                                vec2 upperInterval = slabInterval(uCameraPosition, rayDirection, uLayerBase.x, uLayerHeight.x);
-                                vec2 lowerInterval = slabInterval(uCameraPosition, rayDirection, uLayerBase.y, uLayerHeight.y);
-                                if (upperInterval.y <= upperInterval.x || upperInterval.x >= sceneDistance) upperInterval = vec2(-1.0);
-                                if (lowerInterval.y <= lowerInterval.x || lowerInterval.x >= sceneDistance) lowerInterval = vec2(-1.0);
-                                upperInterval.y = min(upperInterval.y, sceneDistance);
-                                lowerInterval.y = min(lowerInterval.y, sceneDistance);
-
-                                vec3 radiance = vec3(0.0);
-                                float transmittance = 1.0;
-                                bool upperFirst = upperInterval.x <= lowerInterval.x;
-                                if (upperFirst) {
-                                    marchLayer(uCameraPosition, rayDirection, upperInterval.x, upperInterval.y,
-                                               uLayerBase.x, uLayerHeight.x, radiance, transmittance);
-                                    marchLayer(uCameraPosition, rayDirection, lowerInterval.x, lowerInterval.y,
-                                               uLayerBase.y, uLayerHeight.y, radiance, transmittance);
-                                } else {
-                                    marchLayer(uCameraPosition, rayDirection, lowerInterval.x, lowerInterval.y,
-                                               uLayerBase.y, uLayerHeight.y, radiance, transmittance);
-                                    marchLayer(uCameraPosition, rayDirection, upperInterval.x, upperInterval.y,
-                                               uLayerBase.x, uLayerHeight.x, radiance, transmittance);
-                                }
-                                float alpha = 1.0 - transmittance;
-                                vec3 color = alpha > 0.001 ? radiance / alpha : vec3(0.0);
-                                cloudOutput = vec4(color, alpha);
-                            }
-                        `,
-                        glslVersion: THREE.GLSL3,
+                        fragmentShader: CLOUDS_FRAGMENT_SHADER,
                         transparent: false,
                         depthTest: false,
                         depthWrite: false,
@@ -2152,9 +1981,6 @@
                 setSize(width, height) {
                     this.cloudTarget.setSize(Math.max(1, Math.round(width * this.renderScale)),
                                              Math.max(1, Math.round(height * this.renderScale)));
-                    this.cloudMaterial.uniforms.uResolution.value.set(
-                        this.cloudTarget.width, this.cloudTarget.height
-                    );
                 }
 
                 update(deltaTime) {
@@ -2298,7 +2124,6 @@
                 const fogColor = horizonColor.lerp(new THREE.Color(tint), 0.16);
                 if (scene.fog) scene.fog.color.copy(fogColor);
                 cloudPass.cloudMaterial.uniforms.uCoverage.value = skyCloudCoverage;
-                cloudPass.cloudMaterial.uniforms.uSunElevation.value = skySunElevation;
             }
             window.applySkyAppearance = applySkyAppearance;
 
