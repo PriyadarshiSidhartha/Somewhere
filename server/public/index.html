@@ -837,6 +837,7 @@
         .world-settings-header h2 { font-size: 1.1rem; }
         #world-settings-close { border: 0; background: none; color: #d1d5db; font-size: 1.5rem; cursor: pointer; }
         #world-settings-note { color: #aeb8c4; font-size: 0.75rem; margin-bottom: 16px; }
+        #world-atmosphere-note { color: #b8bdcf; font-size: 0.7rem; line-height: 1.4; margin: -2px 0 14px; }
 
         .world-setting-field {
             display: flex;
@@ -857,6 +858,9 @@
             border-radius: 6px;
             font: inherit;
         }
+
+        .world-setting-field input[type="range"] { width: 100%; accent-color: #f6a6bd; }
+        .world-setting-field output { color: #f7c4d1; font-variant-numeric: tabular-nums; }
 
         .world-setting-field input[type="color"] { width: 52px; height: 32px; padding: 2px; border-radius: 6px; }
         .world-setting-toggle { display: flex; align-items: center; gap: 8px; margin: 10px 0; font-size: 0.78rem; }
@@ -1268,6 +1272,16 @@
                 <label class="world-setting-field">Sky color
                     <input id="world-sky-color" type="color" value="#87ceeb" />
                 </label>
+                <label class="world-setting-field">Sun direction <output id="world-sun-azimuth-value">45°</output>
+                    <input id="world-sun-azimuth" type="range" min="0" max="360" step="1" value="45" />
+                </label>
+                <label class="world-setting-field">Sun height <output id="world-sun-elevation-value">18°</output>
+                    <input id="world-sun-elevation" type="range" min="-10" max="80" step="1" value="18" />
+                </label>
+                <label class="world-setting-field">Cloud amount <output id="world-cloud-coverage-value">72%</output>
+                    <input id="world-cloud-coverage" type="range" min="15" max="100" step="1" value="72" />
+                </label>
+                <p id="world-atmosphere-note">Shape the sunset, move the sun, and fill the skies above and below your island with clouds.</p>
                 <label class="world-setting-toggle"><input id="world-everyone-edit" type="checkbox" /> Everyone can build</label>
                 <label class="world-setting-toggle"><input id="world-friends-edit" type="checkbox" /> Friends can build</label>
                 <div id="world-editors-section">
@@ -1330,6 +1344,7 @@
         import { OutlinePass } from 'three/addons/postprocessing/OutlinePass.js';
         import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
         import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+        import { CLOUDS_COMMON_GLSL } from './vendor/fx-lab-clouds/atmosphere.js';
 
         // ================================================================
         // ⚙️  CONFIGURATION — Adjust these values to tweak behaviour
@@ -1646,10 +1661,59 @@
             const scene = new THREE.Scene();
             // Labels and chat render after the remove-mode outline.
             const textOverlayScene = new THREE.Scene();
-            scene.background = new THREE.Color(0x87ceeb); // sky blue
-            scene.fog = new THREE.Fog(0x87ceeb, 30, 60);
+            scene.background = null;
+            scene.fog = new THREE.Fog(0xffb4b1, 55, 105);
+            const skyUniforms = {
+                uSkyTint: { value: new THREE.Color('#f5a3bf') },
+                uSunDirection: { value: new THREE.Vector3(0.67, 0.31, 0.67).normalize() },
+                uInverseProjectionMatrix: { value: new THREE.Matrix4() },
+                uCameraWorldMatrix: { value: new THREE.Matrix4() },
+            };
+            const skyDome = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+                uniforms: {
+                    uSunDirection: skyUniforms.uSunDirection,
+                    uSkyTint: skyUniforms.uSkyTint,
+                    uInverseProjectionMatrix: skyUniforms.uInverseProjectionMatrix,
+                    uCameraWorldMatrix: skyUniforms.uCameraWorldMatrix,
+                },
+                vertexShader: `
+                    varying vec2 vUv;
+                    void main() {
+                        vUv = uv;
+                        gl_Position = vec4(position.xy, 1.0, 1.0);
+                    }
+                `,
+                fragmentShader: `
+                    uniform vec3 uSunDirection;
+                    uniform vec3 uSkyTint;
+                    uniform mat4 uInverseProjectionMatrix;
+                    uniform mat4 uCameraWorldMatrix;
+                    varying vec2 vUv;
+                    ${CLOUDS_COMMON_GLSL}
+                    void main() {
+                        vec4 viewPosition = uInverseProjectionMatrix * vec4(vUv * 2.0 - 1.0, 1.0, 1.0);
+                        vec3 viewRay = normalize(viewPosition.xyz / viewPosition.w);
+                        vec3 rayDirection = normalize((uCameraWorldMatrix * vec4(viewRay, 0.0)).xyz);
+                        vec3 sunDisk;
+                        vec3 sky = evalPhysicalSky(rayDirection, normalize(uSunDirection), sunDisk);
+                        sky *= mix(vec3(1.0), uSkyTint, 0.16);
+                        sky = clamp((sky * (2.51 * sky + 0.03)) / (sky * (2.43 * sky + 0.59) + 0.14), 0.0, 1.0);
+                        gl_FragColor = vec4(sky, 1.0);
+                    }
+                `,
+                side: THREE.FrontSide,
+                depthWrite: false,
+                depthTest: false,
+                toneMapped: false,
+            }));
+            skyDome.frustumCulled = false;
+            skyDome.material.customProgramCacheKey = () => 'fx-lab-physical-sky-b33b45f';
+            skyDome.userData.excludeFromContours = true;
+            skyDome.renderOrder = -100;
+            scene.add(skyDome);
 
             const camera = new THREE.PerspectiveCamera(CAMERA_FOV, window.innerWidth / window.innerHeight, 0.1, 100);
+            skyUniforms.uInverseProjectionMatrix.value.copy(camera.projectionMatrixInverse);
             const composer = new EffectComposer(renderer);
             composer.setPixelRatio(renderer.getPixelRatio());
             composer.setSize(window.innerWidth, window.innerHeight);
@@ -1821,7 +1885,311 @@
                 }
             }
 
-            composer.addPass(new SceneContourPass(scene, camera));
+            const sceneContourPass = new SceneContourPass(scene, camera);
+            composer.addPass(sceneContourPass);
+
+            function createCloudNoiseTexture(size = 64) {
+                const data = new Uint8Array(size * size * size * 4);
+                let state = 0x51f15e;
+                const random = () => {
+                    state ^= state << 13;
+                    state ^= state >>> 17;
+                    state ^= state << 5;
+                    return (state >>> 0) / 4294967295;
+                };
+                // Each channel is a smooth periodic 3D noise field at a
+                // different lattice scale: broad weather, body, wisps, edges.
+                const frequencies = [8, 16, 32, 48];
+                const lattices = frequencies.map((frequency) => {
+                    const values = new Float32Array(frequency * frequency * frequency);
+                    for (let i = 0; i < values.length; i++) values[i] = random();
+                    return values;
+                });
+                const smooth = (value) => value * value * (3 - 2 * value);
+                const sampleLattice = (values, frequency, x, y, z) => {
+                    const px = (x / size) * frequency;
+                    const py = (y / size) * frequency;
+                    const pz = (z / size) * frequency;
+                    const ix = Math.floor(px), iy = Math.floor(py), iz = Math.floor(pz);
+                    const fx = smooth(px - ix), fy = smooth(py - iy), fz = smooth(pz - iz);
+                    const wrap = (value) => value % frequency;
+                    const at = (dx, dy, dz) => values[
+                        wrap(iz + dz) * frequency * frequency + wrap(iy + dy) * frequency + wrap(ix + dx)
+                    ];
+                    const x00 = at(0, 0, 0) * (1 - fx) + at(1, 0, 0) * fx;
+                    const x10 = at(0, 1, 0) * (1 - fx) + at(1, 1, 0) * fx;
+                    const x01 = at(0, 0, 1) * (1 - fx) + at(1, 0, 1) * fx;
+                    const x11 = at(0, 1, 1) * (1 - fx) + at(1, 1, 1) * fx;
+                    const y0 = x00 * (1 - fy) + x10 * fy;
+                    const y1 = x01 * (1 - fy) + x11 * fy;
+                    return y0 * (1 - fz) + y1 * fz;
+                };
+                for (let z = 0; z < size; z++) {
+                    for (let y = 0; y < size; y++) {
+                        for (let x = 0; x < size; x++) {
+                            const i = ((z * size + y) * size + x) * 4;
+                            for (let channel = 0; channel < 4; channel++) {
+                                data[i + channel] = Math.round(sampleLattice(
+                                    lattices[channel], frequencies[channel], x, y, z
+                                ) * 255);
+                            }
+                        }
+                    }
+                }
+                const texture = new THREE.Data3DTexture(data, size, size, size);
+                texture.format = THREE.RGBAFormat;
+                texture.type = THREE.UnsignedByteType;
+                texture.wrapS = texture.wrapT = texture.wrapR = THREE.RepeatWrapping;
+                texture.minFilter = THREE.LinearMipmapLinearFilter;
+                texture.magFilter = THREE.LinearFilter;
+                texture.generateMipmaps = true;
+                texture.unpackAlignment = 1;
+                texture.needsUpdate = true;
+                return texture;
+            }
+
+            class VolumetricCloudPass extends Pass {
+                constructor(targetCamera, sceneDepthTexture) {
+                    super();
+                    this.camera = targetCamera;
+                    this.sceneDepthTexture = sceneDepthTexture;
+                    this.needsSwap = true;
+                    this.renderScale = 0.42;
+                    this.time = 0;
+                    this.noiseTexture = createCloudNoiseTexture();
+                    this.cloudTarget = new THREE.WebGLRenderTarget(1, 1, {
+                        format: THREE.RGBAFormat,
+                        type: THREE.UnsignedByteType,
+                        minFilter: THREE.LinearFilter,
+                        magFilter: THREE.LinearFilter,
+                        depthBuffer: false,
+                        stencilBuffer: false,
+                    });
+                    this.cloudMaterial = new THREE.ShaderMaterial({
+                        glslVersion: THREE.GLSL3,
+                        uniforms: {
+                            tDepth: { value: this.sceneDepthTexture },
+                            tNoise: { value: this.noiseTexture },
+                            uInverseViewProjection: { value: new THREE.Matrix4() },
+                            uCameraPosition: { value: new THREE.Vector3() },
+                            uSunDirection: skyUniforms.uSunDirection,
+                            uSkyTint: skyUniforms.uSkyTint,
+                            uResolution: { value: new THREE.Vector2(1, 1) },
+                            uLayerBase: { value: new THREE.Vector2(9, -23) },
+                            uLayerHeight: { value: new THREE.Vector2(14, 16) },
+                            uCoverage: { value: 0.72 },
+                            uTime: { value: 0 },
+                            uSunElevation: { value: 18 },
+                        },
+                        vertexShader: `
+                            varying vec2 vUv;
+                            void main() {
+                                vUv = uv;
+                                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                            }
+                        `,
+                        fragmentShader: `
+                            uniform sampler2D tDepth;
+                            uniform sampler3D tNoise;
+                            uniform mat4 uInverseViewProjection;
+                            uniform vec3 uCameraPosition;
+                            uniform vec3 uSunDirection;
+                            uniform vec3 uSkyTint;
+                            uniform vec2 uResolution;
+                            uniform vec2 uLayerBase;
+                            uniform vec2 uLayerHeight;
+                            uniform float uCoverage;
+                            uniform float uTime;
+                            uniform float uSunElevation;
+                            varying vec2 vUv;
+                            out vec4 cloudOutput;
+
+                            float cloudDensity(vec3 p, float baseHeight, float layerHeight) {
+                                float h = (p.y - baseHeight) / layerHeight;
+                                if (h <= 0.0 || h >= 1.0) return 0.0;
+                                float verticalProfile = smoothstep(0.0, 0.2, h) * (1.0 - smoothstep(0.66, 1.0, h));
+                                vec2 wind = vec2(uTime * 0.00165, -uTime * 0.00096);
+                                // Increase horizontal tiling so the weather field
+                                // produces many separate formations across the
+                                // visible sky instead of a few long cloud banks.
+                                vec3 q = p * vec3(0.026, 0.03, 0.026) + vec3(wind.x, uTime * 0.0003, wind.y);
+                                vec4 cloudNoise = texture(tNoise, q);
+                                float broad = cloudNoise.r;
+                                float medium = cloudNoise.g;
+                                float fine = cloudNoise.b;
+                                float erosion = cloudNoise.a;
+                                float shape = broad * 0.70 + medium * 0.22 + fine * 0.08;
+                                // Coverage controls how much of the sky reaches
+                                // cloud density, while density itself stays stable.
+                                float coverageCurve = pow(uCoverage, 1.35);
+                                float threshold = mix(0.97, 0.70, coverageCurve);
+                                float body = smoothstep(threshold - 0.025, threshold + 0.045, shape);
+                                body = max(body - max(erosion - 0.52, 0.0) * 0.34, 0.0);
+                                return body * verticalProfile * 1.35;
+                            }
+
+                            float rayPhase(float mu) {
+                                float g = 0.62;
+                                float denom = pow(max(1.0 + g * g - 2.0 * g * mu, 0.02), 1.5);
+                                return (1.0 - g * g) / (12.56637 * denom);
+                            }
+
+                            void marchLayer(vec3 rayOrigin, vec3 rayDirection, float rayStart, float rayEnd,
+                                            float baseHeight, float layerHeight, inout vec3 light,
+                                            inout float transmittance) {
+                                if (rayEnd <= rayStart || transmittance < 0.04) return;
+                                rayEnd = min(rayEnd, rayStart + 58.0);
+                                float stepLength = (rayEnd - rayStart) / 12.0;
+                                float phase = rayPhase(dot(rayDirection, normalize(uSunDirection)));
+                                for (int i = 0; i < 12; i++) {
+                                    float distanceAlongRay = rayStart + (float(i) + 0.5) * stepLength;
+                                    vec3 samplePosition = rayOrigin + rayDirection * distanceAlongRay;
+                                    float density = cloudDensity(samplePosition, baseHeight, layerHeight);
+                                    if (density > 0.015) {
+                                        float lightDepth = 0.0;
+                                        for (int j = 0; j < 3; j++) {
+                                            vec3 lightPosition = samplePosition + normalize(uSunDirection) * (float(j) + 1.0) * 2.5;
+                                            lightDepth += cloudDensity(lightPosition, baseHeight, layerHeight) * 2.5;
+                                        }
+                                        float sunTransmittance = exp(-lightDepth * 0.12);
+                                        float sampleAlpha = 1.0 - exp(-density * stepLength * 0.075);
+                                        float dusk = 1.0 - smoothstep(12.0, 55.0, uSunElevation);
+                                        vec3 shadowColor = mix(vec3(0.22, 0.24, 0.38), vec3(0.38, 0.24, 0.38), dusk * 0.45);
+                                        vec3 sunColor = mix(vec3(1.0, 0.36, 0.19), vec3(1.0, 0.86, 0.66), 1.0 - dusk);
+                                        vec3 ambient = mix(shadowColor, uSkyTint, 0.14);
+                                        vec3 direct = sunColor * sunTransmittance * (0.18 + phase * 7.0);
+                                        vec3 powder = sunColor * (1.0 - exp(-density * stepLength * 0.04)) * 0.12;
+                                        light += transmittance * sampleAlpha * (ambient + direct + powder);
+                                        transmittance *= 1.0 - sampleAlpha;
+                                    }
+                                }
+                            }
+
+                            vec2 slabInterval(vec3 rayOrigin, vec3 rayDirection, float baseHeight, float layerHeight) {
+                                if (abs(rayDirection.y) < 0.0001) return vec2(-1.0);
+                                float a = (baseHeight - rayOrigin.y) / rayDirection.y;
+                                float b = (baseHeight + layerHeight - rayOrigin.y) / rayDirection.y;
+                                return vec2(max(min(a, b), 0.0), max(a, b));
+                            }
+
+                            void main() {
+                                vec2 ndc = vUv * 2.0 - 1.0;
+                                vec4 farPoint = uInverseViewProjection * vec4(ndc, 1.0, 1.0);
+                                farPoint.xyz /= farPoint.w;
+                                vec3 rayDirection = normalize(farPoint.xyz - uCameraPosition);
+
+                                float sceneDistance = 100.0;
+                                float depth = texture(tDepth, vUv).x;
+                                if (depth < 0.999999) {
+                                    vec4 scenePoint = uInverseViewProjection * vec4(ndc, depth * 2.0 - 1.0, 1.0);
+                                    scenePoint.xyz /= scenePoint.w;
+                                    sceneDistance = max(dot(scenePoint.xyz - uCameraPosition, rayDirection), 0.0);
+                                }
+
+                                vec2 upperInterval = slabInterval(uCameraPosition, rayDirection, uLayerBase.x, uLayerHeight.x);
+                                vec2 lowerInterval = slabInterval(uCameraPosition, rayDirection, uLayerBase.y, uLayerHeight.y);
+                                if (upperInterval.y <= upperInterval.x || upperInterval.x >= sceneDistance) upperInterval = vec2(-1.0);
+                                if (lowerInterval.y <= lowerInterval.x || lowerInterval.x >= sceneDistance) lowerInterval = vec2(-1.0);
+                                upperInterval.y = min(upperInterval.y, sceneDistance);
+                                lowerInterval.y = min(lowerInterval.y, sceneDistance);
+
+                                vec3 radiance = vec3(0.0);
+                                float transmittance = 1.0;
+                                bool upperFirst = upperInterval.x <= lowerInterval.x;
+                                if (upperFirst) {
+                                    marchLayer(uCameraPosition, rayDirection, upperInterval.x, upperInterval.y,
+                                               uLayerBase.x, uLayerHeight.x, radiance, transmittance);
+                                    marchLayer(uCameraPosition, rayDirection, lowerInterval.x, lowerInterval.y,
+                                               uLayerBase.y, uLayerHeight.y, radiance, transmittance);
+                                } else {
+                                    marchLayer(uCameraPosition, rayDirection, lowerInterval.x, lowerInterval.y,
+                                               uLayerBase.y, uLayerHeight.y, radiance, transmittance);
+                                    marchLayer(uCameraPosition, rayDirection, upperInterval.x, upperInterval.y,
+                                               uLayerBase.x, uLayerHeight.x, radiance, transmittance);
+                                }
+                                float alpha = 1.0 - transmittance;
+                                vec3 color = alpha > 0.001 ? radiance / alpha : vec3(0.0);
+                                cloudOutput = vec4(color, alpha);
+                            }
+                        `,
+                        glslVersion: THREE.GLSL3,
+                        transparent: false,
+                        depthTest: false,
+                        depthWrite: false,
+                        toneMapped: false,
+                    });
+                    this.compositeMaterial = new THREE.ShaderMaterial({
+                        uniforms: {
+                            tDiffuse: { value: null },
+                            tClouds: { value: this.cloudTarget.texture },
+                        },
+                        vertexShader: `
+                            varying vec2 vUv;
+                            void main() {
+                                vUv = uv;
+                                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                            }
+                        `,
+                        fragmentShader: `
+                            uniform sampler2D tDiffuse;
+                            uniform sampler2D tClouds;
+                            varying vec2 vUv;
+                            void main() {
+                                vec4 sceneColor = texture2D(tDiffuse, vUv);
+                                vec4 clouds = texture2D(tClouds, vUv);
+                                gl_FragColor = vec4(mix(sceneColor.rgb, clouds.rgb, clouds.a), sceneColor.a);
+                            }
+                        `,
+                        depthTest: false,
+                        depthWrite: false,
+                        toneMapped: false,
+                    });
+                    this.cloudQuad = new FullScreenQuad(this.cloudMaterial);
+                    this.compositeQuad = new FullScreenQuad(this.compositeMaterial);
+                    this.inverseViewProjection = new THREE.Matrix4();
+                }
+
+                setSize(width, height) {
+                    this.cloudTarget.setSize(Math.max(1, Math.round(width * this.renderScale)),
+                                             Math.max(1, Math.round(height * this.renderScale)));
+                    this.cloudMaterial.uniforms.uResolution.value.set(
+                        this.cloudTarget.width, this.cloudTarget.height
+                    );
+                }
+
+                update(deltaTime) {
+                    this.time += deltaTime;
+                    this.cloudMaterial.uniforms.uTime.value = this.time;
+                    this.camera.updateMatrixWorld();
+                    this.inverseViewProjection.multiplyMatrices(this.camera.matrixWorld, this.camera.projectionMatrixInverse);
+                    this.cloudMaterial.uniforms.uInverseViewProjection.value.copy(this.inverseViewProjection);
+                    this.cloudMaterial.uniforms.uCameraPosition.value.copy(this.camera.position);
+                }
+
+                render(renderingRenderer, writeBuffer, readBuffer) {
+                    this.cloudMaterial.uniforms.tDepth.value = this.sceneDepthTexture;
+                    renderingRenderer.setRenderTarget(this.cloudTarget);
+                    renderingRenderer.clear(true, false, false);
+                    this.cloudQuad.render(renderingRenderer);
+
+                    this.compositeMaterial.uniforms.tDiffuse.value = readBuffer.texture;
+                    renderingRenderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
+                    if (this.clear) renderingRenderer.clear();
+                    this.compositeQuad.render(renderingRenderer);
+                }
+
+                dispose() {
+                    this.cloudTarget.dispose();
+                    this.noiseTexture.dispose();
+                    this.cloudMaterial.dispose();
+                    this.compositeMaterial.dispose();
+                    this.cloudQuad.dispose();
+                    this.compositeQuad.dispose();
+                }
+            }
+
+            const cloudPass = new VolumetricCloudPass(camera, sceneContourPass.normalTarget.depthTexture);
+            composer.addPass(cloudPass);
             const removeOutlinePass = new OutlinePass(
                 new THREE.Vector2(window.innerWidth, window.innerHeight), scene, camera
             );
@@ -1842,6 +2210,8 @@
 
             const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
             scene.add(ambientLight);
+            const skyFill = new THREE.HemisphereLight(0xa8cfff, 0x95657f, 0.38);
+            scene.add(skyFill);
 
             const sun = new THREE.DirectionalLight(0xffffff, 1.0);
             sun.castShadow = true;
@@ -1850,9 +2220,9 @@
                 fadeLength: 4,         // Soft fade beyond that area, in world units.
                 mapSize: 2048,
                 followStep: 0.5,        // Smaller values follow more smoothly, at some cost to stability.
-                lightOffsetX: 10,
-                lightOffsetY: 20,
-                lightOffsetZ: 10,
+                lightOffsetX: Math.sin(Math.PI / 4) * Math.cos(18 * Math.PI / 180) * 24,
+                lightOffsetY: Math.sin(18 * Math.PI / 180) * 24,
+                lightOffsetZ: Math.cos(Math.PI / 4) * Math.cos(18 * Math.PI / 180) * 24,
                 bias: -0.0001,
                 normalBias: 0.008,
             };
@@ -1893,6 +2263,44 @@
             window.updateShadowSettings = updateShadowSettings;
             scene.add(sun);
             scene.add(sun.target);
+
+            let skySunAzimuth = 45;
+            let skySunElevation = 18;
+            let skyCloudCoverage = 0.72;
+
+            function applySkyAppearance(settings = {}) {
+                const tint = settings.skyColor || '#f5a3bf';
+                skyUniforms.uSkyTint.value.set(tint);
+                const azimuth = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(Number(settings.sunAzimuth ?? skySunAzimuth), 0, 360));
+                const elevation = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(Number(settings.sunElevation ?? skySunElevation), -10, 80));
+                skySunAzimuth = THREE.MathUtils.radToDeg(azimuth);
+                skySunElevation = THREE.MathUtils.radToDeg(elevation);
+                skyCloudCoverage = THREE.MathUtils.clamp(Number(settings.cloudCoverage ?? skyCloudCoverage), 0.15, 1);
+                const horizontal = Math.cos(elevation);
+                const direction = new THREE.Vector3(Math.sin(azimuth) * horizontal, Math.sin(elevation), Math.cos(azimuth) * horizontal).normalize();
+                skyUniforms.uSunDirection.value.copy(direction);
+                const lightDistance = 24;
+                SHADOW_SETTINGS.lightOffsetX = direction.x * lightDistance;
+                SHADOW_SETTINGS.lightOffsetY = direction.y * lightDistance;
+                SHADOW_SETTINGS.lightOffsetZ = direction.z * lightDistance;
+                const daylight = THREE.MathUtils.smoothstep(skySunElevation, 5, 60);
+                const sunAltitude = Math.max(skySunElevation, 0.5);
+                const airMass = 1 / (Math.sin(THREE.MathUtils.degToRad(sunAltitude))
+                    + 0.50572 * Math.pow(sunAltitude + 6.07995, -1.6364));
+                const directTransmission = Math.exp(-0.075 * Math.max(airMass - 1, 0));
+                sun.intensity = 0.9 * directTransmission;
+                sun.color.set('#ff8456').lerp(new THREE.Color('#fff4df'), daylight);
+                skyFill.color.set('#f5ad9a').lerp(new THREE.Color('#79a9ef'), daylight);
+                skyFill.groundColor.set('#a06d64').lerp(new THREE.Color('#746783'), daylight);
+                skyFill.intensity = 0.32 + daylight * 0.16;
+                ambientLight.intensity = 0.5 + daylight * 0.14;
+                const horizonColor = new THREE.Color('#f4aaa0').lerp(new THREE.Color('#91b7e8'), daylight);
+                const fogColor = horizonColor.lerp(new THREE.Color(tint), 0.16);
+                if (scene.fog) scene.fog.color.copy(fogColor);
+                cloudPass.cloudMaterial.uniforms.uCoverage.value = skyCloudCoverage;
+                cloudPass.cloudMaterial.uniforms.uSunElevation.value = skySunElevation;
+            }
+            window.applySkyAppearance = applySkyAppearance;
 
             function addShadowEdgeFade(material) {
                 material.onBeforeCompile = (shader) => {
@@ -2010,6 +2418,10 @@
             });
 
             // ---- LOCAL PLAYER MESH ----
+            // Keep the rendered box just slightly into the floor so the hard,
+            // flat bottom reads as grounded beside its offset shadow. Physics
+            // and the camera continue to use the true capsule center.
+            const PLAYER_VISUAL_GROUNDING_OFFSET = 0.035;
             const localPlayerGeo = new THREE.BoxGeometry(0.6, 1.8, 0.6);
             const localPlayerMat = makeToonMaterial({ color: 0x3a86ff }); // blue
             const localPlayerMesh = new THREE.Mesh(localPlayerGeo, localPlayerMat);
@@ -2068,7 +2480,11 @@
                 // so localPlayerMesh matches the capsule position and bounds directly.
                 const halfH = window.Physics.capsuleHalfHeight(window.Physics.PHYSICS_CONFIG);
                 const feetY = localPos.y - halfH;
-                localPlayerMesh.position.set(localPos.x, localPos.y, localPos.z);
+                localPlayerMesh.position.set(
+                    localPos.x,
+                    localPos.y - PLAYER_VISUAL_GROUNDING_OFFSET,
+                    localPos.z
+                );
                 localPlayerMesh.rotation.y = cameraYaw;
 
                 // ---- Target pivot point (upper chest) ----
@@ -3561,6 +3977,12 @@
             const worldSettingsNote = document.getElementById('world-settings-note');
             const worldNameInput = document.getElementById('world-name-input');
             const worldSkyColor = document.getElementById('world-sky-color');
+            const worldSunAzimuth = document.getElementById('world-sun-azimuth');
+            const worldSunElevation = document.getElementById('world-sun-elevation');
+            const worldCloudCoverage = document.getElementById('world-cloud-coverage');
+            const worldSunAzimuthValue = document.getElementById('world-sun-azimuth-value');
+            const worldSunElevationValue = document.getElementById('world-sun-elevation-value');
+            const worldCloudCoverageValue = document.getElementById('world-cloud-coverage-value');
             const worldEveryoneEdit = document.getElementById('world-everyone-edit');
             const worldFriendsEdit = document.getElementById('world-friends-edit');
             const worldEditorsSection = document.getElementById('world-editors-section');
@@ -3583,11 +4005,12 @@
                     title.disabled = !currentWorldInfo.canManage;
                     title.setAttribute('aria-label', currentWorldInfo.canManage ? 'Open world settings' : 'World name');
                 }
-                const color = currentWorldInfo.skyColor || '#87ceeb';
-                if (scene) {
-                    scene.background = new THREE.Color(color);
-                    if (scene.fog) scene.fog.color.set(color);
-                }
+                applySkyAppearance({
+                    skyColor: currentWorldInfo.skyColor || '#f5a3bf',
+                    sunAzimuth: currentWorldInfo.sunAzimuth ?? 45,
+                    sunElevation: currentWorldInfo.sunElevation ?? 18,
+                    cloudCoverage: currentWorldInfo.cloudCoverage ?? 0.72,
+                });
                 canBuild = Boolean(currentWorldInfo.canBuild);
                 setBuildMode(false);
             }
@@ -3647,15 +4070,25 @@
                     worldSettingFriends = Array.isArray(friendsData.friends) ? friendsData.friends : [];
                     worldSettingEditorIds = Array.isArray(settings.editorIds) ? [...settings.editorIds] : [];
                     worldNameInput.value = settings.name || '';
-                    worldSkyColor.value = settings.skyColor || '#87ceeb';
+                    worldSkyColor.value = settings.skyColor || '#f5a3bf';
+                    worldSunAzimuth.value = String(settings.sunAzimuth ?? 45);
+                    worldSunElevation.value = String(settings.sunElevation ?? 18);
+                    worldCloudCoverage.value = String(Math.round((settings.cloudCoverage ?? 0.72) * 100));
+                    updateAtmosphereControlLabels();
+                    applySkyAppearance({
+                        skyColor: worldSkyColor.value,
+                        sunAzimuth: worldSunAzimuth.value,
+                        sunElevation: worldSunElevation.value,
+                        cloudCoverage: Number(worldCloudCoverage.value) / 100,
+                    });
                     worldEveryoneEdit.checked = Boolean(settings.everyoneCanEdit);
                     worldFriendsEdit.checked = Boolean(settings.friendsCanEdit);
-                    for (const element of [worldNameInput, worldSkyColor, worldEveryoneEdit, worldFriendsEdit]) {
+                    for (const element of [worldNameInput, worldSkyColor, worldSunAzimuth, worldSunElevation, worldCloudCoverage, worldEveryoneEdit, worldFriendsEdit]) {
                         element.disabled = !worldSettingsCanEdit;
                     }
                     worldSettingsSave.hidden = !worldSettingsCanEdit;
                     worldSettingsNote.textContent = worldSettingsCanEdit
-                        ? 'Choose who can build in your home world. Everyone and friends permissions are mutually exclusive.'
+                        ? 'Make your home world feel like your own little place in the clouds. Everyone and friends permissions are mutually exclusive.'
                         : (settings.isDefault
                             ? 'Somewhere is the shared public world. Building is available outside its protected center area.'
                             : 'Only the owner can change this world’s settings.');
@@ -3671,6 +4104,33 @@
             function closeWorldSettings() {
                 worldSettingsOverlay.classList.remove('visible');
                 worldSettingsOverlay.setAttribute('aria-hidden', 'true');
+                if (currentWorldInfo) {
+                    applySkyAppearance({
+                        skyColor: currentWorldInfo.skyColor || '#f5a3bf',
+                        sunAzimuth: currentWorldInfo.sunAzimuth ?? 45,
+                        sunElevation: currentWorldInfo.sunElevation ?? 18,
+                        cloudCoverage: currentWorldInfo.cloudCoverage ?? 0.72,
+                    });
+                }
+            }
+
+            function updateAtmosphereControlLabels() {
+                worldSunAzimuthValue.textContent = `${worldSunAzimuth.value}°`;
+                worldSunElevationValue.textContent = `${worldSunElevation.value}°`;
+                worldCloudCoverageValue.textContent = `${worldCloudCoverage.value}%`;
+            }
+
+            function previewAtmosphereSettings() {
+                updateAtmosphereControlLabels();
+                applySkyAppearance({
+                    skyColor: worldSkyColor.value,
+                    sunAzimuth: worldSunAzimuth.value,
+                    sunElevation: worldSunElevation.value,
+                    cloudCoverage: Number(worldCloudCoverage.value) / 100,
+                });
+            }
+            for (const control of [worldSkyColor, worldSunAzimuth, worldSunElevation, worldCloudCoverage]) {
+                control.addEventListener('input', previewAtmosphereSettings);
             }
 
             document.getElementById('hud-world-name').addEventListener('click', openWorldSettings);
@@ -3705,6 +4165,9 @@
                         body: JSON.stringify({
                             name: worldNameInput.value,
                             skyColor: worldSkyColor.value,
+                            sunAzimuth: Number(worldSunAzimuth.value),
+                            sunElevation: Number(worldSunElevation.value),
+                            cloudCoverage: Number(worldCloudCoverage.value) / 100,
                             everyoneCanEdit: worldEveryoneEdit.checked,
                             friendsCanEdit: worldFriendsEdit.checked,
                             editorIds: worldSettingEditorIds,
@@ -5449,7 +5912,7 @@
                 // Remote players use snapshot interpolation, NOT local prediction.
                 // targetPos is the capsule CENTER from server snapshots.
                 for (const [, remote] of remotePlayers) {
-                    const targetMeshY = remote.targetPos.y;
+                    const targetMeshY = remote.targetPos.y - PLAYER_VISUAL_GROUNDING_OFFSET;
                     const rdx = remote.targetPos.x - remote.mesh.position.x;
                     const rdy = targetMeshY - remote.mesh.position.y;
                     const rdz = remote.targetPos.z - remote.mesh.position.z;
@@ -5507,6 +5970,11 @@
                     shadowY + SHADOW_SETTINGS.lightOffsetY,
                     shadowZ + SHADOW_SETTINGS.lightOffsetZ
                 );
+
+                camera.updateMatrixWorld();
+                skyUniforms.uInverseProjectionMatrix.value.copy(camera.projectionMatrixInverse);
+                skyUniforms.uCameraWorldMatrix.value.copy(camera.matrixWorld);
+                cloudPass.update(dt);
 
                 composer.render();
                 const previousAutoClear = renderer.autoClear;
