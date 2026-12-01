@@ -245,40 +245,60 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
                inout vec3 accumulatedLight, inout float transmittance) {
   if (interval.y <= interval.x || transmittance < 0.015) return;
   float start = interval.x;
-  const float CLOUD_DRAW_DISTANCE = 1500.0;
+  const float CLOUD_DRAW_DISTANCE = 1000.0;
   float end = min(interval.y, CLOUD_DRAW_DISTANCE);
-  float fullQualityStep = min((end - start) / 48.0, 250.0 / 48.0);
+  float fullQualityStep = 100.0 / 48.0;
   float t = start;
   float rayJitter = screenSpaceRayJitter() - 0.5;
   float cosTheta = dot(direction, uSunDirection);
   float sunElevation = uSunDirection.y;
   vec3 sunColor = evalSunColor(sunElevation);
-  float twilightLight = mix(0.08, 1.0, smoothstep(-0.309, -0.105, sunElevation));
+  float twilightLight = mix(0.10, 1.0, smoothstep(-0.309, -0.105, sunElevation));
   float day = smoothstep(0.02, 0.50, sunElevation);
   float phaseForward = min(hgPhase(cosTheta, 0.74), 1.35);
   float phaseBackward = hgPhase(cosTheta, -0.24);
   vec3 skyTopAmbient = mix(vec3(0.10, 0.14, 0.28), vec3(0.18, 0.32, 0.58), day) * twilightLight;
   vec3 skyBottomAmbient = mix(vec3(0.06, 0.05, 0.09), vec3(0.07, 0.10, 0.17), day) * twilightLight;
 
-  // Per-distance quality bands: 48 near samples, then 24 in each farther tier.
-  // The lower-resolution output and jitter hide the modestly wider steps.
-  for (int i = 0; i < 120; i++) {
+  // Crossfade each quality level over 50 units to avoid visible LOD rings.
+  // The last band fades completely by 1000 units.
+  for (int i = 0; i < 148; i++) {
     if (t >= end) break;
     int quality = 0;
+    int nextQuality = 0;
+    float qualityBlend = 0.0;
     float tierStep = fullQualityStep;
-    float nextBoundary = 250.0;
-    if (t >= 250.0) {
+    float nextBoundary = 100.0;
+    if (t >= 100.0 && t < 150.0) {
+      nextQuality = 1;
+      qualityBlend = smoothstep(100.0, 150.0, t);
+      tierStep = mix(fullQualityStep, fullQualityStep * 2.0, qualityBlend);
+      nextBoundary = 150.0;
+    } else if (t >= 150.0 && t < 200.0) {
       quality = 1;
+      nextQuality = 1;
       tierStep = fullQualityStep * 2.0;
-      nextBoundary = 500.0;
-    }
-    if (t >= 500.0) {
+      nextBoundary = 200.0;
+    } else if (t >= 200.0 && t < 250.0) {
+      quality = 1;
+      nextQuality = 2;
+      qualityBlend = smoothstep(200.0, 250.0, t);
+      tierStep = mix(fullQualityStep * 2.0, fullQualityStep * 4.0, qualityBlend);
+      nextBoundary = 250.0;
+    } else if (t >= 250.0 && t < 400.0) {
       quality = 2;
+      nextQuality = 2;
       tierStep = fullQualityStep * 4.0;
-      nextBoundary = 1000.0;
-    }
-    if (t >= 1000.0) {
+      nextBoundary = 400.0;
+    } else if (t >= 400.0 && t < 450.0) {
+      quality = 2;
+      nextQuality = 3;
+      qualityBlend = smoothstep(400.0, 450.0, t);
+      tierStep = mix(fullQualityStep * 4.0, fullQualityStep * 8.0, qualityBlend);
+      nextBoundary = 450.0;
+    } else if (t >= 450.0) {
       quality = 3;
+      nextQuality = 3;
       tierStep = fullQualityStep * 8.0;
       nextBoundary = CLOUD_DRAW_DISTANCE;
     }
@@ -288,10 +308,16 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
     float h = cloudHeightFrac(p, base, height);
     if (h > 0.0 && h < 1.0) {
       float coverage = sampleCloudCoverage(p.xz, quality);
-      if (coverage >= 0.42) {
-        float rangeFade = 1.0 - smoothstep(1400.0, CLOUD_DRAW_DISTANCE, sampleT);
-        float density = sampleCloudDensity(p, coverage, base, height, quality) * rangeFade;
-        if (density > 0.0015) {
+      float density = sampleCloudDensity(p, coverage, base, height, quality);
+      if (qualityBlend > 0.0) {
+        float nextCoverage = sampleCloudCoverage(p.xz, nextQuality);
+        float nextDensity = sampleCloudDensity(p, nextCoverage, base, height, nextQuality);
+        coverage = mix(coverage, nextCoverage, qualityBlend);
+        density = mix(density, nextDensity, qualityBlend);
+      }
+      float rangeFade = 1.0 - smoothstep(400.0, CLOUD_DRAW_DISTANCE, sampleT);
+      density *= rangeFade;
+      if (density > 0.0015) {
           float lightDepth = marchCloudLight(p, coverage, base, height, quality);
           float beer = exp(-lightDepth * 1.85);
           float powder = 1.0 - exp(-lightDepth * 2.4);
@@ -311,52 +337,8 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
           accumulatedLight += transmittance * scatter * (1.0 - stepTransmittance);
           transmittance *= stepTransmittance;
           if (transmittance < 0.015) break;
-        }
       }
     }
-    t += stepLength;
-  }
-}
-
-void marchAtmosphereFog(vec3 origin, vec3 direction, float maxDistance,
-                        inout vec3 fogLight, inout float fogTransmittance) {
-  float sunElevation = uSunDirection.y;
-  if (sunElevation <= -0.035 || maxDistance <= 0.0) return;
-
-  float marchDistance = min(maxDistance, 260.0);
-  float stepLength = marchDistance / 16.0;
-  float t = stepLength * screenSpaceRayJitter();
-  float phase = min(hgPhase(dot(direction, uSunDirection), 0.82), 2.2);
-  vec3 sunColor = evalSunColor(sunElevation);
-
-  for (int i = 0; i < 16; i++) {
-    if (t >= marchDistance || fogTransmittance < 0.08) break;
-    vec3 p = origin + direction * t;
-    float fogNoise = noise2(p.xz * 0.012 + vec2(uTime * 0.004, -uTime * 0.002));
-    float heightFalloff = exp(-max(p.y - 2.0, 0.0) * 0.028);
-    float fogDensity = (0.00058 + smoothstep(0.30, 0.72, fogNoise) * 0.00062)
-      * heightFalloff;
-
-    // Sample the upper cloud deck along the sunlight path. Cloud shadowing
-    // breaks the haze into depth-rich shafts instead of a uniform glow.
-    float sunVisibility = 1.0;
-    if (sunElevation > 0.035) {
-      float cloudY = uLayerBase.x + uLayerHeight.x * 0.58;
-      float sunDistance = (cloudY - p.y) / sunElevation;
-      if (sunDistance > 0.0 && sunDistance < 1500.0) {
-        vec3 shadowPoint = p + uSunDirection * sunDistance;
-        float coverage = sampleCloudCoverage(shadowPoint.xz, 2);
-        float cloudDensity = sampleCloudDensity(shadowPoint, coverage,
-          uLayerBase.x, uLayerHeight.x, 2);
-        sunVisibility = exp(-cloudDensity * uLayerHeight.x
-          / max(sunElevation, 0.08) * 0.075);
-      }
-    }
-
-    float fogStepOpacity = 1.0 - exp(-fogDensity * stepLength);
-    fogLight += fogTransmittance * sunColor * phase * sunVisibility
-      * fogStepOpacity * 0.72;
-    fogTransmittance *= 1.0 - fogStepOpacity;
     t += stepLength;
   }
 }
@@ -395,13 +377,6 @@ void main() {
     marchDeck(uCameraPosition, rayDirection, lower, uLayerBase.y, uLayerHeight.y, light, transmittance);
     marchDeck(uCameraPosition, rayDirection, upper, uLayerBase.x, uLayerHeight.x, light, transmittance);
   }
-
-  vec3 fogLight = vec3(0.0);
-  float fogTransmittance = 1.0;
-  marchAtmosphereFog(uCameraPosition, rayDirection, sceneDistance,
-    fogLight, fogTransmittance);
-  light = fogLight + fogTransmittance * light;
-  transmittance *= fogTransmittance;
 
   float alpha = 1.0 - transmittance;
   vec3 color = alpha > 0.001 ? light / alpha : vec3(0.0);

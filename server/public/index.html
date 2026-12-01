@@ -1703,8 +1703,8 @@
                         vec3 sky = evalPhysicalSky(rayDirection, normalize(uSunDirection), sunDisk);
                         float twilight = smoothstep(-0.309, -0.105, uSunDirection.y);
                         sky *= mix(vec3(1.0), uSkyTint, 0.16 * twilight);
-                        vec3 nightSky = mix(vec3(0.006, 0.009, 0.024),
-                                            vec3(0.0015, 0.0025, 0.008),
+                        vec3 nightSky = mix(vec3(0.009, 0.013, 0.032),
+                                            vec3(0.0025, 0.0037, 0.011),
                                             smoothstep(0.0, 0.55, rayDirection.y));
                         sky = mix(nightSky, sky, twilight);
                         sky = clamp((sky * (2.51 * sky + 0.03)) / (sky * (2.43 * sky + 0.59) + 0.14), 0.0, 1.0);
@@ -1931,6 +1931,14 @@
                         depthBuffer: false,
                         stencilBuffer: false,
                     });
+                    this.godRaySourceTarget = new THREE.WebGLRenderTarget(1, 1, {
+                        format: THREE.RGBAFormat,
+                        type: THREE.UnsignedByteType,
+                        minFilter: THREE.LinearFilter,
+                        magFilter: THREE.LinearFilter,
+                        depthBuffer: false,
+                        stencilBuffer: false,
+                    });
                     this.godRayTarget = new THREE.WebGLRenderTarget(1, 1, {
                         format: THREE.RGBAFormat,
                         type: THREE.UnsignedByteType,
@@ -1982,7 +1990,7 @@
                             tSceneDepth: { value: this.sceneDepthTexture },
                             uCloudTexelSize: { value: new THREE.Vector2(1, 1) },
                             uCameraNearFar: { value: new THREE.Vector2(this.camera.near, this.camera.far) },
-                            uGodRayStrength: { value: 0.1 },
+                            uGodRayStrength: { value: 1.0 },
                             uCloudCoverage: { value: 0.72 },
                         },
                         vertexShader: `
@@ -2054,11 +2062,69 @@
                     });
                     this.godRayMaterial = new THREE.ShaderMaterial({
                         uniforms: {
+                            tRaySource: { value: this.godRaySourceTarget.texture },
                             tClouds: { value: this.cloudTarget.texture },
                             tSceneDepth: { value: this.sceneDepthTexture },
                             uSunScreenPosition: { value: new THREE.Vector2(0.5, 0.5) },
                             uSunVisibility: { value: 0 },
-                            uCloudCoverage: { value: 0.72 },
+                        },
+                        vertexShader: `
+                            varying vec2 vUv;
+                            void main() {
+                                vUv = uv;
+                                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                            }
+                        `,
+                        fragmentShader: `
+                            uniform sampler2D tRaySource;
+                            uniform sampler2D tClouds;
+                            uniform sampler2D tSceneDepth;
+                            uniform vec2 uSunScreenPosition;
+                            uniform float uSunVisibility;
+                            varying vec2 vUv;
+                            float pixelRandom(vec2 pixel) {
+                                return fract(sin(dot(pixel, vec2(127.1, 311.7))) * 43758.5453);
+                            }
+                            void main() {
+                                if (uSunVisibility < 0.01) {
+                                    gl_FragColor = vec4(0.0);
+                                    return;
+                                }
+                                const int SAMPLES = 32;
+                                vec2 delta = (vUv - uSunScreenPosition) * (0.94 / float(SAMPLES));
+                                vec2 uv = vUv - delta * pixelRandom(floor(gl_FragCoord.xy));
+                                float decay = 0.952;
+                                float weight = 1.0;
+                                float accumulation = 0.0;
+                                for (int i = 0; i < SAMPLES; i++) {
+                                    uv -= delta;
+                                    vec2 sampleUv = clamp(uv, vec2(0.002), vec2(0.998));
+                                    accumulation += texture2D(tRaySource, sampleUv).r * weight;
+                                    weight *= decay;
+                                }
+                                // Keep rays off visible opaque surfaces and cloud interiors.
+                                float localCloud = texture2D(tClouds, vUv).a;
+                                float localCloudGap = 1.0 - smoothstep(0.015, 0.18, localCloud);
+                                float localDepth = texture2D(tSceneDepth, vUv).x;
+                                float localWorldGap = step(0.999999, localDepth);
+                                float sunDistance = length((vUv - uSunScreenPosition) * vec2(1.0, 0.85));
+                                float radialFade = exp(-sunDistance * 1.35);
+                                float rays = accumulation * (0.017 * uSunVisibility * radialFade);
+                                gl_FragColor = vec4(vec3(rays * localWorldGap * localCloudGap), 1.0);
+                            }
+                        `,
+                        depthTest: false,
+                        depthWrite: false,
+                        toneMapped: false,
+                    });
+                    this.godRaySourceMaterial = new THREE.ShaderMaterial({
+                        uniforms: {
+                            tClouds: { value: this.cloudTarget.texture },
+                            tSceneDepth: { value: this.sceneDepthTexture },
+                            uInverseViewProjection: { value: new THREE.Matrix4() },
+                            uCameraPosition: { value: new THREE.Vector3() },
+                            uSunDirection: skyUniforms.uSunDirection,
+                            uSunVisibility: { value: 0 },
                         },
                         vertexShader: `
                             varying vec2 vUv;
@@ -2070,46 +2136,29 @@
                         fragmentShader: `
                             uniform sampler2D tClouds;
                             uniform sampler2D tSceneDepth;
-                            uniform vec2 uSunScreenPosition;
+                            uniform mat4 uInverseViewProjection;
+                            uniform vec3 uCameraPosition;
+                            uniform vec3 uSunDirection;
                             uniform float uSunVisibility;
-                            uniform float uCloudCoverage;
                             varying vec2 vUv;
-                            float pixelRandom(vec2 pixel) {
-                                return fract(sin(dot(pixel, vec2(127.1, 311.7))) * 43758.5453);
-                            }
                             void main() {
-                                if (uSunVisibility <= 0.001) {
+                                if (uSunVisibility < 0.01) {
                                     gl_FragColor = vec4(0.0);
                                     return;
                                 }
-                                vec2 toSun = uSunScreenPosition - vUv;
-                                float sunDistance = max(length(toSun), 0.0001);
-                                float jitter = pixelRandom(floor(gl_FragCoord.xy));
-                                float cloudLightTransmission = 1.0;
-                                float worldBlockedSamples = 0.0;
-                                for (int i = 0; i < 16; i++) {
-                                    // Jitter only the cloud samples; stable depth samples avoid
-                                    // sparkling silhouettes while keeping solid objects occlusive.
-                                    float cloudF = (float(i) + jitter) / 16.0;
-                                    float depthF = (float(i) + 0.5) / 16.0;
-                                    vec2 cloudUv = mix(vUv, uSunScreenPosition, cloudF);
-                                    vec2 depthUv = mix(vUv, uSunScreenPosition, depthF);
-                                    float cloudOcclusion = texture2D(tClouds, cloudUv).a;
-                                    float cloudBlocker = smoothstep(0.015, 0.18, cloudOcclusion);
-                                    cloudLightTransmission *= 1.0 - cloudBlocker;
-                                    float depth = texture2D(tSceneDepth, depthUv).x;
-                                    worldBlockedSamples += 1.0 - step(0.999999, depth);
-                                }
-                                float localCloud = texture2D(tClouds, vUv).a;
-                                float cloudGap = 1.0 - smoothstep(0.015, 0.18, localCloud);
-                                // Sunlight exists independently of either mask; clouds and
-                                // geometry only reduce how much of it reaches this pixel.
-                                float cloudShafts = cloudLightTransmission * cloudGap;
-                                float rayReach = 1.0 - smoothstep(0.08, 1.0, sunDistance);
-                                float cloudRay = cloudShafts;
-                                float objectRay = exp(-worldBlockedSamples * 1.8);
-                                float shafts = cloudRay * objectRay * rayReach * uSunVisibility;
-                                gl_FragColor = vec4(vec3(shafts), 1.0);
+                                vec2 ndc = vUv * 2.0 - 1.0;
+                                vec4 farPoint = uInverseViewProjection * vec4(ndc, 1.0, 1.0);
+                                farPoint.xyz /= farPoint.w;
+                                vec3 viewDirection = normalize(farPoint.xyz - uCameraPosition);
+                                float sunAlignment = max(dot(viewDirection, normalize(uSunDirection)), 0.0);
+                                float sunCone = pow(sunAlignment, 14.0) * 0.72
+                                    + pow(sunAlignment, 64.0) * 0.85;
+                                float cloudAlpha = texture2D(tClouds, vUv).a;
+                                float cloudGap = 1.0 - smoothstep(0.015, 0.18, cloudAlpha);
+                                float depth = texture2D(tSceneDepth, vUv).x;
+                                float worldGap = step(0.999999, depth);
+                                float source = sunCone * cloudGap * worldGap * uSunVisibility;
+                                gl_FragColor = vec4(vec3(source), 1.0);
                             }
                         `,
                         depthTest: false,
@@ -2120,6 +2169,7 @@
                         uniforms: {
                             tInput: { value: this.godRayTarget.texture },
                             tSceneDepth: { value: this.sceneDepthTexture },
+                            tClouds: { value: this.cloudTarget.texture },
                             uRayTexelSize: { value: new THREE.Vector2(1, 1) },
                             uCameraNearFar: { value: new THREE.Vector2(this.camera.near, this.camera.far) },
                             uBlurDirection: { value: new THREE.Vector2(1, 0) },
@@ -2134,6 +2184,7 @@
                         fragmentShader: `
                             uniform sampler2D tInput;
                             uniform sampler2D tSceneDepth;
+                            uniform sampler2D tClouds;
                             uniform vec2 uRayTexelSize;
                             uniform vec2 uCameraNearFar;
                             uniform vec2 uBlurDirection;
@@ -2147,6 +2198,7 @@
                             }
                             void main() {
                                 float centerDepth = linearDepth(texture2D(tSceneDepth, vUv).x);
+                                float centerCloud = texture2D(tClouds, vUv).a;
                                 float total = texture2D(tInput, vUv).r * 0.4;
                                 float totalWeight = 0.4;
                                 for (int i = 1; i <= 2; i++) {
@@ -2160,7 +2212,10 @@
                                         float relativeDepth = abs(sampleDepth - centerDepth)
                                             / max(centerDepth, 10.0);
                                         float depthWeight = 1.0 - smoothstep(0.012, 0.09, relativeDepth);
-                                        float weight = kernelWeight * depthWeight;
+                                        float sampleCloud = texture2D(tClouds, sampleUv).a;
+                                        float cloudWeight = 1.0 - smoothstep(
+                                            0.025, 0.14, abs(sampleCloud - centerCloud));
+                                        float weight = kernelWeight * depthWeight * cloudWeight;
                                         total += texture2D(tInput, sampleUv).r * weight;
                                         totalWeight += weight;
                                     }
@@ -2175,6 +2230,7 @@
                     this.cloudQuad = new FullScreenQuad(this.cloudMaterial);
                     this.compositeQuad = new FullScreenQuad(this.compositeMaterial);
                     this.godRayQuad = new FullScreenQuad(this.godRayMaterial);
+                    this.godRaySourceQuad = new FullScreenQuad(this.godRaySourceMaterial);
                     this.godRayBlurQuad = new FullScreenQuad(this.godRayBlurMaterial);
                     this.inverseViewProjection = new THREE.Matrix4();
                 }
@@ -2186,6 +2242,7 @@
                     const rayWidth = Math.max(1, Math.round(width * 0.5));
                     const rayHeight = Math.max(1, Math.round(height * 0.5));
                     this.godRayTarget.setSize(rayWidth, rayHeight);
+                    this.godRaySourceTarget.setSize(rayWidth, rayHeight);
                     this.godRayBlurTarget.setSize(rayWidth, rayHeight);
                     this.godRayBlurMaterial.uniforms.uRayTexelSize.value.set(
                         1 / rayWidth, 1 / rayHeight
@@ -2210,12 +2267,16 @@
                         sunPoint.x * 0.5 + 0.5,
                         sunPoint.y * 0.5 + 0.5
                     );
+                    this.godRaySourceMaterial.uniforms.uInverseViewProjection.value
+                        .copy(this.inverseViewProjection);
+                    this.godRaySourceMaterial.uniforms.uCameraPosition.value
+                        .copy(this.camera.position);
                     const cameraForward = this.camera.getWorldDirection(new THREE.Vector3());
                     const sunInFront = cameraForward.dot(sunDirection) > 0.02;
                     const sunOnScreen = sunPoint.x > -1.3 && sunPoint.x < 1.3
                         && sunPoint.y > -1.3 && sunPoint.y < 1.3;
                     this.godRayMaterial.uniforms.uSunVisibility.value = sunInFront && sunOnScreen
-                        ? THREE.MathUtils.smoothstep(sunDirection.y, -0.035, 0.12)
+                        ? THREE.MathUtils.smoothstep(sunDirection.y, -0.03, 0.0)
                         : 0;
                 }
 
@@ -2226,10 +2287,14 @@
                     this.cloudQuad.render(renderingRenderer);
 
                     const sunVisibility = this.godRayMaterial.uniforms.uSunVisibility.value;
-                    const cloudCoverage = this.cloudMaterial.uniforms.uCoverage.value;
                     const godRaysEnabled = sunVisibility > 0.001;
-                    this.compositeMaterial.uniforms.uGodRayStrength.value = godRaysEnabled ? 0.1 : 0;
+                    this.compositeMaterial.uniforms.uGodRayStrength.value = godRaysEnabled ? 1.0 : 0;
                     if (godRaysEnabled) {
+                        this.godRaySourceMaterial.uniforms.uSunVisibility.value = sunVisibility;
+                        renderingRenderer.setRenderTarget(this.godRaySourceTarget);
+                        renderingRenderer.clear(true, false, false);
+                        this.godRaySourceQuad.render(renderingRenderer);
+
                         renderingRenderer.setRenderTarget(this.godRayTarget);
                         renderingRenderer.clear(true, false, false);
                         this.godRayQuad.render(renderingRenderer);
@@ -2255,16 +2320,19 @@
 
                 dispose() {
                     this.cloudTarget.dispose();
+                    this.godRaySourceTarget.dispose();
                     this.godRayTarget.dispose();
                     this.godRayBlurTarget.dispose();
                     this.noiseTexture.dispose();
                     this.cloudMaterial.dispose();
                     this.compositeMaterial.dispose();
                     this.godRayMaterial.dispose();
+                    this.godRaySourceMaterial.dispose();
                     this.godRayBlurMaterial.dispose();
                     this.cloudQuad.dispose();
                     this.compositeQuad.dispose();
                     this.godRayQuad.dispose();
+                    this.godRaySourceQuad.dispose();
                     this.godRayBlurQuad.dispose();
                 }
             }
@@ -2381,18 +2449,17 @@
                     .lerp(new THREE.Color('#7384aa'), night);
                 skyFill.groundColor.set('#a06d64').lerp(new THREE.Color('#746783'), daylight)
                     .lerp(new THREE.Color('#51495f'), night);
-                skyFill.intensity = 0.09 + twilight * 0.08 + daylight * 0.29;
+                skyFill.intensity = 0.09 + twilight * 0.08 + daylight * 0.29 + night * 0.025;
                 ambientLight.color.set('#f3d3c4').lerp(new THREE.Color('#ffffff'), daylight)
                     .lerp(new THREE.Color('#9aa7c4'), night);
-                ambientLight.intensity = 0.14 + twilight * 0.1 + daylight * 0.27;
+                ambientLight.intensity = 0.14 + twilight * 0.1 + daylight * 0.27 + night * 0.03;
                 const horizonColor = new THREE.Color('#f4aaa0').lerp(new THREE.Color('#91b7e8'), daylight)
-                    .lerp(new THREE.Color('#080d1d'), night);
+                    .lerp(new THREE.Color('#0c1427'), night);
                 const fogColor = horizonColor.lerp(new THREE.Color(tint), 0.16 * twilight);
                 if (scene.fog) scene.fog.color.copy(fogColor);
                 cloudPass.cloudMaterial.uniforms.uCoverage.value = skyCloudCoverage;
                 cloudPass.cloudMaterial.uniforms.uCloudThickness.value = skyCloudThickness;
                 cloudPass.compositeMaterial.uniforms.uCloudCoverage.value = skyCloudCoverage;
-                cloudPass.godRayMaterial.uniforms.uCloudCoverage.value = skyCloudCoverage;
             }
             window.applySkyAppearance = applySkyAppearance;
 
