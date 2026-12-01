@@ -13,6 +13,7 @@ const GoogleStrategy = require("passport-google-oauth20").Strategy;
 const session = require("express-session");
 const { MongoStore } = require("connect-mongo");
 const prisma = require("./db");
+const ADMIN_EMAIL = "macar3namacarena@gmail.com";
 
 // --------------------------------------------------
 // PASSPORT: Google Strategy
@@ -28,6 +29,10 @@ passport.use(
         },
         async (accessToken, refreshToken, profile, done) => {
             try {
+                const verifiedEmail = (profile.emails || [])
+                    .find((entry) => entry.verified === true && typeof entry.value === "string")
+                    ?.value.trim().toLowerCase() || null;
+                const role = verifiedEmail === ADMIN_EMAIL ? "admin" : "user";
                 // Check if user exists to preserve customized displayName/avatar
                 const existing = await prisma.user.findUnique({
                     where: { googleId: profile.id },
@@ -37,13 +42,18 @@ passport.use(
                 if (existing) {
                     user = await prisma.user.update({
                         where: { id: existing.id },
-                        data: { lastActive: new Date() },
+                        data: {
+                            lastActive: new Date(),
+                            ...(verifiedEmail ? { email: verifiedEmail, role } : {}),
+                        },
                     });
                 } else {
                     const avatarUrl = (profile.photos && profile.photos[0]) ? profile.photos[0].value : null;
                     user = await prisma.user.create({
                         data: {
                             googleId: profile.id,
+                            email: verifiedEmail,
+                            role,
                             displayName: profile.displayName || "Player",
                             avatar: avatarUrl,
                             hasSpawned: false,
@@ -111,7 +121,7 @@ function mountAuthRoutes(app) {
     // Step 1: redirect the user to Google's login page.
     app.get(
         "/auth/google",
-        passport.authenticate("google", { scope: ["profile"] })
+        passport.authenticate("google", { scope: ["profile", "email"] })
     );
 
     // Step 2: Google redirects back here after login.
@@ -139,6 +149,7 @@ function mountAuthRoutes(app) {
                 loggedIn: true,
                 user: {
                     id: req.user.id,
+                    role: req.user.role || "user",
                     displayName: req.user.displayName,
                     avatar: req.user.avatar || null,
                     showWorldToFriends: !!req.user.showWorldToFriends,

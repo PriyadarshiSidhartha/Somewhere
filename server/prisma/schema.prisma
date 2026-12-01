@@ -19,6 +19,8 @@ datasource db {
 model User {
   id                 String   @id @default(auto()) @map("_id") @db.ObjectId
   googleId           String   @unique   // Google's "sub" claim — never changes
+  email              String?
+  role               String?  @default("user")
   displayName        String             // e.g. "Alice Smith", editable by user
   avatar             String?            // Profile picture URL or data URI
   posX               Float    @default(0)

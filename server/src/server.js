@@ -96,9 +96,13 @@ function normalizeWorldName(name) {
     return String(name || "").trim().toLocaleLowerCase();
 }
 
-function serializeWorld(worldRecord, userId, canBuild = false) {
+function isAdminUser(user) {
+    return user?.role === "admin";
+}
+
+function serializeWorld(worldRecord, userId, canBuild = false, isAdmin = false) {
     if (!worldRecord) return null;
-    const canManage = Boolean(worldRecord.ownerId && worldRecord.ownerId === userId);
+    const canManage = Boolean(isAdmin || (worldRecord.ownerId && worldRecord.ownerId === userId));
     return {
         id: worldRecord.id,
         name: worldRecord.name,
@@ -173,8 +177,9 @@ async function ensureHomeWorld(user) {
     return record;
 }
 
-async function canEditWorldBase(worldRecord, userId) {
+async function canEditWorldBase(worldRecord, userId, isAdmin = false) {
     if (!worldRecord || !userId) return false;
+    if (isAdmin) return true;
     if (worldRecord.ownerId === userId || worldRecord.everyoneCanEdit) return true;
     if ((worldRecord.editorIds || []).includes(userId)) return true;
     if (!worldRecord.friendsCanEdit || !worldRecord.ownerId) return false;
@@ -243,9 +248,10 @@ function isWithinBuildReach(player, x, y, z) {
     return Math.hypot(player.position.x - x, player.position.y - y, player.position.z - z) <= SERVER_BUILD_REACH;
 }
 
-async function canPlayerBuild(worldRecord, userId, position) {
-    return Boolean(await canEditWorldBase(worldRecord, userId) &&
-        isOutsideProtectedArea(worldRecord, position.x, position.z));
+async function canPlayerBuild(worldRecord, userId, position, isAdmin = false) {
+    return Boolean(await canEditWorldBase(worldRecord, userId, isAdmin) &&
+        (isAdmin ||
+        isOutsideProtectedArea(worldRecord, position.x, position.z)));
 }
 
 async function saveWorldPosition(userId, worldId, position) {
@@ -275,10 +281,11 @@ app.get("/api/worlds/:worldId/settings", async (req, res) => {
     try {
         const currentWorld = await prisma.world.findUnique({ where: { id: req.params.worldId } });
         if (!currentWorld) return res.status(404).json({ error: "World not found." });
-        if (currentWorld.ownerId !== req.user.id) {
+        const isAdmin = isAdminUser(req.user);
+        if (currentWorld.ownerId !== req.user.id && !isAdmin) {
             return res.status(403).json({ error: "Only the world owner can access these settings." });
         }
-        res.json({ world: serializeWorld(currentWorld, req.user.id) });
+        res.json({ world: serializeWorld(currentWorld, req.user.id, false, isAdmin) });
     } catch (err) {
         res.status(400).json({ error: "Invalid world ID." });
     }
@@ -289,8 +296,9 @@ app.put("/api/worlds/:worldId/settings", async (req, res) => {
     try {
         const currentWorld = await prisma.world.findUnique({ where: { id: req.params.worldId } });
         if (!currentWorld) return res.status(404).json({ error: "World not found." });
-        if (currentWorld.ownerId !== req.user.id || currentWorld.isDefault) {
-            return res.status(403).json({ error: "Only the home-world owner can change these settings." });
+        const isAdmin = isAdminUser(req.user);
+        if ((currentWorld.ownerId !== req.user.id && !isAdmin) || (currentWorld.isDefault && !isAdmin)) {
+            return res.status(403).json({ error: "You can't change this world's settings." });
         }
 
         const { name, skyColor, sunAzimuth, sunElevation, cloudCoverage, cloudThickness, cartoonStyle, everyoneCanEdit, friendsCanEdit, editorIds } = req.body || {};
@@ -324,13 +332,22 @@ app.put("/api/worlds/:worldId/settings", async (req, res) => {
         if (!Array.isArray(editorIds) || editorIds.length > 100 || editorIds.some((id) => typeof id !== "string")) {
             return res.status(400).json({ error: "Choose valid friend editors." });
         }
-        const uniqueEditorIds = [...new Set(editorIds)].filter((id) => id !== req.user.id);
+        const uniqueEditorIds = [...new Set(editorIds)].filter((id) => id !== currentWorld.ownerId);
         if (uniqueEditorIds.some((id) => !/^[a-f\d]{24}$/i.test(id))) {
             return res.status(400).json({ error: "Choose valid friend editors." });
         }
-        if (uniqueEditorIds.length) {
+        if (uniqueEditorIds.length && isAdmin && currentWorld.ownerId !== req.user.id) {
+            const users = await prisma.user.findMany({
+                where: { id: { in: uniqueEditorIds } },
+                select: { id: true },
+            });
+            const allowed = new Set(users.map((user) => user.id));
+            if (uniqueEditorIds.some((id) => !allowed.has(id))) {
+                return res.status(400).json({ error: "Choose valid world editors." });
+            }
+        } else if (uniqueEditorIds.length) {
             const friendships = await prisma.friendship.findMany({
-                where: { userId: req.user.id, friendId: { in: uniqueEditorIds } },
+                where: { userId: currentWorld.ownerId, friendId: { in: uniqueEditorIds } },
                 select: { friendId: true },
             });
             const allowed = new Set(friendships.map((friendship) => friendship.friendId));
@@ -351,12 +368,12 @@ app.put("/api/worlds/:worldId/settings", async (req, res) => {
         });
         for (const player of players.values()) {
             if (player.worldId !== updatedWorld.id) continue;
-            player.baseCanBuild = await canEditWorldBase(updatedWorld, player.userId);
-            player.canBuild = await canPlayerBuild(updatedWorld, player.userId, player.position);
+            player.baseCanBuild = await canEditWorldBase(updatedWorld, player.userId, player.isAdmin);
+            player.canBuild = await canPlayerBuild(updatedWorld, player.userId, player.position, player.isAdmin);
             io.to(player.id).emit("world:build_access", { canBuild: player.canBuild });
         }
 
-        res.json({ success: true, world: serializeWorld(updatedWorld, req.user.id) });
+        res.json({ success: true, world: serializeWorld(updatedWorld, req.user.id, false, isAdmin) });
     } catch (err) {
         console.error("Failed to update world settings:", err);
         if (err.code === "P2002") return res.status(409).json({ error: "That world name is already in use." });
@@ -699,8 +716,8 @@ const snapshotInterval = setInterval(() => {
     for (const player of players.values()) {
         const currentWorld = worldsById.get(player.worldId);
         if (currentWorld) {
-            const canBuild = Boolean(player.baseCanBuild &&
-                isOutsideProtectedArea(currentWorld, player.position.x, player.position.z));
+            const canBuild = Boolean(player.baseCanBuild && (player.isAdmin ||
+                isOutsideProtectedArea(currentWorld, player.position.x, player.position.z)));
             if (canBuild !== player.canBuild) {
                 player.canBuild = canBuild;
                 io.to(player.id).emit("world:build_access", { canBuild });
@@ -774,9 +791,10 @@ io.on("connection", async (socket) => {
 
     const player = createPlayer(socket.id, dbUser.displayName, spawnPosition, activeWorld.id);
     player.userId = dbUser.id;
-    player.baseCanBuild = await canEditWorldBase(activeWorld, dbUser.id);
-    player.canBuild = Boolean(player.baseCanBuild &&
-        isOutsideProtectedArea(activeWorld, player.position.x, player.position.z));
+    player.isAdmin = isAdminUser(dbUser);
+    player.baseCanBuild = await canEditWorldBase(activeWorld, dbUser.id, player.isAdmin);
+    player.canBuild = Boolean(player.baseCanBuild && (player.isAdmin ||
+        isOutsideProtectedArea(activeWorld, player.position.x, player.position.z)));
 
     players.set(socket.id, player);
     socket.join(worldRoom(activeWorld.id));
@@ -810,7 +828,7 @@ io.on("connection", async (socket) => {
         recentObjects: initialRecentObjects,
         worldName: activeWorld.name,
         playerCount: [...players.values()].filter((entry) => entry.worldId === activeWorld.id).length,
-        worldInfo: serializeWorld(activeWorld, dbUser.id, player.canBuild),
+        worldInfo: serializeWorld(activeWorld, dbUser.id, player.canBuild, player.isAdmin),
     });
 
     const activeWorldPlayerCount = [...players.values()].filter((entry) => entry.worldId === activeWorld.id).length;
@@ -969,12 +987,12 @@ io.on("connection", async (socket) => {
             });
             socket.request.user.lastWorldId = targetWorld.id;
 
-            p.baseCanBuild = await canEditWorldBase(targetWorld, p.userId);
-            p.canBuild = Boolean(p.baseCanBuild &&
-                isOutsideProtectedArea(targetWorld, p.position.x, p.position.z));
+            p.baseCanBuild = await canEditWorldBase(targetWorld, p.userId, p.isAdmin);
+            p.canBuild = Boolean(p.baseCanBuild && (p.isAdmin ||
+                isOutsideProtectedArea(targetWorld, p.position.x, p.position.z)));
             const destinationPlayers = [...players.values()].filter((other) => other.worldId === targetWorld.id);
             socket.emit("world:entered", {
-                worldInfo: serializeWorld(targetWorld, p.userId, p.canBuild),
+                worldInfo: serializeWorld(targetWorld, p.userId, p.canBuild, p.isAdmin),
                 worldName: targetWorld.name,
                 playerCount: destinationPlayers.length,
                 position: destination,
@@ -1023,8 +1041,8 @@ io.on("connection", async (socket) => {
         const { x, y, z, type, requestId } = data;
         const currentWorld = worldsById.get(player.worldId);
         const reject = (reason) => socket.emit("request_rejected", { action: "object:place", reason, x, y, z, requestId });
-        if (!currentWorld || !await canEditWorldBase(currentWorld, player.userId) ||
-            !isOutsideProtectedArea(currentWorld, player.position.x, player.position.z)) {
+        if (!currentWorld || (!player.isAdmin && (!await canEditWorldBase(currentWorld, player.userId) ||
+            !isOutsideProtectedArea(currentWorld, player.position.x, player.position.z)))) {
             reject("You can't build there");
             return;
         }
@@ -1040,7 +1058,7 @@ io.on("connection", async (socket) => {
             reject("That object is too far away.");
             return;
         }
-        if (!isObjectOutsideProtectedArea(currentWorld, type, x, z)) {
+        if (!player.isAdmin && !isObjectOutsideProtectedArea(currentWorld, type, x, z)) {
             reject("You can't build there");
             return;
         }
@@ -1071,9 +1089,9 @@ io.on("connection", async (socket) => {
             reject("The world anchor can't be removed.");
             return;
         }
-        if (!currentWorld || !await canEditWorldBase(currentWorld, player.userId) ||
+        if (!currentWorld || (!player.isAdmin && (!await canEditWorldBase(currentWorld, player.userId) ||
             !isOutsideProtectedArea(currentWorld, player.position.x, player.position.z) ||
-            !isObjectOutsideProtectedArea(currentWorld, object.type, object.gridX, object.gridZ)) {
+            !isObjectOutsideProtectedArea(currentWorld, object.type, object.gridX, object.gridZ)))) {
             reject("You can't build there");
             return;
         }

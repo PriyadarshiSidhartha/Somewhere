@@ -509,8 +509,10 @@
             flex-direction: column;
             gap: 5px;
             margin-top: 6px;
-            max-height: 150px;
+            max-height: clamp(96px, 20vh, 140px);
             overflow-y: auto;
+            overscroll-behavior: contain;
+            scrollbar-gutter: stable;
         }
 
         .friends-list::-webkit-scrollbar {
@@ -520,6 +522,24 @@
         .friends-list::-webkit-scrollbar-thumb {
             background: rgba(255, 255, 255, 0.2);
             border-radius: 3px;
+        }
+
+        .logout-link {
+            display: block;
+            margin-top: 8px;
+            padding: 6px 8px;
+            border-radius: 5px;
+            color: #fca5a5;
+            background: rgba(248, 113, 113, 0.08);
+            border: 1px solid rgba(248, 113, 113, 0.16);
+            text-align: center;
+            text-decoration: none;
+            font-size: 0.72rem;
+            transition: background 0.15s ease;
+        }
+
+        .logout-link:hover {
+            background: rgba(248, 113, 113, 0.16);
         }
 
         .friend-row {
@@ -1241,6 +1261,7 @@
                             <div id="friends-list" class="friends-list">
                                 <!-- Populated dynamically -->
                             </div>
+                            <a id="btn-logout" class="logout-link" href="/auth/logout">Log out</a>
                         </div>
                     </div>
                 </div>
@@ -1671,12 +1692,16 @@
             const skyUniforms = {
                 uSkyTint: { value: new THREE.Color('#f5a3bf') },
                 uSunDirection: { value: new THREE.Vector3(0.67, 0.31, 0.67).normalize() },
+                uMoonDirection: { value: new THREE.Vector3(-0.67, 0.31, -0.67).normalize() },
+                uMoonVisibility: { value: 0 },
                 uInverseProjectionMatrix: { value: new THREE.Matrix4() },
                 uCameraWorldMatrix: { value: new THREE.Matrix4() },
             };
             const skyDome = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
                 uniforms: {
                     uSunDirection: skyUniforms.uSunDirection,
+                    uMoonDirection: skyUniforms.uMoonDirection,
+                    uMoonVisibility: skyUniforms.uMoonVisibility,
                     uSkyTint: skyUniforms.uSkyTint,
                     uInverseProjectionMatrix: skyUniforms.uInverseProjectionMatrix,
                     uCameraWorldMatrix: skyUniforms.uCameraWorldMatrix,
@@ -1690,6 +1715,8 @@
                 `,
                 fragmentShader: `
                     uniform vec3 uSunDirection;
+                    uniform vec3 uMoonDirection;
+                    uniform float uMoonVisibility;
                     uniform vec3 uSkyTint;
                     uniform mat4 uInverseProjectionMatrix;
                     uniform mat4 uCameraWorldMatrix;
@@ -1703,10 +1730,13 @@
                         vec3 sky = evalPhysicalSky(rayDirection, normalize(uSunDirection), sunDisk);
                         float twilight = smoothstep(-0.309, -0.105, uSunDirection.y);
                         sky *= mix(vec3(1.0), uSkyTint, 0.16 * twilight);
-                        vec3 nightSky = mix(vec3(0.009, 0.013, 0.032),
-                                            vec3(0.0025, 0.0037, 0.011),
+                        vec3 nightSky = mix(vec3(0.025, 0.032, 0.065),
+                                            vec3(0.065, 0.082, 0.15),
                                             smoothstep(0.0, 0.55, rayDirection.y));
                         sky = mix(nightSky, sky, twilight);
+                        float moonAlignment = max(dot(rayDirection, normalize(uMoonDirection)), 0.0);
+                        float moonDisk = smoothstep(0.99988, 0.99995, moonAlignment);
+                        sky += vec3(0.45, 0.58, 0.86) * moonDisk * 0.12 * uMoonVisibility;
                         sky = clamp((sky * (2.51 * sky + 0.03)) / (sky * (2.43 * sky + 0.59) + 0.14), 0.0, 1.0);
                         gl_FragColor = vec4(sky, 1.0);
                     }
@@ -2412,6 +2442,10 @@
             window.updateShadowSettings = updateShadowSettings;
             scene.add(sun);
             scene.add(sun.target);
+            const moonLight = new THREE.DirectionalLight(0xb8ccff, 0);
+            moonLight.castShadow = false;
+            moonLight.target = sun.target;
+            scene.add(moonLight);
 
             let skySunAzimuth = 45;
             let skySunElevation = 18;
@@ -2444,17 +2478,23 @@
                     + 0.50572 * Math.pow(sunAltitude + 6.07995, -1.6364));
                 const directTransmission = Math.exp(-0.075 * Math.max(airMass - 1, 0));
                 sun.intensity = 0.9 * directTransmission * sunAboveHorizon;
+                // Keep the moon opposite the sun in azimuth and mirror its elevation
+                // above the horizon. Its visibility follows the fading sunlight, so it
+                // can emerge softly before sunset is complete without an animation.
+                skyUniforms.uMoonDirection.value.set(-direction.x, Math.abs(direction.y), -direction.z).normalize();
+                skyUniforms.uMoonVisibility.value = 1 - THREE.MathUtils.smoothstep(sun.intensity, 0.22, 0.52);
+                moonLight.intensity = 0.06 * skyUniforms.uMoonVisibility.value;
                 sun.color.set('#ff8456').lerp(new THREE.Color('#fff4df'), daylight);
                 skyFill.color.set('#f5ad9a').lerp(new THREE.Color('#79a9ef'), daylight)
                     .lerp(new THREE.Color('#7384aa'), night);
                 skyFill.groundColor.set('#a06d64').lerp(new THREE.Color('#746783'), daylight)
                     .lerp(new THREE.Color('#51495f'), night);
-                skyFill.intensity = 0.09 + twilight * 0.08 + daylight * 0.29 + night * 0.025;
+                skyFill.intensity = 0.09 + twilight * 0.11 + daylight * 0.29 + night * 0.06;
                 ambientLight.color.set('#f3d3c4').lerp(new THREE.Color('#ffffff'), daylight)
                     .lerp(new THREE.Color('#9aa7c4'), night);
-                ambientLight.intensity = 0.14 + twilight * 0.1 + daylight * 0.27 + night * 0.03;
+                ambientLight.intensity = 0.14 + twilight * 0.14 + daylight * 0.27 + night * 0.07;
                 const horizonColor = new THREE.Color('#f4aaa0').lerp(new THREE.Color('#91b7e8'), daylight)
-                    .lerp(new THREE.Color('#0c1427'), night);
+                    .lerp(new THREE.Color('#202b43'), night);
                 const fogColor = horizonColor.lerp(new THREE.Color(tint), 0.16 * twilight);
                 if (scene.fog) scene.fog.color.copy(fogColor);
                 cloudPass.cloudMaterial.uniforms.uCoverage.value = skyCloudCoverage;
@@ -4249,7 +4289,7 @@
                     const friendsData = await friendsResponse.json();
                     if (!settingsResponse.ok) throw new Error(settingsData.error || 'Could not load world settings.');
                     const settings = settingsData.world;
-                    worldSettingsCanEdit = Boolean(settings.canManage && !settings.isDefault);
+                    worldSettingsCanEdit = Boolean(settings.canManage && (currentUser?.role === 'admin' || !settings.isDefault));
                     worldSettingFriends = Array.isArray(friendsData.friends) ? friendsData.friends : [];
                     worldSettingEditorIds = Array.isArray(settings.editorIds) ? [...settings.editorIds] : [];
                     worldNameInput.value = settings.name || '';
@@ -4275,7 +4315,9 @@
                     }
                     worldSettingsSave.hidden = !worldSettingsCanEdit;
                     worldSettingsNote.textContent = worldSettingsCanEdit
-                        ? 'Make your home world feel like your own little place in the clouds. Everyone and friends permissions are mutually exclusive.'
+                        ? (currentUser?.role === 'admin'
+                            ? 'Admin access: you can edit this world and build anywhere in it. Everyone and friends permissions are mutually exclusive.'
+                            : 'Make your home world feel like your own little place in the clouds. Everyone and friends permissions are mutually exclusive.')
                         : (settings.isDefault
                             ? 'Somewhere is the shared public world. Building is available outside its protected center area.'
                             : 'Only the owner can change this world’s settings.');
@@ -6164,6 +6206,12 @@
                     shadowX + SHADOW_SETTINGS.lightOffsetX,
                     shadowY + SHADOW_SETTINGS.lightOffsetY,
                     shadowZ + SHADOW_SETTINGS.lightOffsetZ
+                );
+                const moonDirection = skyUniforms.uMoonDirection.value;
+                moonLight.position.set(
+                    shadowX + moonDirection.x * 24,
+                    shadowY + moonDirection.y * 24,
+                    shadowZ + moonDirection.z * 24
                 );
 
                 camera.updateMatrixWorld();
