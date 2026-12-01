@@ -2117,7 +2117,7 @@
                             uSunDirection: skyUniforms.uSunDirection,
                             uMoonDirection: skyUniforms.uMoonDirection,
                             uMoonVisibility: skyUniforms.uMoonVisibility,
-                            uLayerBase: { value: new THREE.Vector2(19, -15) },
+                            uLayerBase: { value: new THREE.Vector2(19, -11) },
                             uLayerHeight: { value: new THREE.Vector2(14, 16) },
                             uCoverage: { value: 0.72 },
                             uCloudThickness: { value: 1.0 },
@@ -6279,8 +6279,12 @@
                         PC, PHYSICS_DT, clientSimTime);
                 }
 
-                // --- DEATH / VOID FALL DETECTION ---
-                if (predictedState && predictedState.position.y <= -8 && !isRespawning) {
+                // --- DEATH / TERMINAL FALL DETECTION ---
+                // A fall becomes fatal when gravity reaches the physics
+                // terminal-speed clamp, independent of world height.
+                if (predictedState
+                    && predictedState.velocity.y <= -PC.terminalVelocity
+                    && !isRespawning) {
                     handlePlayerDeath();
                 }
 

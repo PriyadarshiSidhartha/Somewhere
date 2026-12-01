@@ -43,7 +43,6 @@ const PHYSICS_CONFIG = {
 
     // --- World Bounds ---
     boundXZ: 1000,     // World XZ boundary (from -bound to +bound)
-    boundYMin: -10,     // Minimum Y (kill plane)
     boundYMax: 100,     // Maximum Y
 };
 
@@ -572,11 +571,6 @@ function physicsStep(playerState, input, isSolidAt, config, dt, time) {
     if (cx > b) { cx = b; vel.x = 0; }
     if (cz < -b) { cz = -b; vel.z = 0; }
     if (cz > b) { cz = b; vel.z = 0; }
-    if (cy < config.boundYMin) {
-        // Kill plane — reset to spawn.
-        cy = config.boundYMax;
-        vel.y = 0;
-    }
     if (cy > config.boundYMax) { cy = config.boundYMax; vel.y = 0; }
 
     // --- Update position ---
