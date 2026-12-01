@@ -247,7 +247,7 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
   float start = interval.x;
   const float CLOUD_DRAW_DISTANCE = 1500.0;
   float end = min(interval.y, CLOUD_DRAW_DISTANCE);
-  float fullQualityStep = min((end - start) / 64.0, 250.0 / 64.0);
+  float fullQualityStep = min((end - start) / 48.0, 250.0 / 48.0);
   float t = start;
   float rayJitter = screenSpaceRayJitter() - 0.5;
   float cosTheta = dot(direction, uSunDirection);
@@ -260,9 +260,9 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
   vec3 skyTopAmbient = mix(vec3(0.10, 0.14, 0.28), vec3(0.18, 0.32, 0.58), day) * twilightLight;
   vec3 skyBottomAmbient = mix(vec3(0.06, 0.05, 0.09), vec3(0.07, 0.10, 0.17), day) * twilightLight;
 
-  // Per-distance quality bands: 64 near samples, then 32, 32, and 32 samples
-  // across the half-, quarter-, and eighth-quality distance ranges.
-  for (int i = 0; i < 160; i++) {
+  // Per-distance quality bands: 48 near samples, then 24 in each farther tier.
+  // The lower-resolution output and jitter hide the modestly wider steps.
+  for (int i = 0; i < 120; i++) {
     if (t >= end) break;
     int quality = 0;
     float tierStep = fullQualityStep;
