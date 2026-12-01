@@ -77,6 +77,7 @@ model WorldObject {
   gridX     Int
   gridY     Int
   gridZ     Int
+  rotation  Int      @default(0)
   createdAt DateTime @default(now())
 
   @@index([worldId])

@@ -1405,6 +1405,7 @@
         import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
         import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
         import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
         import { CLOUDS_COMMON_GLSL, VOL_RES } from './vendor/fx-lab-clouds/atmosphere.js';
         import { bakeCloudNoiseVolume, CLOUDS_FRAGMENT_SHADER } from './vendor/fx-lab-clouds/clouds.js';
 
@@ -3061,6 +3062,8 @@
             // The catalogue includes the hidden world anchor so it can be
             // displayed and raycast, but only buildable entries enter the picker.
             const objectDefinitions = new Map(blockCatalog.map((definition) => [definition.id, definition]));
+            const customObjectLoader = new GLTFLoader();
+            const customObjectModels = new Map();
             const objectsById = new Map();
             const occupiedCellToObject = new Map();
             const occupiedCellMeshes = new Map();
@@ -3076,6 +3079,120 @@
                 transparent: true, opacity: 0, colorWrite: false, depthWrite: false, side: THREE.DoubleSide,
             });
             function blockKey(x, y, z) { return `${x},${y},${z}`; }
+
+            function getObjectVisualOffset(definition) {
+                return definition?.visual?.offset || [0, 0, 0];
+            }
+
+            function rotateHorizontalOffset([x, y, z], rotation = 0) {
+                let rotatedX = x;
+                let rotatedZ = z;
+                for (let turn = 0; turn < rotation; turn++) {
+                    [rotatedX, rotatedZ] = [-rotatedZ, rotatedX];
+                }
+                return [rotatedX, y, rotatedZ];
+            }
+
+            const rotatedObjectCellsCache = new WeakMap();
+            function getRotatedObjectCells(definition, rotation = 0) {
+                if (!rotatedObjectCellsCache.has(definition)) rotatedObjectCellsCache.set(definition, new Map());
+                const rotations = rotatedObjectCellsCache.get(definition);
+                if (!rotations.has(rotation)) {
+                    rotations.set(rotation, definition.occupiedCells.map((cell) => rotateHorizontalOffset(cell, rotation)));
+                }
+                return rotations.get(rotation);
+            }
+
+            function disposeVisualGroup(group) {
+                group.traverse((node) => {
+                    if (!node.isMesh) return;
+                    if (!node.userData.sharedCustomAssetGeometry) node.geometry?.dispose();
+                    const materials = Array.isArray(node.material) ? node.material : [node.material];
+                    for (const material of materials) material?.dispose();
+                });
+            }
+
+            function loadCustomObjectModel(definition) {
+                const assetUrl = definition.visual.assetUrl;
+                if (!customObjectModels.has(assetUrl)) {
+                    const modelPromise = customObjectLoader.loadAsync(assetUrl).then((gltf) => gltf.scene);
+                    customObjectModels.set(assetUrl, modelPromise);
+                    modelPromise.catch(() => {
+                        if (customObjectModels.get(assetUrl) === modelPromise) customObjectModels.delete(assetUrl);
+                    });
+                }
+                return customObjectModels.get(assetUrl);
+            }
+
+            function attachCustomObjectModel(group, definition, ghost = false) {
+                const loadToken = Symbol(definition.id);
+                group.userData.customAssetLoadToken = loadToken;
+                loadCustomObjectModel(definition).then((sourceModel) => {
+                    if (group.userData.customAssetLoadToken !== loadToken || !group.parent) return;
+                    const model = sourceModel.clone(true);
+                    model.scale.multiplyScalar(definition.visual.modelScale ?? 1);
+                    model.updateMatrixWorld(true);
+                    const modelBounds = new THREE.Box3().setFromObject(model);
+                    if (!modelBounds.isEmpty()) {
+                        const modelCenter = modelBounds.getCenter(new THREE.Vector3());
+                        model.position.x -= modelCenter.x;
+                        model.position.y -= modelBounds.min.y;
+                        model.position.z -= modelCenter.z;
+                    }
+                    model.traverse((node) => {
+                        if (!node.isMesh) return;
+                        node.userData.sharedCustomAssetGeometry = true;
+                        node.castShadow = !ghost;
+                        node.receiveShadow = !ghost;
+                        const sourceMaterials = Array.isArray(node.material) ? node.material : [node.material];
+                        const materials = sourceMaterials.map((sourceMaterial) => {
+                            if (ghost) {
+                                return new THREE.MeshBasicMaterial({
+                                    color: sourceMaterial.color?.clone() ?? 0xffffff,
+                                    map: sourceMaterial.map ?? null,
+                                    alphaMap: sourceMaterial.alphaMap ?? null,
+                                    vertexColors: sourceMaterial.vertexColors,
+                                    side: sourceMaterial.side,
+                                    alphaTest: sourceMaterial.alphaTest,
+                                    transparent: true,
+                                    opacity: 0.38,
+                                    depthWrite: false,
+                                    depthTest: true,
+                                    polygonOffset: true,
+                                    polygonOffsetFactor: -1,
+                                    polygonOffsetUnits: -1,
+                                    toneMapped: false,
+                                    fog: false,
+                                });
+                            }
+                            return sourceMaterial.clone();
+                        });
+                        if (ghost) {
+                            node.userData.ghostBaseColors = materials.map((material) => material.color?.getHex() ?? 0xffffff);
+                            node.userData.ghostBaseColor = node.userData.ghostBaseColors[0];
+                        }
+                        node.material = Array.isArray(node.material) ? materials : materials[0];
+                        if (ghost) {
+                            node.userData.excludeFromContours = true;
+                            node.renderOrder = 4;
+                        }
+                    });
+
+                    const placeholderChildren = [...group.children];
+                    group.clear();
+                    for (const child of placeholderChildren) {
+                        child.traverse((node) => {
+                            if (!node.isMesh) return;
+                            if (!node.userData.sharedCustomAssetGeometry) node.geometry?.dispose();
+                            const materials = Array.isArray(node.material) ? node.material : [node.material];
+                            for (const material of materials) material?.dispose();
+                        });
+                    }
+                    group.add(model);
+                }).catch((error) => {
+                    console.error(`[Custom object] Could not load ${definition.name}:`, error);
+                });
+            }
 
             function makePlaceholderObject(definition) {
                 const group = new THREE.Group();
@@ -3112,6 +3229,9 @@
                         new THREE.SphereGeometry(definition.visual.canopyRadius, 8, 6), mat(definition.visual.leafColor)
                     );
                     leaves.position.y = definition.visual.canopyCenterY; leaves.castShadow = true; leaves.receiveShadow = true; group.add(leaves);
+                } else if (definition.visual.kind === 'gltf') {
+                    const { size, color } = definition.visual;
+                    addBox(size, [0, size[1] / 2, 0], color ?? definition.color);
                 }
                 return group;
             }
@@ -3119,14 +3239,17 @@
             function addObject(object, { optimistic = false, visualOnly = false } = {}) {
                 const definition = objectDefinitions.get(object.type);
                 if (!definition || objectsById.has(object.id)) return;
+                const rotation = Number.isInteger(object.rotation) ? ((object.rotation % 4) + 4) % 4 : 0;
                 const group = makePlaceholderObject(definition);
                 const origin = new THREE.Vector3(object.gridX * GRID_CELL_SIZE, object.gridY * GRID_CELL_SIZE, object.gridZ * GRID_CELL_SIZE);
-                group.position.copy(origin);
+                group.position.copy(origin).add(new THREE.Vector3(...rotateHorizontalOffset(getObjectVisualOffset(definition), rotation)));
+                group.rotation.y = -rotation * Math.PI / 2;
                 group.userData.objectId = object.id;
                 group.userData.isAnchorObject = Boolean(definition.isAnchor);
                 scene.add(group);
+                if (definition.visual.kind === 'gltf') attachCustomObjectModel(group, definition);
                 objectVisualMeshes.set(object.id, group);
-                objectsById.set(object.id, object);
+                objectsById.set(object.id, { ...object, rotation });
                 if (definition.isAnchor && !optimistic) {
                     const rayProxy = new THREE.Mesh(
                         new THREE.BoxGeometry(...definition.visual.size),
@@ -3143,7 +3266,7 @@
                     anchorSurfaceMeshes.push(rayProxy);
                 }
                 if (visualOnly) return;
-                for (const [dx, dy, dz] of definition.occupiedCells) {
+                for (const [dx, dy, dz] of getRotatedObjectCells(definition, rotation)) {
                     const x = object.gridX + dx, y = object.gridY + dy, z = object.gridZ + dz;
                     const key = blockKey(x, y, z);
                     if (!definition.isAnchor) {
@@ -3173,7 +3296,7 @@
                 if (!object) return [];
                 const definition = objectDefinitions.get(object.type);
                 const releasedCells = [];
-                for (const [dx, dy, dz] of definition.occupiedCells) {
+                for (const [dx, dy, dz] of getRotatedObjectCells(definition, object.rotation || 0)) {
                     const x = object.gridX + dx, y = object.gridY + dy, z = object.gridZ + dz;
                     const key = blockKey(x, y, z);
                     const proxy = occupiedCellMeshes.get(key);
@@ -3246,17 +3369,16 @@
 
             let placementGhost = null;
             let placementGhostType = null;
+            let placementRotation = 0;
             function setPlacementGhostType(type) {
                 if (placementGhostType === type) return;
                 if (placementGhost) {
                     foregroundOverlayScene.remove(placementGhost);
-                    placementGhost.traverse((node) => {
-                        if (!node.isMesh) return;
-                        node.geometry.dispose();
-                        node.material.dispose();
-                    });
+                    placementGhost.userData.customAssetLoadToken = null;
+                    disposeVisualGroup(placementGhost);
                     placementGhost = null;
                 }
+                placementRotation = 0;
                 placementGhostType = type;
                 const definition = objectDefinitions.get(type);
                 if (!definition || definition.buildable === false) return;
@@ -3266,6 +3388,7 @@
                     node.userData.excludeFromContours = true;
                     const sourceColor = node.material?.color?.clone() || new THREE.Color(definition.color);
                     node.userData.ghostBaseColor = sourceColor.getHex();
+                    node.material?.dispose();
                     node.material = new THREE.MeshBasicMaterial({
                         color: sourceColor,
                         transparent: true,
@@ -3283,22 +3406,30 @@
                 });
                 placementGhost.visible = false;
                 foregroundOverlayScene.add(placementGhost);
+                if (definition.visual.kind === 'gltf') attachCustomObjectModel(placementGhost, definition, true);
             }
 
             function updatePlacementGhost(cell, valid) {
                 if (!placementGhost) return;
                 placementGhost.visible = Boolean(cell);
                 if (!cell) return;
+                const offset = getObjectVisualOffset(objectDefinitions.get(placementGhostType));
+                const rotatedOffset = rotateHorizontalOffset(offset, placementRotation);
                 placementGhost.position.set(
-                    cell.x * GRID_CELL_SIZE,
-                    cell.y * GRID_CELL_SIZE,
-                    cell.z * GRID_CELL_SIZE
+                    cell.x * GRID_CELL_SIZE + rotatedOffset[0],
+                    cell.y * GRID_CELL_SIZE + offset[1],
+                    cell.z * GRID_CELL_SIZE + rotatedOffset[2]
                 );
+                placementGhost.rotation.y = -placementRotation * Math.PI / 2;
                 const tint = valid ? null : 0xff4545;
                 placementGhost.traverse((node) => {
-                    if (node.isMesh && node.material?.color) {
-                        node.material.color.setHex(tint ?? node.userData.ghostBaseColor);
-                    }
+                    if (!node.isMesh) return;
+                    const materials = Array.isArray(node.material) ? node.material : [node.material];
+                    materials.forEach((material, index) => {
+                        if (material?.color) {
+                            material.color.setHex(tint ?? node.userData.ghostBaseColors?.[index] ?? node.userData.ghostBaseColor);
+                        }
+                    });
                 });
             }
 
@@ -3310,12 +3441,8 @@
                 const group = objectVisualMeshes.get(objectId);
                 if (group) {
                     scene.remove(group);
-                    group.traverse((node) => {
-                        if (node.isMesh) {
-                            node.geometry.dispose();
-                            node.material.dispose();
-                        }
-                    });
+                    group.userData.customAssetLoadToken = null;
+                    disposeVisualGroup(group);
                     objectVisualMeshes.delete(objectId);
                 }
                 for (let i = anchorSurfaceMeshes.length - 1; i >= 0; i--) {
@@ -3325,7 +3452,7 @@
                     rayProxy.geometry.dispose();
                     anchorSurfaceMeshes.splice(i, 1);
                 }
-                for (const [dx, dy, dz] of definition.occupiedCells) {
+                for (const [dx, dy, dz] of getRotatedObjectCells(definition, object.rotation || 0)) {
                     const key = blockKey(object.gridX + dx, object.gridY + dy, object.gridZ + dz);
                     const proxy = occupiedCellMeshes.get(key);
                     if (proxy?.userData.objectId === objectId) {
@@ -3483,10 +3610,13 @@
                 });
             }
 
-            function makeClientCollider(part, origin) {
-                const [x, y, z] = part.center.map((value, i) => value + origin[i]);
+            function makeClientCollider(part, origin, rotation = 0) {
+                const [xOffset, yOffset, zOffset] = rotateHorizontalOffset(part.center, rotation);
+                const [x, y, z] = [xOffset + origin[0], yOffset + origin[1], zOffset + origin[2]];
                 if (part.shape === 'box') {
-                    const [hx, hy, hz] = part.halfExtents;
+                    const [hx, hy, hz] = rotation % 2
+                        ? [part.halfExtents[2], part.halfExtents[1], part.halfExtents[0]]
+                        : part.halfExtents;
                     return { shape: 'box', minX: x - hx, maxX: x + hx, minY: y - hy, maxY: y + hy, minZ: z - hz, maxZ: z + hz };
                 }
                 if (part.shape === 'sphere') return { shape: 'sphere', x, y, z, radius: part.radius,
@@ -3503,7 +3633,7 @@
                         const def = objectDefinitions.get(object.type);
                         const origin = [object.gridX * GRID_CELL_SIZE, object.gridY * GRID_CELL_SIZE, object.gridZ * GRID_CELL_SIZE];
                         for (const part of def.colliders || []) {
-                            const collider = makeClientCollider(part, origin);
+                            const collider = makeClientCollider(part, origin, object.rotation || 0);
                             if (collider && bounds.maxX >= collider.minX && bounds.minX <= collider.maxX && bounds.maxY >= collider.minY && bounds.minY <= collider.maxY && bounds.maxZ >= collider.minZ && bounds.minZ <= collider.maxZ) found.push(collider);
                         }
                     }
@@ -4997,7 +5127,7 @@
                 else if (!buildMode) buildHintEl.textContent = 'Press B to build';
                 else buildHintEl.textContent = removeMode
                     ? 'Press X to build | B to hide'
-                    : 'Press X to remove | B to hide';
+                    : 'R rotate 90° | X remove | B hide';
             }
 
             function updateChatTyping() {
@@ -5149,6 +5279,12 @@
                     document.activeElement.tagName === 'TEXTAREA'
                 );
                 if (isTyping) {
+                    return;
+                }
+
+                if (e.key.toLowerCase() === 'r' && buildMode && !removeMode && selectedObjectId) {
+                    e.preventDefault();
+                    if (!e.repeat) placementRotation = (placementRotation + 1) % 4;
                     return;
                 }
 
@@ -5905,7 +6041,8 @@
                 if (!surface || !cell || !canBuild) return { valid: false, reason: 'permission', overlapIds: new Set() };
                 const definition = objectDefinitions.get(selectedObjectId);
                 if (!definition || definition.buildable === false) return { valid: false, reason: 'object', overlapIds: new Set() };
-                for (const [dx, dy, dz] of definition.occupiedCells) {
+                const occupiedCells = getRotatedObjectCells(definition, placementRotation);
+                for (const [dx, dy, dz] of occupiedCells) {
                     const x = cell.x + dx;
                     const y = cell.y + dy;
                     const z = cell.z + dz;
@@ -5914,13 +6051,13 @@
                         return { valid: false, reason: 'bounds', overlapIds: new Set() };
                     }
                 }
-                if (currentUser?.role !== 'admin' && isProtectedObjectTarget(selectedObjectId, cell.x, cell.z)) {
+                if (currentUser?.role !== 'admin' && isProtectedObjectTarget(selectedObjectId, cell.x, cell.z, placementRotation)) {
                     return { valid: false, reason: 'protected', overlapIds: new Set() };
                 }
 
                 const overlapIds = new Set();
                 let overlapCount = 0;
-                for (const [dx, dy, dz] of definition.occupiedCells) {
+                for (const [dx, dy, dz] of occupiedCells) {
                     const occupyingId = occupiedCellToObject.get(blockKey(cell.x + dx, cell.y + dy, cell.z + dz));
                     if (occupyingId) {
                         overlapIds.add(occupyingId);
@@ -5933,7 +6070,7 @@
                 const radius = PC.capsuleRadius;
                 const minY = localPos.y - halfHeight;
                 const maxY = localPos.y + halfHeight;
-                const intersectsPlayer = definition.occupiedCells.some(([dx, dy, dz]) => {
+                const intersectsPlayer = occupiedCells.some(([dx, dy, dz]) => {
                     const cx = (cell.x + dx) * GRID_CELL_SIZE;
                     const cy = (cell.y + dy) * GRID_CELL_SIZE;
                     const cz = (cell.z + dz) * GRID_CELL_SIZE;
@@ -6040,11 +6177,11 @@
                 }
             }
 
-            function isProtectedObjectTarget(type, x, z) {
+            function isProtectedObjectTarget(type, x, z, rotation = 0) {
                 const { center, protectedRadius = 0 } = currentWorldInfo || {};
                 const definition = objectDefinitions.get(type);
                 if (!center || protectedRadius <= 0 || !definition) return false;
-                return definition.occupiedCells.some(([dx, , dz]) => {
+                return getRotatedObjectCells(definition, rotation).some(([dx, , dz]) => {
                     const cellX = x + dx, cellZ = z + dz;
                     const worldX = cellX * GRID_CELL_SIZE, worldZ = cellZ * GRID_CELL_SIZE;
                     const nearestX = Math.max(Math.abs(worldX - center.x) - GRID_CELL_SIZE / 2, 0);
@@ -6107,7 +6244,7 @@
                 }
                 const requestId = `place-${socket.id || 'client'}-${nextObjectRequestId++}`;
                 const optimisticObjectId = `pending-${requestId}`;
-                const occupiedKeys = new Set(definition.occupiedCells.map(([dx, dy, dz]) =>
+                const occupiedKeys = new Set(getRotatedObjectCells(definition, placementRotation).map(([dx, dy, dz]) =>
                     blockKey(placement.cell.x + dx, placement.cell.y + dy, placement.cell.z + dz)
                 ));
                 const waitingForRemovals = new Set();
@@ -6123,6 +6260,7 @@
                         y: placement.cell.y,
                         z: placement.cell.z,
                         type,
+                        rotation: placementRotation,
                     },
                     waitingForRemovals,
                     sent: false,
@@ -6133,6 +6271,7 @@
                     gridX: placement.cell.x,
                     gridY: placement.cell.y,
                     gridZ: placement.cell.z,
+                    rotation: placementRotation,
                 }, { optimistic: true });
                 pendingPlacementByObjectId.set(optimisticObjectId, requestId);
                 emitPendingObjectPlacement(requestId);

@@ -1,0 +1,12 @@
+{
+  "objects": [
+    {
+      "id": "door",
+      "name": "Door",
+      "category": "building",
+      "asset": "door.glb",
+      "size": [3, 6, 1],
+      "hex": "#4f7ba5"
+    }
+  ]
+}

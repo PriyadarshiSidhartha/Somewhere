@@ -1,10 +1,13 @@
 // Canonical placeable-object definitions shared by the server and browser.
-// Occupancy cells are generated from each placeholder mesh's primitive parts:
-// any 0.5-unit cell intersected by a part is reserved by the object.
+// Custom GLB assets are registered in public/custom-objects/catalog.json.
+
+const fs = require('fs');
+const path = require('path');
 
 const GRID_CELL_SIZE = 0.5;
 const HALF_CELL = GRID_CELL_SIZE / 2;
 const EPSILON = 1e-8;
+const ROTATED_OCCUPANCY_CACHE = new WeakMap();
 
 function cellRange(min, max) {
     return [
@@ -74,7 +77,31 @@ function uniqueCells(...groups) {
     return [...cells.values()];
 }
 
-const OBJECT_CATALOG = [
+function normalizeRotation(rotation) {
+    return Number.isInteger(rotation) && rotation >= 0 && rotation < 4 ? rotation : null;
+}
+
+function rotateHorizontalOffset([x, y, z], rotation = 0) {
+    let rotatedX = x;
+    let rotatedZ = z;
+    for (let turn = 0; turn < rotation; turn++) {
+        [rotatedX, rotatedZ] = [-rotatedZ, rotatedX];
+    }
+    return [rotatedX, y, rotatedZ];
+}
+
+function getRotatedOccupiedCells(definition, rotation = 0) {
+    if (!definition?.occupiedCells) return [];
+    rotation = normalizeRotation(rotation) ?? 0;
+    if (!ROTATED_OCCUPANCY_CACHE.has(definition)) ROTATED_OCCUPANCY_CACHE.set(definition, new Map());
+    const rotations = ROTATED_OCCUPANCY_CACHE.get(definition);
+    if (!rotations.has(rotation)) {
+        rotations.set(rotation, definition.occupiedCells.map((cell) => rotateHorizontalOffset(cell, rotation)));
+    }
+    return rotations.get(rotation);
+}
+
+const BUILTIN_OBJECTS = [
     {
         id: 'world_anchor',
         name: 'World Anchor',
@@ -148,6 +175,90 @@ const OBJECT_CATALOG = [
     },
 ];
 
+const CUSTOM_OBJECTS_DIR = path.join(__dirname, '../public/custom-objects');
+const CUSTOM_OBJECTS_MANIFEST = path.join(CUSTOM_OBJECTS_DIR, 'catalog.json');
+
+function loadCustomObjects() {
+    if (!fs.existsSync(CUSTOM_OBJECTS_MANIFEST)) return [];
+    let manifest;
+    try {
+        manifest = JSON.parse(fs.readFileSync(CUSTOM_OBJECTS_MANIFEST, 'utf8'));
+    } catch (error) {
+        throw new Error(`Could not parse ${CUSTOM_OBJECTS_MANIFEST}: ${error.message}`);
+    }
+
+    if (!manifest || !Array.isArray(manifest.objects)) {
+        throw new Error('Custom object catalog must have an "objects" array.');
+    }
+
+    const builtInIds = new Set(BUILTIN_OBJECTS.map(({ id }) => id));
+    const customIds = new Set();
+    return manifest.objects.map((entry, index) => {
+        const label = `Custom object #${index + 1}`;
+        if (!entry || typeof entry !== 'object') throw new Error(`${label} must be an object.`);
+        const { id, name, category = 'custom', asset, size } = entry;
+        if (typeof id !== 'string' || !/^[a-z][a-z0-9_-]{1,47}$/.test(id)) {
+            throw new Error(`${label} has an invalid id. Use 2–48 lowercase letters, numbers, _ or -.`);
+        }
+        if (builtInIds.has(id) || customIds.has(id)) throw new Error(`${label} id "${id}" is already used.`);
+        if (typeof name !== 'string' || !name.trim() || name.length > 60) {
+            throw new Error(`${label} needs a name between 1 and 60 characters.`);
+        }
+        if (typeof category !== 'string' || !/^[a-z0-9_-]{1,24}$/i.test(category)) {
+            throw new Error(`${label} has an invalid category.`);
+        }
+        if (typeof asset !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.glb$/i.test(asset)) {
+            throw new Error(`${label} asset must be a GLB filename stored beside catalog.json.`);
+        }
+        const assetPath = path.resolve(CUSTOM_OBJECTS_DIR, asset);
+        if (!assetPath.startsWith(`${path.resolve(CUSTOM_OBJECTS_DIR)}${path.sep}`) || !fs.existsSync(assetPath)) {
+            throw new Error(`${label} asset file "${asset}" was not found in public/custom-objects/.`);
+        }
+        if (!Array.isArray(size) || size.length !== 3 || size.some((value) => !Number.isInteger(value) || value <= 0)) {
+            throw new Error(`${label} size must be three positive whole grid-cell counts: [width, height, depth].`);
+        }
+        const gridDimensions = [...size];
+        if (gridDimensions.reduce((volume, cells) => volume * cells, 1) > 10000) {
+            throw new Error(`${label} occupies too many grid cells (maximum 10,000).`);
+        }
+        const worldSize = gridDimensions.map((cells) => cells * GRID_CELL_SIZE);
+        const offset = [
+            gridDimensions[0] % 2 === 0 ? -HALF_CELL : 0,
+            -HALF_CELL,
+            gridDimensions[2] % 2 === 0 ? -HALF_CELL : 0,
+        ];
+        const colorHex = typeof entry.hex === 'string' && /^#[0-9a-f]{6}$/i.test(entry.hex)
+            ? entry.hex
+            : '#b8a184';
+        const center = [offset[0], offset[1] + worldSize[1] / 2, offset[2]];
+        customIds.add(id);
+        return {
+            id,
+            name: name.trim(),
+            category,
+            buildable: entry.buildable !== false,
+            isAnchor: false,
+            color: Number.parseInt(colorHex.slice(1), 16),
+            hex: colorHex,
+            visual: {
+                kind: 'gltf',
+                assetUrl: `/custom-objects/${encodeURIComponent(asset)}`,
+                size: worldSize,
+                modelScale: GRID_CELL_SIZE,
+                offset,
+            },
+            occupiedCells: voxelizeBox(center, worldSize),
+            colliders: [{
+                shape: 'box',
+                center,
+                halfExtents: worldSize.map((value) => value / 2),
+            }],
+        };
+    });
+}
+
+const OBJECT_CATALOG = [...BUILTIN_OBJECTS, ...loadCustomObjects()];
+
 const OBJECT_MAP = new Map(OBJECT_CATALOG.map((object) => [object.id, object]));
 
 function getObject(id) {
@@ -167,6 +278,9 @@ function getPlaceableObjects() {
 module.exports = {
     GRID_CELL_SIZE,
     OBJECT_CATALOG,
+    normalizeRotation,
+    rotateHorizontalOffset,
+    getRotatedOccupiedCells,
     getObject,
     getPublicCatalog,
     getPlaceableObjects,

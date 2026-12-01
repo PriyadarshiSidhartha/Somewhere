@@ -47,6 +47,13 @@ function getAbsoluteCells(type, gridX, gridY, gridZ) {
     return definition.occupiedCells.map(([x, y, z]) => [gridX + x, gridY + y, gridZ + z]);
 }
 
+function getAbsoluteRotatedCells(type, gridX, gridY, gridZ, rotation = 0) {
+    const definition = objectCatalog.getObject(type);
+    if (!definition) return null;
+    return objectCatalog.getRotatedOccupiedCells(definition, rotation)
+        .map(([x, y, z]) => [gridX + x, gridY + y, gridZ + z]);
+}
+
 async function loadWorld(worldId) {
     const id = String(worldId || '');
     if (!id) throw new Error('A world ID is required.');
@@ -65,8 +72,9 @@ async function loadWorld(worldId) {
             gridX: row.gridX,
             gridY: row.gridY,
             gridZ: row.gridZ,
+            rotation: objectCatalog.normalizeRotation(row.rotation ?? 0) ?? 0,
         };
-        const cells = getAbsoluteCells(row.type, row.gridX, row.gridY, row.gridZ);
+        const cells = getAbsoluteRotatedCells(row.type, row.gridX, row.gridY, row.gridZ, object.rotation);
         if (cells.some(([x, y, z]) => state.occupied.has(cellKey(x, y, z)))) continue;
         state.objects.set(object.id, object);
         for (const [x, y, z] of cells) state.occupied.set(cellKey(x, y, z), object.id);
@@ -134,8 +142,8 @@ async function ensureWorldAnchor(worldRecord) {
 }
 
 function getAllObjects(worldId) {
-    return [...getState(worldId).objects.values()].map(({ id, type, gridX, gridY, gridZ }) => ({
-        id, type, gridX, gridY, gridZ,
+    return [...getState(worldId).objects.values()].map(({ id, type, gridX, gridY, gridZ, rotation = 0 }) => ({
+        id, type, gridX, gridY, gridZ, rotation,
     }));
 }
 
@@ -150,12 +158,13 @@ function getObject(worldId, objectId) {
     return worlds.get(String(worldId || ''))?.objects.get(String(objectId || '')) || null;
 }
 
-async function placeObject(worldId, type, gridX, gridY, gridZ) {
+async function placeObject(worldId, type, gridX, gridY, gridZ, rotation = 0) {
     const id = String(worldId || '');
     const definition = objectCatalog.getObject(type);
-    if (!definition || !isValidGridPosition(gridX, gridY, gridZ)) return null;
+    rotation = objectCatalog.normalizeRotation(rotation);
+    if (!definition || rotation === null || !isValidGridPosition(gridX, gridY, gridZ)) return null;
     const state = await ensureWorldLoaded(id);
-    const cells = getAbsoluteCells(type, gridX, gridY, gridZ);
+    const cells = getAbsoluteRotatedCells(type, gridX, gridY, gridZ, rotation);
     if (cells.some(([x, y, z]) => !isValidGridPosition(x, y, z))) return null;
     const reservations = cells.map(([x, y, z]) => worldKey(id, x, y, z));
     if (cells.some(([x, y, z], index) => state.occupied.has(cellKey(x, y, z)) || pendingCells.has(reservations[index]))) {
@@ -166,12 +175,12 @@ async function placeObject(worldId, type, gridX, gridY, gridZ) {
     let objectRecord = null;
     try {
         objectRecord = await prisma.worldObject.create({
-            data: { worldId: id, type, gridX, gridY, gridZ },
+            data: { worldId: id, type, gridX, gridY, gridZ, rotation },
         });
         await prisma.worldObjectCell.createMany({
             data: cells.map(([x, y, z]) => ({ worldId: id, objectId: objectRecord.id, x, y, z })),
         });
-        const object = { id: objectRecord.id, worldId: id, type, gridX, gridY, gridZ };
+        const object = { id: objectRecord.id, worldId: id, type, gridX, gridY, gridZ, rotation };
         state.objects.set(object.id, object);
         for (const [x, y, z] of cells) state.occupied.set(cellKey(x, y, z), object.id);
         return object;
@@ -194,7 +203,7 @@ async function removeObject(worldId, objectId) {
     if (!object || object.type === ANCHOR_TYPE) return null;
     await prisma.worldObjectCell.deleteMany({ where: { worldId: id, objectId: object.id } });
     await prisma.worldObject.delete({ where: { id: object.id } });
-    for (const [x, y, z] of getAbsoluteCells(object.type, object.gridX, object.gridY, object.gridZ)) {
+    for (const [x, y, z] of getAbsoluteRotatedCells(object.type, object.gridX, object.gridY, object.gridZ, object.rotation ?? 0)) {
         state.occupied.delete(cellKey(x, y, z));
     }
     state.objects.delete(object.id);
@@ -212,10 +221,13 @@ function getCollisionSource(worldId) {
                 const definition = objectCatalog.getObject(object.type);
                 const origin = [object.gridX * CELL_SIZE, object.gridY * CELL_SIZE, object.gridZ * CELL_SIZE];
                 for (const part of definition.colliders) {
-                    const [x, y, z] = part.center.map((value, index) => value + origin[index]);
+                    const [offsetX, offsetY, offsetZ] = objectCatalog.rotateHorizontalOffset(part.center, object.rotation ?? 0);
+                    const [x, y, z] = [offsetX + origin[0], offsetY + origin[1], offsetZ + origin[2]];
                     let collider;
                     if (part.shape === 'box') {
-                        const [hx, hy, hz] = part.halfExtents;
+                        const [hx, hy, hz] = (object.rotation ?? 0) % 2
+                            ? [part.halfExtents[2], part.halfExtents[1], part.halfExtents[0]]
+                            : part.halfExtents;
                         collider = { shape: 'box', minX: x - hx, maxX: x + hx, minY: y - hy, maxY: y + hy, minZ: z - hz, maxZ: z + hz };
                     } else if (part.shape === 'sphere') {
                         collider = { shape: 'sphere', x, y, z, radius: part.radius,

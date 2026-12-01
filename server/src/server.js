@@ -194,11 +194,11 @@ function isOutsideProtectedArea(worldRecord, x, z) {
     return Math.hypot(x - worldRecord.centerX, z - worldRecord.centerZ) >= worldRecord.protectedRadius;
 }
 
-function isObjectOutsideProtectedArea(worldRecord, type, gridX, gridZ) {
+function isObjectOutsideProtectedArea(worldRecord, type, gridX, gridZ, rotation = 0) {
     if (!worldRecord || worldRecord.protectedRadius <= 0) return true;
     const definition = objectCatalog.getObject(type);
     if (!definition) return false;
-    return definition.occupiedCells.every(([offsetX, , offsetZ]) => {
+    return objectCatalog.getRotatedOccupiedCells(definition, rotation).every(([offsetX, , offsetZ]) => {
         const x = (gridX + offsetX) * objectWorld.CELL_SIZE;
         const z = (gridZ + offsetZ) * objectWorld.CELL_SIZE;
         const dx = Math.max(Math.abs(x - worldRecord.centerX) - objectWorld.CELL_SIZE / 2, 0);
@@ -1043,6 +1043,7 @@ io.on("connection", async (socket) => {
     socket.on("object:place", async (data) => {
         if (!data) return;
         const { x, y, z, type, requestId } = data;
+        const rotation = objectCatalog.normalizeRotation(data.rotation ?? 0);
         const currentWorld = worldsById.get(player.worldId);
         const reject = (reason) => socket.emit("request_rejected", { action: "object:place", reason, x, y, z, requestId });
         if (!currentWorld || (!player.isAdmin && (!await canEditWorldBase(currentWorld, player.userId) ||
@@ -1051,7 +1052,7 @@ io.on("connection", async (socket) => {
             return;
         }
         const definition = objectCatalog.getObject(type);
-        if (!definition || definition.buildable === false || !objectWorld.isValidGridPosition(x, y, z)) {
+        if (!definition || definition.buildable === false || rotation === null || !objectWorld.isValidGridPosition(x, y, z)) {
             reject("Invalid object placement.");
             return;
         }
@@ -1062,12 +1063,12 @@ io.on("connection", async (socket) => {
             reject("That object is too far away.");
             return;
         }
-        if (!player.isAdmin && !isObjectOutsideProtectedArea(currentWorld, type, x, z)) {
+        if (!player.isAdmin && !isObjectOutsideProtectedArea(currentWorld, type, x, z, rotation)) {
             reject("You can't build there");
             return;
         }
         try {
-            const placed = await objectWorld.placeObject(currentWorld.id, type, x, y, z);
+            const placed = await objectWorld.placeObject(currentWorld.id, type, x, y, z, rotation);
             if (!placed) {
                 reject("That object overlaps something else.");
                 return;
