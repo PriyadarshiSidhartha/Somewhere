@@ -124,6 +124,8 @@ uniform sampler3D tCloudTex3D;
 uniform mat4 uInverseViewProjection;
 uniform vec3 uCameraPosition;
 uniform vec3 uSunDirection;
+uniform vec3 uMoonDirection;
+uniform float uMoonVisibility;
 uniform vec2 uLayerBase;
 uniform vec2 uLayerHeight;
 uniform float uCoverage;
@@ -213,14 +215,14 @@ float sampleCloudDensity(vec3 p, float coverage, float base, float height, int q
   return density * 3.75 * uCloudThickness;
 }
 
-float marchCloudLight(vec3 p, float coverage, float base, float height, int quality) {
+float marchCloudLight(vec3 p, vec3 lightDirection, float coverage, float base, float height, int quality) {
   float opticalDepth = 0.0;
   const float distances[4] = float[4](0.24, 0.62, 1.32, 2.55);
   const float weights[4] = float[4](0.32, 0.46, 0.80, 1.25);
   int tapCount = quality == 0 ? 4 : (quality == 1 ? 2 : 1);
   for (int i = 0; i < 4; i++) {
     if (i >= tapCount) break;
-    vec3 lightPoint = p + uSunDirection * distances[i];
+    vec3 lightPoint = p + lightDirection * distances[i];
     if (cloudHeightFrac(lightPoint, base, height) > 1.0) break;
     opticalDepth += sampleCloudDensity(lightPoint, coverage, base, height, quality) * weights[i];
   }
@@ -253,6 +255,10 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
   float cosTheta = dot(direction, uSunDirection);
   float sunElevation = uSunDirection.y;
   vec3 sunColor = evalSunColor(sunElevation);
+  float moonCosTheta = dot(direction, uMoonDirection);
+  float moonAlignment = max(moonCosTheta, 0.0);
+  float moonCloudFalloff = 0.6 + 0.2 * moonAlignment * moonAlignment;
+  float moonVisibility = uMoonVisibility * smoothstep(-0.03, 0.01, uMoonDirection.y);
   float twilightLight = mix(0.10, 1.0, smoothstep(-0.309, -0.105, sunElevation));
   float day = smoothstep(0.02, 0.50, sunElevation);
   float phaseForward = min(hgPhase(cosTheta, 0.74), 1.35);
@@ -320,7 +326,7 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
       float rangeFade = 1.0 - smoothstep(400.0, CLOUD_DRAW_DISTANCE, sampleT);
       density *= rangeFade;
       if (density > 0.0015) {
-          float lightDepth = marchCloudLight(p, coverage, base, height, quality);
+          float lightDepth = marchCloudLight(p, uSunDirection, coverage, base, height, quality);
           float beer = exp(-lightDepth * 1.85);
           float powder = 1.0 - exp(-lightDepth * 2.4);
           float ms0 = beer * mix(1.0, powder * 1.55, 0.44);
@@ -332,9 +338,26 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
           vec3 direct = sunColor * sunVisibility * (ms0 * (0.30 + p0)
             + ms1 * p1 * vec3(1.08, 0.88, 0.72)
             + ms2 * 0.22 * vec3(1.16, 0.74, 0.54));
+          vec3 moonDirect = vec3(0.0);
+          if (moonVisibility > 0.001) {
+            float moonLightDepth = marchCloudLight(p, uMoonDirection, coverage, base, height, quality);
+            float moonBeer = exp(-moonLightDepth * 1.85);
+            float moonPowder = 1.0 - exp(-moonLightDepth * 2.4);
+            float moonMs0 = moonBeer * mix(1.0, moonPowder * 1.55, 0.44);
+            float moonMs1 = exp(-moonLightDepth * 0.45) * 0.38;
+            float moonMs2 = exp(-moonLightDepth * 0.16) * 0.18;
+            float moonPhaseForward = min(hgPhase(moonCosTheta, 0.74), 1.35);
+            float moonPhaseBackward = hgPhase(moonCosTheta, -0.24);
+            float moonP0 = mix(moonPhaseBackward, moonPhaseForward, 0.74) * 1.55;
+            float moonP1 = mix(0.26, min(hgPhase(moonCosTheta, 0.35), 0.90) * 1.15, 0.55);
+            moonDirect = vec3(0.34, 0.43, 0.68) * moonVisibility * moonCloudFalloff * 0.18
+              * (moonMs0 * (0.30 + moonP0)
+                + moonMs1 * moonP1 * vec3(0.82, 0.90, 1.08)
+                + moonMs2 * 0.22 * vec3(0.78, 0.88, 1.12));
+          }
           float depthAo = mix(0.34, 1.0, smoothstep(0.0, 0.62, h));
           vec3 ambient = mix(skyBottomAmbient * 1.10, skyTopAmbient * 1.10, h) * depthAo;
-          vec3 scatter = direct + ambient;
+          vec3 scatter = direct + moonDirect + ambient;
           float stepTransmittance = exp(-density * stepLength * 1.48);
           accumulatedLight += transmittance * scatter * (1.0 - stepTransmittance);
           transmittance *= stepTransmittance;

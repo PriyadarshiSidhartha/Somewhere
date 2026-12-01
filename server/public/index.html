@@ -1758,6 +1758,46 @@
                     uniform mat4 uCameraWorldMatrix;
                     varying vec2 vUv;
                     ${CLOUDS_COMMON_GLSL}
+                    float starHash21(vec2 p) {
+                        p = fract(p * vec2(123.34, 456.21));
+                        p += dot(p, p + 45.32);
+                        return fract(p.x * p.y);
+                    }
+                    float starField(vec3 direction) {
+                        // Fixed points over the sky sphere keep stars in place
+                        // as the camera moves.
+                        vec2 skyUv = vec2(
+                            atan(direction.z, direction.x) * 0.15915494 + 0.5,
+                            asin(clamp(direction.y, -1.0, 1.0)) * 0.31830989 + 0.5
+                        );
+                        vec2 gridPosition = skyUv * vec2(420.0, 210.0);
+                        vec2 cell = floor(gridPosition);
+                        vec2 localPosition = fract(gridPosition);
+                        float stars = 0.0;
+                        // Evaluate adjacent cells too, so a star's soft glow
+                        // never gets clipped into a square at a cell boundary.
+                        for (int y = -1; y <= 1; y++) {
+                            for (int x = -1; x <= 1; x++) {
+                                vec2 neighbor = vec2(float(x), float(y));
+                                vec2 starCell = cell + neighbor;
+                                starCell.x = mod(starCell.x, 420.0);
+                                float cellSeed = starHash21(starCell);
+                                if (cellSeed > 0.11) continue;
+
+                                vec2 starPosition = neighbor + vec2(
+                                    starHash21(starCell + vec2(17.1, 31.7)),
+                                    starHash21(starCell + vec2(73.2, 19.4))
+                                );
+                                float radius = mix(0.045, 0.16, starHash21(starCell + vec2(29.4, 83.1)));
+                                float distanceToStar = length(localPosition - starPosition);
+                                float core = exp(-distanceToStar * distanceToStar / (radius * radius * 0.22));
+                                float glow = exp(-distanceToStar * distanceToStar / (radius * radius * 5.0)) * 0.1;
+                                float brightness = mix(0.28, 0.9, starHash21(starCell + vec2(11.7, 59.3)));
+                                stars += (core + glow) * brightness;
+                            }
+                        }
+                        return stars;
+                    }
                     void main() {
                         vec4 viewPosition = uInverseProjectionMatrix * vec4(vUv * 2.0 - 1.0, 1.0, 1.0);
                         vec3 viewRay = normalize(viewPosition.xyz / viewPosition.w);
@@ -1771,12 +1811,24 @@
                                             smoothstep(0.0, 0.55, rayDirection.y));
                         sky = mix(nightSky, sky, twilight);
                         float moonAlignment = max(dot(rayDirection, normalize(uMoonDirection)), 0.0);
-                        float moonHalo = smoothstep(0.88, 0.999, moonAlignment);
+                        float stars = starField(rayDirection)
+                            * (1.0 - twilight)
+                            * smoothstep(-0.01, 0.27, rayDirection.y);
+                        float moonProximity = exp(-max(1.0 - moonAlignment, 0.0) * 52.0)
+                            * uMoonVisibility;
+                        float moonDiskMask = smoothstep(0.99825, 0.99865, moonAlignment)
+                            * uMoonVisibility;
+                        stars *= (1.0 - 0.82 * moonProximity) * (1.0 - moonDiskMask);
+                        sky += vec3(0.72, 0.82, 1.0) * stars * 0.64;
                         float moonHorizonFade = smoothstep(-0.02, 0.02, rayDirection.y);
-                        sky += vec3(0.018, 0.024, 0.042) * moonHalo * moonHorizonFade * uMoonVisibility;
+                        float moonGlowWide = exp(-max(1.0 - moonAlignment, 0.0) * 34.0);
+                        float moonGlowCore = exp(-max(1.0 - moonAlignment, 0.0) * 210.0);
+                        sky += (vec3(0.045, 0.060, 0.095) * moonGlowWide
+                            + vec3(0.070, 0.085, 0.12) * moonGlowCore)
+                            * moonHorizonFade * uMoonVisibility;
                         float moonDisk = smoothstep(0.99845, 0.99865, moonAlignment)
                             * moonHorizonFade;
-                        sky += vec3(0.45, 0.58, 0.86) * moonDisk * 0.12 * uMoonVisibility;
+                        sky += vec3(0.82, 0.88, 1.0) * moonDisk * 1.2 * uMoonVisibility;
                         sky = clamp((sky * (2.51 * sky + 0.03)) / (sky * (2.43 * sky + 0.59) + 0.14), 0.0, 1.0);
                         gl_FragColor = vec4(sky, 1.0);
                     }
@@ -1787,7 +1839,7 @@
                 toneMapped: false,
             }));
             skyDome.frustumCulled = false;
-            skyDome.material.customProgramCacheKey = () => 'fx-lab-physical-sky-b33b45f';
+            skyDome.material.customProgramCacheKey = () => 'fx-lab-physical-sky-stars-moon-glow-v6';
             skyDome.userData.excludeFromContours = true;
             skyDome.renderOrder = -100;
             scene.add(skyDome);
@@ -2033,6 +2085,8 @@
                             uInverseViewProjection: { value: new THREE.Matrix4() },
                             uCameraPosition: { value: new THREE.Vector3() },
                             uSunDirection: skyUniforms.uSunDirection,
+                            uMoonDirection: skyUniforms.uMoonDirection,
+                            uMoonVisibility: skyUniforms.uMoonVisibility,
                             uLayerBase: { value: new THREE.Vector2(19, -15) },
                             uLayerHeight: { value: new THREE.Vector2(14, 16) },
                             uCoverage: { value: 0.72 },
@@ -2123,7 +2177,6 @@
 
                                 vec2 rays = texture2D(tGodRays, vUv).rg;
                                 color += vec3(1.0, 0.78, 0.60) * rays.r * uGodRayStrength;
-                                color += vec3(0.62, 0.74, 1.0) * rays.g * uGodRayStrength;
                                 gl_FragColor = vec4(color, sceneColor.a);
                             }
                         `,
@@ -2137,9 +2190,7 @@
                             tClouds: { value: this.cloudTarget.texture },
                             tSceneDepth: { value: this.sceneDepthTexture },
                             uSunScreenPosition: { value: new THREE.Vector2(0.5, 0.5) },
-                            uMoonScreenPosition: { value: new THREE.Vector2(0.5, 0.5) },
                             uSunVisibility: { value: 0 },
-                            uMoonVisibility: { value: 0 },
                         },
                         vertexShader: `
                             varying vec2 vUv;
@@ -2153,34 +2204,27 @@
                             uniform sampler2D tClouds;
                             uniform sampler2D tSceneDepth;
                             uniform vec2 uSunScreenPosition;
-                            uniform vec2 uMoonScreenPosition;
                             uniform float uSunVisibility;
-                            uniform float uMoonVisibility;
                             varying vec2 vUv;
                             float pixelRandom(vec2 pixel) {
                                 return fract(sin(dot(pixel, vec2(127.1, 311.7))) * 43758.5453);
                             }
                             void main() {
-                                if (uSunVisibility < 0.01 && uMoonVisibility < 0.01) {
+                                if (uSunVisibility < 0.01) {
                                     gl_FragColor = vec4(0.0);
                                     return;
                                 }
                                 const int SAMPLES = 32;
                                 vec2 deltaSun = (vUv - uSunScreenPosition) * (0.94 / float(SAMPLES));
-                                vec2 deltaMoon = (vUv - uMoonScreenPosition) * (0.94 / float(SAMPLES));
                                 float jitter = pixelRandom(floor(gl_FragCoord.xy));
                                 vec2 uvSun = vUv - deltaSun * jitter;
-                                vec2 uvMoon = vUv - deltaMoon * jitter;
                                 float decay = 0.952;
                                 float weight = 1.0;
-                                vec2 accumulation = vec2(0.0);
+                                float accumulation = 0.0;
                                 for (int i = 0; i < SAMPLES; i++) {
                                     uvSun -= deltaSun;
-                                    uvMoon -= deltaMoon;
                                     vec2 sampleSunUv = clamp(uvSun, vec2(0.002), vec2(0.998));
-                                    vec2 sampleMoonUv = clamp(uvMoon, vec2(0.002), vec2(0.998));
-                                    accumulation.r += texture2D(tRaySource, sampleSunUv).r * weight;
-                                    accumulation.g += texture2D(tRaySource, sampleMoonUv).g * weight;
+                                    accumulation += texture2D(tRaySource, sampleSunUv).r * weight;
                                     weight *= decay;
                                 }
                                 // Keep rays off visible opaque surfaces and cloud interiors.
@@ -2189,13 +2233,9 @@
                                 float localDepth = texture2D(tSceneDepth, vUv).x;
                                 float localWorldGap = step(0.999999, localDepth);
                                 float sunDistance = length((vUv - uSunScreenPosition) * vec2(1.0, 0.85));
-                                float moonDistance = length((vUv - uMoonScreenPosition) * vec2(1.0, 0.85));
                                 float sunFade = exp(-sunDistance * 1.35);
-                                float moonFade = exp(-moonDistance * 1.35);
-                                float sunRays = accumulation.r * (0.017 * uSunVisibility * sunFade);
-                                float moonRays = accumulation.g * (0.017 * uMoonVisibility * 0.12 * moonFade);
-                                vec2 rays = vec2(sunRays, moonRays) * localWorldGap * localCloudGap;
-                                gl_FragColor = vec4(rays, 0.0, 1.0);
+                                float sunRays = accumulation * (0.017 * uSunVisibility * sunFade);
+                                gl_FragColor = vec4(sunRays * localWorldGap * localCloudGap, 0.0, 0.0, 1.0);
                             }
                         `,
                         depthTest: false,
@@ -2209,9 +2249,7 @@
                             uInverseViewProjection: { value: new THREE.Matrix4() },
                             uCameraPosition: { value: new THREE.Vector3() },
                             uSunDirection: skyUniforms.uSunDirection,
-                            uMoonDirection: skyUniforms.uMoonDirection,
                             uSunVisibility: { value: 0 },
-                            uMoonVisibility: { value: 0 },
                         },
                         vertexShader: `
                             varying vec2 vUv;
@@ -2226,12 +2264,10 @@
                             uniform mat4 uInverseViewProjection;
                             uniform vec3 uCameraPosition;
                             uniform vec3 uSunDirection;
-                            uniform vec3 uMoonDirection;
                             uniform float uSunVisibility;
-                            uniform float uMoonVisibility;
                             varying vec2 vUv;
                             void main() {
-                                if (uSunVisibility < 0.01 && uMoonVisibility < 0.01) {
+                                if (uSunVisibility < 0.01) {
                                     gl_FragColor = vec4(0.0);
                                     return;
                                 }
@@ -2240,18 +2276,14 @@
                                 farPoint.xyz /= farPoint.w;
                                 vec3 viewDirection = normalize(farPoint.xyz - uCameraPosition);
                                 float sunAlignment = max(dot(viewDirection, normalize(uSunDirection)), 0.0);
-                                float moonAlignment = max(dot(viewDirection, normalize(uMoonDirection)), 0.0);
                                 float sunCone = pow(sunAlignment, 14.0) * 0.72
                                     + pow(sunAlignment, 64.0) * 0.85;
-                                float moonCone = pow(moonAlignment, 14.0) * 0.72
-                                    + pow(moonAlignment, 64.0) * 0.85;
                                 float cloudAlpha = texture2D(tClouds, vUv).a;
                                 float cloudGap = 1.0 - smoothstep(0.015, 0.18, cloudAlpha);
                                 float depth = texture2D(tSceneDepth, vUv).x;
                                 float worldGap = step(0.999999, depth);
                                 float sunSource = sunCone * cloudGap * worldGap;
-                                float moonSource = moonCone * cloudGap * worldGap;
-                                gl_FragColor = vec4(sunSource, moonSource, 0.0, 1.0);
+                                gl_FragColor = vec4(sunSource, 0.0, 0.0, 1.0);
                             }
                         `,
                         depthTest: false,
@@ -2354,18 +2386,11 @@
                     this.cloudMaterial.uniforms.uCameraPosition.value.copy(this.camera.position);
 
                     const sunDirection = this.cloudMaterial.uniforms.uSunDirection.value;
-                    const moonDirection = skyUniforms.uMoonDirection.value;
                     const sunPoint = this.camera.position.clone().addScaledVector(sunDirection, 100);
                     sunPoint.project(this.camera);
-                    const moonPoint = this.camera.position.clone().addScaledVector(moonDirection, 100);
-                    moonPoint.project(this.camera);
                     this.godRayMaterial.uniforms.uSunScreenPosition.value.set(
                         sunPoint.x * 0.5 + 0.5,
                         sunPoint.y * 0.5 + 0.5
-                    );
-                    this.godRayMaterial.uniforms.uMoonScreenPosition.value.set(
-                        moonPoint.x * 0.5 + 0.5,
-                        moonPoint.y * 0.5 + 0.5
                     );
                     this.godRaySourceMaterial.uniforms.uInverseViewProjection.value
                         .copy(this.inverseViewProjection);
@@ -2375,15 +2400,8 @@
                     const sunInFront = cameraForward.dot(sunDirection) > 0.02;
                     const sunOnScreen = sunPoint.x > -1.3 && sunPoint.x < 1.3
                         && sunPoint.y > -1.3 && sunPoint.y < 1.3;
-                    const moonInFront = cameraForward.dot(moonDirection) > 0.02;
-                    const moonOnScreen = moonPoint.x > -1.3 && moonPoint.x < 1.3
-                        && moonPoint.y > -1.3 && moonPoint.y < 1.3;
                     this.godRayMaterial.uniforms.uSunVisibility.value = sunInFront && sunOnScreen
                         ? THREE.MathUtils.smoothstep(sunDirection.y, -0.03, 0.0)
-                        : 0;
-                    this.godRayMaterial.uniforms.uMoonVisibility.value = moonInFront && moonOnScreen
-                        ? skyUniforms.uMoonVisibility.value
-                            * THREE.MathUtils.smoothstep(moonDirection.y, -0.03, 0.0)
                         : 0;
                 }
 
@@ -2394,12 +2412,10 @@
                     this.cloudQuad.render(renderingRenderer);
 
                     const sunVisibility = this.godRayMaterial.uniforms.uSunVisibility.value;
-                    const moonVisibility = this.godRayMaterial.uniforms.uMoonVisibility.value;
-                    const godRaysEnabled = sunVisibility > 0.001 || moonVisibility > 0.001;
+                    const godRaysEnabled = sunVisibility > 0.001;
                     this.compositeMaterial.uniforms.uGodRayStrength.value = godRaysEnabled ? 1.0 : 0;
                     if (godRaysEnabled) {
                         this.godRaySourceMaterial.uniforms.uSunVisibility.value = sunVisibility;
-                        this.godRaySourceMaterial.uniforms.uMoonVisibility.value = moonVisibility;
                         renderingRenderer.setRenderTarget(this.godRaySourceTarget);
                         renderingRenderer.clear(true, false, false);
                         this.godRaySourceQuad.render(renderingRenderer);
@@ -2566,9 +2582,15 @@
                 sun.intensity = 0.9 * directTransmission * sunAboveHorizon;
                 // The moon follows the true opposite solar direction, so it rises
                 // from below the horizon as the sun descends instead of pivoting up.
-                // Its visibility follows fading sunlight, allowing twilight overlap.
+                // Fade it in by elevation, not sun intensity: atmospheric dimming
+                // otherwise makes the moon appear too bright at sunset.
                 skyUniforms.uMoonDirection.value.set(-direction.x, -direction.y, -direction.z).normalize();
-                skyUniforms.uMoonVisibility.value = 1 - THREE.MathUtils.smoothstep(sun.intensity, 0.22, 0.52);
+                const moonRise = THREE.MathUtils.smoothstep(
+                    skyUniforms.uMoonDirection.value.y,
+                    -0.08,
+                    0.42
+                );
+                skyUniforms.uMoonVisibility.value = 0.05 + 0.95 * moonRise * moonRise;
                 moonLight.intensity = 0.06 * skyUniforms.uMoonVisibility.value;
                 sun.color.set('#ff8456').lerp(new THREE.Color('#fff4df'), daylight);
                 skyFill.color.set('#f5ad9a').lerp(new THREE.Color('#79a9ef'), daylight)
