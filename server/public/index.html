@@ -1725,6 +1725,8 @@
             const textOverlayScene = new THREE.Scene();
             scene.background = null;
             scene.fog = new THREE.Fog(0xffb4b1, 55, 105);
+            const moonSurfaceTexture = new THREE.TextureLoader().load('/assets/moon-lroc-2k.jpg');
+            moonSurfaceTexture.colorSpace = THREE.SRGBColorSpace;
             const skyUniforms = {
                 uSkyTint: { value: new THREE.Color('#f5a3bf') },
                 uSunDirection: { value: new THREE.Vector3(0.67, 0.31, 0.67).normalize() },
@@ -1738,6 +1740,7 @@
                     uSunDirection: skyUniforms.uSunDirection,
                     uMoonDirection: skyUniforms.uMoonDirection,
                     uMoonVisibility: skyUniforms.uMoonVisibility,
+                    uMoonTexture: { value: moonSurfaceTexture },
                     uSkyTint: skyUniforms.uSkyTint,
                     uInverseProjectionMatrix: skyUniforms.uInverseProjectionMatrix,
                     uCameraWorldMatrix: skyUniforms.uCameraWorldMatrix,
@@ -1753,6 +1756,7 @@
                     uniform vec3 uSunDirection;
                     uniform vec3 uMoonDirection;
                     uniform float uMoonVisibility;
+                    uniform sampler2D uMoonTexture;
                     uniform vec3 uSkyTint;
                     uniform mat4 uInverseProjectionMatrix;
                     uniform mat4 uCameraWorldMatrix;
@@ -1828,7 +1832,33 @@
                             * moonHorizonFade * uMoonVisibility;
                         float moonDisk = smoothstep(0.99845, 0.99865, moonAlignment)
                             * moonHorizonFade;
-                        sky += vec3(0.82, 0.88, 1.0) * moonDisk * 1.2 * uMoonVisibility;
+                        if (moonDisk > 0.001 && uMoonVisibility > 0.001) {
+                            vec3 moonDirection = normalize(uMoonDirection);
+                            vec3 referenceAxis = abs(moonDirection.y) < 0.95
+                                ? vec3(0.0, 1.0, 0.0)
+                                : vec3(1.0, 0.0, 0.0);
+                            vec3 moonRight = normalize(cross(referenceAxis, moonDirection));
+                            vec3 moonUp = normalize(cross(moonDirection, moonRight));
+                            vec2 lunarUv = vec2(
+                                dot(rayDirection, moonRight),
+                                dot(rayDirection, moonUp)
+                            ) / 0.056;
+                            float radialDistanceSquared = dot(lunarUv, lunarUv);
+                            float sphereDepth = sqrt(max(0.0, 1.0 - radialDistanceSquared));
+                            vec3 sphereNormal = normalize(vec3(lunarUv, sphereDepth));
+                            vec2 lunarMapUv = vec2(
+                                atan(sphereNormal.x, sphereNormal.z) * 0.15915494 + 0.5,
+                                asin(clamp(sphereNormal.y, -1.0, 1.0)) * 0.31830989 + 0.5
+                            );
+                            vec3 lunarMapColor = texture2D(uMoonTexture, lunarMapUv).rgb;
+                            float lunarLuminance = dot(lunarMapColor, vec3(0.299, 0.587, 0.114));
+                            lunarMapColor = mix(lunarMapColor, vec3(lunarLuminance), 0.35);
+                            vec3 sphereLight = normalize(vec3(-0.58, 0.36, 0.72));
+                            float sphereShade = 0.48 + 0.52 * max(dot(sphereNormal, sphereLight), 0.0);
+                            float limbShade = 0.86 + 0.14 * sphereDepth;
+                            vec3 lunarSurface = lunarMapColor * limbShade * sphereShade;
+                            sky += lunarSurface * moonDisk * 1.45 * uMoonVisibility;
+                        }
                         sky = clamp((sky * (2.51 * sky + 0.03)) / (sky * (2.43 * sky + 0.59) + 0.14), 0.0, 1.0);
                         gl_FragColor = vec4(sky, 1.0);
                     }
@@ -1839,7 +1869,7 @@
                 toneMapped: false,
             }));
             skyDome.frustumCulled = false;
-            skyDome.material.customProgramCacheKey = () => 'fx-lab-physical-sky-stars-moon-glow-v6';
+            skyDome.material.customProgramCacheKey = () => 'fx-lab-physical-sky-nasa-moon-texture-v10';
             skyDome.userData.excludeFromContours = true;
             skyDome.renderOrder = -100;
             scene.add(skyDome);
