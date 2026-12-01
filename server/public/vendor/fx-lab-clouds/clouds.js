@@ -146,7 +146,7 @@ float sampleCloudCoverage(vec2 xz, int quality) {
   // Lower frequency makes each coverage island a larger connected formation.
   vec2 wPos = vec2(drift.x * 0.0171, drift.y * 0.0223) * lodScale;
   float warp = quality < 2 ? fbm2(wPos * 1.4 + vec2(4.2, -1.7)) - 0.5 : 0.0;
-  float wBase = quality == 3
+  float wBase = quality >= 3
     ? noise2(wPos + vec2(2.4, 4.2))
     : fbm2(wPos + vec2(warp * 0.90, -warp * 0.58) + vec2(2.4, 4.2));
   float weather = wBase;
@@ -260,46 +260,48 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
   vec3 skyTopAmbient = mix(vec3(0.10, 0.14, 0.28), vec3(0.18, 0.32, 0.58), day) * twilightLight;
   vec3 skyBottomAmbient = mix(vec3(0.06, 0.05, 0.09), vec3(0.07, 0.10, 0.17), day) * twilightLight;
 
-  // Crossfade each quality level over 50 units to avoid visible LOD rings.
-  // The last band fades completely by 1000 units.
+  // Each distance band runs one detail level below its previous setting:
+  // near clouds use half quality, stepping down to sixteenth quality at range.
+  // Crossfade each quality level over 50 units; clouds still fade out by 1000.
   for (int i = 0; i < 148; i++) {
     if (t >= end) break;
-    int quality = 0;
-    int nextQuality = 0;
+    int quality = 1;
+    int nextQuality = 1;
     float qualityBlend = 0.0;
-    float tierStep = fullQualityStep;
+    float tierStep = fullQualityStep * 2.0;
     float nextBoundary = 100.0;
     if (t >= 100.0 && t < 150.0) {
-      nextQuality = 1;
-      qualityBlend = smoothstep(100.0, 150.0, t);
-      tierStep = mix(fullQualityStep, fullQualityStep * 2.0, qualityBlend);
-      nextBoundary = 150.0;
-    } else if (t >= 150.0 && t < 200.0) {
-      quality = 1;
-      nextQuality = 1;
-      tierStep = fullQualityStep * 2.0;
-      nextBoundary = 200.0;
-    } else if (t >= 200.0 && t < 250.0) {
       quality = 1;
       nextQuality = 2;
-      qualityBlend = smoothstep(200.0, 250.0, t);
+      qualityBlend = smoothstep(100.0, 150.0, t);
       tierStep = mix(fullQualityStep * 2.0, fullQualityStep * 4.0, qualityBlend);
-      nextBoundary = 250.0;
-    } else if (t >= 250.0 && t < 400.0) {
+      nextBoundary = 150.0;
+    } else if (t >= 150.0 && t < 200.0) {
       quality = 2;
       nextQuality = 2;
       tierStep = fullQualityStep * 4.0;
-      nextBoundary = 400.0;
-    } else if (t >= 400.0 && t < 450.0) {
+      nextBoundary = 200.0;
+    } else if (t >= 200.0 && t < 250.0) {
       quality = 2;
       nextQuality = 3;
-      qualityBlend = smoothstep(400.0, 450.0, t);
+      qualityBlend = smoothstep(200.0, 250.0, t);
       tierStep = mix(fullQualityStep * 4.0, fullQualityStep * 8.0, qualityBlend);
-      nextBoundary = 450.0;
-    } else if (t >= 450.0) {
+      nextBoundary = 250.0;
+    } else if (t >= 250.0 && t < 400.0) {
       quality = 3;
       nextQuality = 3;
       tierStep = fullQualityStep * 8.0;
+      nextBoundary = 400.0;
+    } else if (t >= 400.0 && t < 450.0) {
+      quality = 3;
+      nextQuality = 4;
+      qualityBlend = smoothstep(400.0, 450.0, t);
+      tierStep = mix(fullQualityStep * 8.0, fullQualityStep * 16.0, qualityBlend);
+      nextBoundary = 450.0;
+    } else if (t >= 450.0) {
+      quality = 4;
+      nextQuality = 4;
+      tierStep = fullQualityStep * 16.0;
       nextBoundary = CLOUD_DRAW_DISTANCE;
     }
     float stepLength = min(min(tierStep, nextBoundary - t), end - t);

@@ -736,6 +736,10 @@ const snapshotInterval = setInterval(() => {
 // --------------------------------------------------
 
 io.on("connection", async (socket) => {
+    socket.on("stats:ping", (acknowledge) => {
+        if (typeof acknowledge === "function") acknowledge();
+    });
+
     // The authenticated user is on socket.request.user (set by Passport).
     const dbUser = socket.request.user;
 
