@@ -116,6 +116,8 @@ function serializeWorld(worldRecord, userId, canBuild = false) {
         sunAzimuth: Number.isFinite(worldRecord.sunAzimuth) ? worldRecord.sunAzimuth : 45,
         sunElevation: Number.isFinite(worldRecord.sunElevation) ? worldRecord.sunElevation : 18,
         cloudCoverage: Number.isFinite(worldRecord.cloudCoverage) ? worldRecord.cloudCoverage : 0.72,
+        cloudThickness: Number.isFinite(worldRecord.cloudThickness) ? worldRecord.cloudThickness : 1.0,
+        cartoonStyle: typeof worldRecord.cartoonStyle === "boolean" ? worldRecord.cartoonStyle : true,
     };
 }
 
@@ -291,7 +293,7 @@ app.put("/api/worlds/:worldId/settings", async (req, res) => {
             return res.status(403).json({ error: "Only the home-world owner can change these settings." });
         }
 
-        const { name, skyColor, sunAzimuth, sunElevation, cloudCoverage, everyoneCanEdit, friendsCanEdit, editorIds } = req.body || {};
+        const { name, skyColor, sunAzimuth, sunElevation, cloudCoverage, cloudThickness, cartoonStyle, everyoneCanEdit, friendsCanEdit, editorIds } = req.body || {};
         if (typeof everyoneCanEdit !== "boolean" || typeof friendsCanEdit !== "boolean") {
             return res.status(400).json({ error: "Choose valid build permissions." });
         }
@@ -311,9 +313,13 @@ app.put("/api/worlds/:worldId/settings", async (req, res) => {
             return res.status(400).json({ error: "Choose a valid sky color." });
         }
         if (!Number.isFinite(sunAzimuth) || sunAzimuth < 0 || sunAzimuth > 360 ||
-            !Number.isFinite(sunElevation) || sunElevation < -10 || sunElevation > 80 ||
-            !Number.isFinite(cloudCoverage) || cloudCoverage < 0.15 || cloudCoverage > 1) {
+            !Number.isFinite(sunElevation) || sunElevation < -80 || sunElevation > 80 ||
+            !Number.isFinite(cloudCoverage) || cloudCoverage < 0 || cloudCoverage > 1 ||
+            !Number.isFinite(cloudThickness) || cloudThickness < 0.1 || cloudThickness > 1.8) {
             return res.status(400).json({ error: "Choose valid sky and cloud settings." });
+        }
+        if (typeof cartoonStyle !== "boolean") {
+            return res.status(400).json({ error: "Choose a valid cartoon style setting." });
         }
         if (!Array.isArray(editorIds) || editorIds.length > 100 || editorIds.some((id) => typeof id !== "string")) {
             return res.status(400).json({ error: "Choose valid friend editors." });
@@ -335,7 +341,7 @@ app.put("/api/worlds/:worldId/settings", async (req, res) => {
 
         const updatedWorld = await prisma.world.update({
             where: { id: currentWorld.id },
-            data: { name: nextName, nameKey, skyColor, sunAzimuth, sunElevation, cloudCoverage, everyoneCanEdit, friendsCanEdit, editorIds: uniqueEditorIds },
+            data: { name: nextName, nameKey, skyColor, sunAzimuth, sunElevation, cloudCoverage, cloudThickness, cartoonStyle, everyoneCanEdit, friendsCanEdit, editorIds: uniqueEditorIds },
         });
         worldsById.set(updatedWorld.id, updatedWorld);
 

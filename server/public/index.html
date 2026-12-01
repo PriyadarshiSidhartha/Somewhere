@@ -1276,11 +1276,15 @@
                     <input id="world-sun-azimuth" type="range" min="0" max="360" step="1" value="45" />
                 </label>
                 <label class="world-setting-field">Sun height <output id="world-sun-elevation-value">18°</output>
-                    <input id="world-sun-elevation" type="range" min="-10" max="80" step="1" value="18" />
+                    <input id="world-sun-elevation" type="range" min="-80" max="80" step="1" value="18" />
                 </label>
                 <label class="world-setting-field">Cloud amount <output id="world-cloud-coverage-value">72%</output>
-                    <input id="world-cloud-coverage" type="range" min="15" max="100" step="1" value="72" />
+                    <input id="world-cloud-coverage" type="range" min="0" max="100" step="1" value="72" />
                 </label>
+                <label class="world-setting-field">Cloud thickness <output id="world-cloud-thickness-value">100%</output>
+                    <input id="world-cloud-thickness" type="range" min="10" max="180" step="1" value="100" />
+                </label>
+                <label class="world-setting-toggle"><input id="world-cartoon-style" type="checkbox" checked /> Cartoon style (cel shading and outlines)</label>
                 <p id="world-atmosphere-note">Shape the sunset, move the sun, and fill the skies above and below your island with clouds.</p>
                 <label class="world-setting-toggle"><input id="world-everyone-edit" type="checkbox" /> Everyone can build</label>
                 <label class="world-setting-toggle"><input id="world-friends-edit" type="checkbox" /> Friends can build</label>
@@ -1697,7 +1701,12 @@
                         vec3 rayDirection = normalize((uCameraWorldMatrix * vec4(viewRay, 0.0)).xyz);
                         vec3 sunDisk;
                         vec3 sky = evalPhysicalSky(rayDirection, normalize(uSunDirection), sunDisk);
-                        sky *= mix(vec3(1.0), uSkyTint, 0.16);
+                        float twilight = smoothstep(-0.309, -0.105, uSunDirection.y);
+                        sky *= mix(vec3(1.0), uSkyTint, 0.16 * twilight);
+                        vec3 nightSky = mix(vec3(0.006, 0.009, 0.024),
+                                            vec3(0.0015, 0.0025, 0.008),
+                                            smoothstep(0.0, 0.55, rayDirection.y));
+                        sky = mix(nightSky, sky, twilight);
                         sky = clamp((sky * (2.51 * sky + 0.03)) / (sky * (2.43 * sky + 0.59) + 0.14), 0.0, 1.0);
                         gl_FragColor = vec4(sky, 1.0);
                     }
@@ -1725,6 +1734,7 @@
                 opacity: 0.86,
                 width: 1.25,
             };
+            let cartoonStyleEnabled = true;
 
             class SceneContourPass extends Pass {
                 constructor(targetScene, targetCamera) {
@@ -1871,7 +1881,7 @@
                     this.contourMaterial.uniforms.tDiffuse.value = readBuffer.texture;
                     this.contourMaterial.uniforms.uNormalThreshold.value.fromArray(CONTOUR_SETTINGS.normalThreshold);
                     this.contourMaterial.uniforms.uDepthThreshold.value.fromArray(CONTOUR_SETTINGS.depthThreshold);
-                    this.contourMaterial.uniforms.uContourOpacity.value = CONTOUR_SETTINGS.opacity;
+                    this.contourMaterial.uniforms.uContourOpacity.value = cartoonStyleEnabled ? CONTOUR_SETTINGS.opacity : 0;
                     this.contourMaterial.uniforms.uContourWidth.value = CONTOUR_SETTINGS.width;
                     renderingRenderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
                     if (this.clear) renderingRenderer.clear();
@@ -1929,9 +1939,10 @@
                             uInverseViewProjection: { value: new THREE.Matrix4() },
                             uCameraPosition: { value: new THREE.Vector3() },
                             uSunDirection: skyUniforms.uSunDirection,
-                            uLayerBase: { value: new THREE.Vector2(17, -15) },
+                            uLayerBase: { value: new THREE.Vector2(19, -15) },
                             uLayerHeight: { value: new THREE.Vector2(14, 16) },
                             uCoverage: { value: 0.72 },
+                            uCloudThickness: { value: 1.0 },
                             uTime: { value: 0 },
                         },
                         vertexShader: `
@@ -1951,6 +1962,11 @@
                         uniforms: {
                             tDiffuse: { value: null },
                             tClouds: { value: this.cloudTarget.texture },
+                            tSceneDepth: { value: this.sceneDepthTexture },
+                            uCloudTexelSize: { value: new THREE.Vector2(1, 1) },
+                            uCameraNearFar: { value: new THREE.Vector2(this.camera.near, this.camera.far) },
+                            uSunScreenPosition: { value: new THREE.Vector2(0.5, 0.5) },
+                            uSunVisibility: { value: 0 },
                         },
                         vertexShader: `
                             varying vec2 vUv;
@@ -1962,11 +1978,77 @@
                         fragmentShader: `
                             uniform sampler2D tDiffuse;
                             uniform sampler2D tClouds;
+                            uniform sampler2D tSceneDepth;
+                            uniform vec2 uCloudTexelSize;
+                            uniform vec2 uCameraNearFar;
+                            uniform vec2 uSunScreenPosition;
+                            uniform float uSunVisibility;
                             varying vec2 vUv;
+                            float linearDepth(float depth) {
+                                float z = depth * 2.0 - 1.0;
+                                float nearPlane = uCameraNearFar.x;
+                                float farPlane = uCameraNearFar.y;
+                                return (2.0 * nearPlane * farPlane)
+                                    / (farPlane + nearPlane - z * (farPlane - nearPlane));
+                            }
                             void main() {
                                 vec4 sceneColor = texture2D(tDiffuse, vUv);
-                                vec4 clouds = texture2D(tClouds, vUv);
-                                gl_FragColor = vec4(mix(sceneColor.rgb, clouds.rgb, clouds.a), sceneColor.a);
+                                // A depth-aware 3x3 Gaussian smooths the low-res volume
+                                // without bleeding clouds across foreground silhouettes.
+                                vec2 blurStep = uCloudTexelSize * 0.8;
+                                float centerDepth = linearDepth(texture2D(tSceneDepth, vUv).x);
+                                vec4 cloudBlur = vec4(0.0);
+                                float cloudBlurWeight = 0.0;
+                                for (int y = -1; y <= 1; y++) {
+                                    for (int x = -1; x <= 1; x++) {
+                                        float kernelWeight = (x == 0 && y == 0) ? 0.25
+                                            : ((x == 0 || y == 0) ? 0.125 : 0.0625);
+                                        vec2 offset = vec2(float(x), float(y)) * blurStep;
+                                        vec2 sampleUv = vUv + offset;
+                                        float sampleDepth = linearDepth(
+                                            texture2D(tSceneDepth, sampleUv).x);
+                                        float depthWeight = exp(-abs(sampleDepth - centerDepth) * 8.0);
+                                        float weight = kernelWeight * depthWeight;
+                                        vec4 sampleCloud = texture2D(tClouds, sampleUv);
+                                        cloudBlur += vec4(sampleCloud.rgb * sampleCloud.a,
+                                                          sampleCloud.a) * weight;
+                                        cloudBlurWeight += weight;
+                                    }
+                                }
+                                cloudBlur /= max(cloudBlurWeight, 0.0001);
+                                vec4 clouds = vec4(
+                                    cloudBlur.rgb / max(cloudBlur.a, 0.0001), cloudBlur.a);
+                                vec3 color = mix(sceneColor.rgb, clouds.rgb, clouds.a);
+
+                                // Radial cloud-gap scattering creates crepuscular shafts.
+                                // The cloud buffer is low resolution, so soften each radial
+                                // sample across the beam to avoid sharp, repeated streaks.
+                                float blockerSum = 0.0;
+                                float weightSum = 0.0;
+                                vec2 toSun = uSunScreenPosition - vUv;
+                                float sunDistance = max(length(toSun), 0.0001);
+                                vec2 rayDirection = toSun / sunDistance;
+                                vec2 rayPerpendicular = vec2(-rayDirection.y, rayDirection.x);
+                                float blurWidth = 0.0045 + sunDistance * 0.006;
+                                for (int i = 1; i <= 48; i++) {
+                                    float f = float(i) / 48.0;
+                                    float weight = exp(-f * 1.25);
+                                    vec2 sampleUv = mix(vUv, uSunScreenPosition, f);
+                                    float cloudBlocker = texture2D(tClouds,
+                                        sampleUv - rayPerpendicular * blurWidth).a * 0.25;
+                                    cloudBlocker += texture2D(tClouds, sampleUv).a * 0.5;
+                                    cloudBlocker += texture2D(tClouds,
+                                        sampleUv + rayPerpendicular * blurWidth).a * 0.25;
+                                    blockerSum += cloudBlocker * weight;
+                                    weightSum += weight;
+                                }
+                                float cloudAlongRay = blockerSum / weightSum;
+                                float clearGap = 1.0 - smoothstep(0.08, 0.66, clouds.a);
+                                float rayReach = 1.0 - smoothstep(0.08, 1.0, sunDistance);
+                                float shafts = smoothstep(0.08, 0.58, cloudAlongRay)
+                                    * clearGap * rayReach * uSunVisibility;
+                                color += vec3(1.0, 0.78, 0.60) * shafts * 0.1;
+                                gl_FragColor = vec4(color, sceneColor.a);
                             }
                         `,
                         depthTest: false,
@@ -1979,8 +2061,12 @@
                 }
 
                 setSize(width, height) {
-                    this.cloudTarget.setSize(Math.max(1, Math.round(width * this.renderScale)),
-                                             Math.max(1, Math.round(height * this.renderScale)));
+                    const cloudWidth = Math.max(1, Math.round(width * this.renderScale));
+                    const cloudHeight = Math.max(1, Math.round(height * this.renderScale));
+                    this.cloudTarget.setSize(cloudWidth, cloudHeight);
+                    this.compositeMaterial.uniforms.uCloudTexelSize.value.set(
+                        1 / cloudWidth, 1 / cloudHeight
+                    );
                 }
 
                 update(deltaTime) {
@@ -1990,6 +2076,21 @@
                     this.inverseViewProjection.multiplyMatrices(this.camera.matrixWorld, this.camera.projectionMatrixInverse);
                     this.cloudMaterial.uniforms.uInverseViewProjection.value.copy(this.inverseViewProjection);
                     this.cloudMaterial.uniforms.uCameraPosition.value.copy(this.camera.position);
+
+                    const sunDirection = this.cloudMaterial.uniforms.uSunDirection.value;
+                    const sunPoint = this.camera.position.clone().addScaledVector(sunDirection, 100);
+                    sunPoint.project(this.camera);
+                    this.compositeMaterial.uniforms.uSunScreenPosition.value.set(
+                        sunPoint.x * 0.5 + 0.5,
+                        sunPoint.y * 0.5 + 0.5
+                    );
+                    const cameraForward = this.camera.getWorldDirection(new THREE.Vector3());
+                    const sunInFront = cameraForward.dot(sunDirection) > 0.02;
+                    const sunOnScreen = sunPoint.x > -1.3 && sunPoint.x < 1.3
+                        && sunPoint.y > -1.3 && sunPoint.y < 1.3;
+                    this.compositeMaterial.uniforms.uSunVisibility.value = sunInFront && sunOnScreen
+                        ? THREE.MathUtils.smoothstep(sunDirection.y, -0.035, 0.12)
+                        : 0;
                 }
 
                 render(renderingRenderer, writeBuffer, readBuffer) {
@@ -2093,15 +2194,18 @@
             let skySunAzimuth = 45;
             let skySunElevation = 18;
             let skyCloudCoverage = 0.72;
+            let skyCloudThickness = 1;
 
             function applySkyAppearance(settings = {}) {
+                if (settings.cartoonStyle != null) applyCartoonStyle(settings.cartoonStyle);
                 const tint = settings.skyColor || '#f5a3bf';
                 skyUniforms.uSkyTint.value.set(tint);
                 const azimuth = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(Number(settings.sunAzimuth ?? skySunAzimuth), 0, 360));
-                const elevation = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(Number(settings.sunElevation ?? skySunElevation), -10, 80));
+                const elevation = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(Number(settings.sunElevation ?? skySunElevation), -80, 80));
                 skySunAzimuth = THREE.MathUtils.radToDeg(azimuth);
                 skySunElevation = THREE.MathUtils.radToDeg(elevation);
-                skyCloudCoverage = THREE.MathUtils.clamp(Number(settings.cloudCoverage ?? skyCloudCoverage), 0.15, 1);
+                skyCloudCoverage = THREE.MathUtils.clamp(Number(settings.cloudCoverage ?? skyCloudCoverage), 0, 1);
+                skyCloudThickness = THREE.MathUtils.clamp(Number(settings.cloudThickness ?? skyCloudThickness), 0.1, 1.8);
                 const horizontal = Math.cos(elevation);
                 const direction = new THREE.Vector3(Math.sin(azimuth) * horizontal, Math.sin(elevation), Math.cos(azimuth) * horizontal).normalize();
                 skyUniforms.uSunDirection.value.copy(direction);
@@ -2110,20 +2214,29 @@
                 SHADOW_SETTINGS.lightOffsetY = direction.y * lightDistance;
                 SHADOW_SETTINGS.lightOffsetZ = direction.z * lightDistance;
                 const daylight = THREE.MathUtils.smoothstep(skySunElevation, 5, 60);
+                const twilight = THREE.MathUtils.smoothstep(skySunElevation, -18, -6);
+                const sunAboveHorizon = THREE.MathUtils.smoothstep(skySunElevation, -1, 0.5);
+                const night = 1 - twilight;
                 const sunAltitude = Math.max(skySunElevation, 0.5);
                 const airMass = 1 / (Math.sin(THREE.MathUtils.degToRad(sunAltitude))
                     + 0.50572 * Math.pow(sunAltitude + 6.07995, -1.6364));
                 const directTransmission = Math.exp(-0.075 * Math.max(airMass - 1, 0));
-                sun.intensity = 0.9 * directTransmission;
+                sun.intensity = 0.9 * directTransmission * sunAboveHorizon;
                 sun.color.set('#ff8456').lerp(new THREE.Color('#fff4df'), daylight);
-                skyFill.color.set('#f5ad9a').lerp(new THREE.Color('#79a9ef'), daylight);
-                skyFill.groundColor.set('#a06d64').lerp(new THREE.Color('#746783'), daylight);
-                skyFill.intensity = 0.32 + daylight * 0.16;
-                ambientLight.intensity = 0.5 + daylight * 0.14;
-                const horizonColor = new THREE.Color('#f4aaa0').lerp(new THREE.Color('#91b7e8'), daylight);
-                const fogColor = horizonColor.lerp(new THREE.Color(tint), 0.16);
+                skyFill.color.set('#f5ad9a').lerp(new THREE.Color('#79a9ef'), daylight)
+                    .lerp(new THREE.Color('#222c52'), night);
+                skyFill.groundColor.set('#a06d64').lerp(new THREE.Color('#746783'), daylight)
+                    .lerp(new THREE.Color('#151a2c'), night);
+                skyFill.intensity = 0.02 + twilight * 0.08 + daylight * 0.38;
+                ambientLight.color.set('#f3d3c4').lerp(new THREE.Color('#ffffff'), daylight)
+                    .lerp(new THREE.Color('#18213c'), night);
+                ambientLight.intensity = 0.035 + twilight * 0.12 + daylight * 0.48;
+                const horizonColor = new THREE.Color('#f4aaa0').lerp(new THREE.Color('#91b7e8'), daylight)
+                    .lerp(new THREE.Color('#080d1d'), night);
+                const fogColor = horizonColor.lerp(new THREE.Color(tint), 0.16 * twilight);
                 if (scene.fog) scene.fog.color.copy(fogColor);
                 cloudPass.cloudMaterial.uniforms.uCoverage.value = skyCloudCoverage;
+                cloudPass.cloudMaterial.uniforms.uCloudThickness.value = skyCloudThickness;
             }
             window.applySkyAppearance = applySkyAppearance;
 
@@ -2163,10 +2276,27 @@
             toonGradient.generateMipmaps = false;
             toonGradient.needsUpdate = true;
 
+            const cartoonMaterialPairs = new Map();
+
             function makeToonMaterial(options = {}) {
-                const material = new THREE.MeshToonMaterial({ ...options, gradientMap: toonGradient });
-                addShadowEdgeFade(material);
-                return material;
+                const toonMaterial = new THREE.MeshToonMaterial({ ...options, gradientMap: toonGradient });
+                const smoothMaterial = new THREE.MeshLambertMaterial(options);
+                addShadowEdgeFade(toonMaterial);
+                addShadowEdgeFade(smoothMaterial);
+                cartoonMaterialPairs.set(toonMaterial, smoothMaterial);
+                cartoonMaterialPairs.set(smoothMaterial, toonMaterial);
+                return cartoonStyleEnabled ? toonMaterial : smoothMaterial;
+            }
+
+            function applyCartoonStyle(enabled) {
+                cartoonStyleEnabled = Boolean(enabled);
+                scene.traverse((object) => {
+                    if (!object.isMesh || !object.material) return;
+                    const swapMaterial = (material) => cartoonMaterialPairs.get(material) || material;
+                    object.material = Array.isArray(object.material)
+                        ? object.material.map(swapMaterial)
+                        : swapMaterial(object.material);
+                });
             }
 
             // ================================================================
@@ -3805,9 +3935,12 @@
             const worldSunAzimuth = document.getElementById('world-sun-azimuth');
             const worldSunElevation = document.getElementById('world-sun-elevation');
             const worldCloudCoverage = document.getElementById('world-cloud-coverage');
+            const worldCloudThickness = document.getElementById('world-cloud-thickness');
+            const worldCartoonStyle = document.getElementById('world-cartoon-style');
             const worldSunAzimuthValue = document.getElementById('world-sun-azimuth-value');
             const worldSunElevationValue = document.getElementById('world-sun-elevation-value');
             const worldCloudCoverageValue = document.getElementById('world-cloud-coverage-value');
+            const worldCloudThicknessValue = document.getElementById('world-cloud-thickness-value');
             const worldEveryoneEdit = document.getElementById('world-everyone-edit');
             const worldFriendsEdit = document.getElementById('world-friends-edit');
             const worldEditorsSection = document.getElementById('world-editors-section');
@@ -3835,6 +3968,8 @@
                     sunAzimuth: currentWorldInfo.sunAzimuth ?? 45,
                     sunElevation: currentWorldInfo.sunElevation ?? 18,
                     cloudCoverage: currentWorldInfo.cloudCoverage ?? 0.72,
+                    cloudThickness: currentWorldInfo.cloudThickness ?? 1,
+                    cartoonStyle: currentWorldInfo.cartoonStyle ?? true,
                 });
                 canBuild = Boolean(currentWorldInfo.canBuild);
                 setBuildMode(false);
@@ -3899,16 +4034,20 @@
                     worldSunAzimuth.value = String(settings.sunAzimuth ?? 45);
                     worldSunElevation.value = String(settings.sunElevation ?? 18);
                     worldCloudCoverage.value = String(Math.round((settings.cloudCoverage ?? 0.72) * 100));
+                    worldCloudThickness.value = String(Math.round((settings.cloudThickness ?? 1) * 100));
+                    worldCartoonStyle.checked = settings.cartoonStyle ?? true;
                     updateAtmosphereControlLabels();
                     applySkyAppearance({
                         skyColor: worldSkyColor.value,
                         sunAzimuth: worldSunAzimuth.value,
                         sunElevation: worldSunElevation.value,
                         cloudCoverage: Number(worldCloudCoverage.value) / 100,
+                        cloudThickness: Number(worldCloudThickness.value) / 100,
+                        cartoonStyle: worldCartoonStyle.checked,
                     });
                     worldEveryoneEdit.checked = Boolean(settings.everyoneCanEdit);
                     worldFriendsEdit.checked = Boolean(settings.friendsCanEdit);
-                    for (const element of [worldNameInput, worldSkyColor, worldSunAzimuth, worldSunElevation, worldCloudCoverage, worldEveryoneEdit, worldFriendsEdit]) {
+                    for (const element of [worldNameInput, worldSkyColor, worldSunAzimuth, worldSunElevation, worldCloudCoverage, worldCloudThickness, worldCartoonStyle, worldEveryoneEdit, worldFriendsEdit]) {
                         element.disabled = !worldSettingsCanEdit;
                     }
                     worldSettingsSave.hidden = !worldSettingsCanEdit;
@@ -3935,6 +4074,8 @@
                         sunAzimuth: currentWorldInfo.sunAzimuth ?? 45,
                         sunElevation: currentWorldInfo.sunElevation ?? 18,
                         cloudCoverage: currentWorldInfo.cloudCoverage ?? 0.72,
+                        cloudThickness: currentWorldInfo.cloudThickness ?? 1,
+                        cartoonStyle: currentWorldInfo.cartoonStyle ?? true,
                     });
                 }
             }
@@ -3943,6 +4084,7 @@
                 worldSunAzimuthValue.textContent = `${worldSunAzimuth.value}°`;
                 worldSunElevationValue.textContent = `${worldSunElevation.value}°`;
                 worldCloudCoverageValue.textContent = `${worldCloudCoverage.value}%`;
+                worldCloudThicknessValue.textContent = `${worldCloudThickness.value}%`;
             }
 
             function previewAtmosphereSettings() {
@@ -3952,9 +4094,12 @@
                     sunAzimuth: worldSunAzimuth.value,
                     sunElevation: worldSunElevation.value,
                     cloudCoverage: Number(worldCloudCoverage.value) / 100,
+                    cloudThickness: Number(worldCloudThickness.value) / 100,
+                    cartoonStyle: worldCartoonStyle.checked,
                 });
             }
-            for (const control of [worldSkyColor, worldSunAzimuth, worldSunElevation, worldCloudCoverage]) {
+            worldCartoonStyle.addEventListener('change', previewAtmosphereSettings);
+            for (const control of [worldSkyColor, worldSunAzimuth, worldSunElevation, worldCloudCoverage, worldCloudThickness]) {
                 control.addEventListener('input', previewAtmosphereSettings);
             }
 
@@ -3993,6 +4138,8 @@
                             sunAzimuth: Number(worldSunAzimuth.value),
                             sunElevation: Number(worldSunElevation.value),
                             cloudCoverage: Number(worldCloudCoverage.value) / 100,
+                            cloudThickness: Number(worldCloudThickness.value) / 100,
+                            cartoonStyle: worldCartoonStyle.checked,
                             everyoneCanEdit: worldEveryoneEdit.checked,
                             friendsCanEdit: worldFriendsEdit.checked,
                             editorIds: worldSettingEditorIds,

@@ -193,7 +193,7 @@ vec3 evalPhysicalSky(vec3 rd, vec3 sunDir, out vec3 sunDiskOut) {
   // Below-horizon valley continuation
   if (rd.y < 0.0) {
     vec3 valleyMist = mix(horizon * 0.45, vec3(0.03, 0.045, 0.085), clamp(-rd.y * 5.0, 0.0, 1.0));
-    sky = mix(sky, valleyMist, smoothstep(0.0, -0.05, rd.y));
+    sky = mix(sky, valleyMist, 1.0 - smoothstep(-0.05, 0.0, rd.y));
   }
   return sky;
 }

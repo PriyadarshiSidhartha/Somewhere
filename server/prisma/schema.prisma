@@ -114,6 +114,8 @@ model World {
   sunAzimuth       Float    @default(45)
   sunElevation     Float    @default(18)
   cloudCoverage    Float    @default(0.72)
+  cloudThickness   Float    @default(1.0)
+  cartoonStyle     Boolean  @default(true)
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 }
