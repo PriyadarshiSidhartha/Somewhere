@@ -2062,6 +2062,19 @@
                     });
                     this.normalTarget.depthTexture = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
                     this.normalTarget.depthTexture.format = THREE.DepthFormat;
+                    // Keep a separate depth image for dust. The contour/cloud
+                    // depth deliberately omits the local player when the
+                    // camera is inside its mesh, while dust must still be
+                    // occluded by the player's actual surfaces.
+                    this.dustOcclusionTarget = new THREE.WebGLRenderTarget(1, 1, {
+                        minFilter: THREE.NearestFilter,
+                        magFilter: THREE.NearestFilter,
+                        format: THREE.RGBAFormat,
+                        type: THREE.UnsignedByteType,
+                    });
+                    this.dustOcclusionTarget.depthTexture = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
+                    this.dustOcclusionTarget.depthTexture.format = THREE.DepthFormat;
+                    this.dustDepthMaterial = new THREE.MeshDepthMaterial({ side: THREE.DoubleSide });
                     this.normalMaterial = new THREE.ShaderMaterial({
                         side: THREE.DoubleSide,
                         vertexShader: `
@@ -2151,6 +2164,7 @@
 
                 setSize(width, height) {
                     this.normalTarget.setSize(width, height);
+                    this.dustOcclusionTarget.setSize(width, height);
                     this.contourMaterial.uniforms.uResolution.value.set(width, height);
                 }
 
@@ -2201,6 +2215,44 @@
                         for (const object of hiddenContourHelpers) object.visible = true;
                     }
 
+                    this.dustOcclusionDepthTexture = this.normalTarget.depthTexture;
+                    if (hideLocalPlayerFromDepth) {
+                        // The cloud depth pass omits the local player while
+                        // the camera is inside it. Capture an alternate depth
+                        // image for dust with double-sided geometry in that case.
+                        const dustHiddenHelpers = [];
+                        this.scene.traverse((object) => {
+                            const materials = Array.isArray(object.material) ? object.material : [object.material];
+                            const hasOnlyNonSolidMaterials = materials.length > 0 && materials.every((material) =>
+                                material && (material.visible === false || material.colorWrite === false ||
+                                    material.opacity <= 0.02 || (material.transparent && material.opacity < 0.98))
+                            );
+                            if (object.visible && (object.isSprite || hasOnlyNonSolidMaterials || object.userData.excludeFromContours)) {
+                                dustHiddenHelpers.push(object);
+                                object.visible = false;
+                            }
+                        });
+                        const depthPreviousOverride = this.scene.overrideMaterial;
+                        const depthPreviousBackground = this.scene.background;
+                        const depthPreviousTarget = renderingRenderer.getRenderTarget();
+                        const depthPreviousAutoClear = renderingRenderer.autoClear;
+                        try {
+                            this.scene.overrideMaterial = this.dustDepthMaterial;
+                            this.scene.background = null;
+                            renderingRenderer.autoClear = false;
+                            renderingRenderer.setRenderTarget(this.dustOcclusionTarget);
+                            renderingRenderer.clear(true, true, true);
+                            renderingRenderer.render(this.scene, this.camera);
+                            this.dustOcclusionDepthTexture = this.dustOcclusionTarget.depthTexture;
+                        } finally {
+                            this.scene.overrideMaterial = depthPreviousOverride;
+                            this.scene.background = depthPreviousBackground;
+                            renderingRenderer.autoClear = depthPreviousAutoClear;
+                            renderingRenderer.setRenderTarget(depthPreviousTarget);
+                            for (const object of dustHiddenHelpers) object.visible = true;
+                        }
+                    }
+
                     this.contourMaterial.uniforms.tDiffuse.value = readBuffer.texture;
                     this.contourMaterial.uniforms.uNormalThreshold.value.fromArray(CONTOUR_SETTINGS.normalThreshold);
                     this.contourMaterial.uniforms.uDepthThreshold.value.fromArray(CONTOUR_SETTINGS.depthThreshold);
@@ -2213,6 +2265,8 @@
 
                 dispose() {
                     this.normalTarget.dispose();
+                    this.dustOcclusionTarget.dispose();
+                    this.dustDepthMaterial.dispose();
                     this.normalMaterial.dispose();
                     this.contourMaterial.dispose();
                     this.fsQuad.dispose();
@@ -2684,14 +2738,15 @@
                 window.innerHeight * renderer.getPixelRatio()
             ));
             class ForegroundOverlayPass extends Pass {
-                constructor(targetScene, targetCamera, sceneDepthTexture) {
+                constructor(targetScene, targetCamera, sceneDepthPass) {
                     super();
                     this.scene = targetScene;
                     this.camera = targetCamera;
+                    this.sceneDepthPass = sceneDepthPass;
                     this.needsSwap = true;
                     this.depthRestoreMaterial = new THREE.ShaderMaterial({
                         glslVersion: THREE.GLSL3,
-                        uniforms: { tSceneDepth: { value: sceneDepthTexture } },
+                        uniforms: { tSceneDepth: { value: sceneDepthPass.dustOcclusionDepthTexture } },
                         vertexShader: `
                             in vec3 position;
                             in vec2 uv;
@@ -2731,6 +2786,8 @@
                 render(renderingRenderer, writeBuffer, readBuffer) {
                     const previousAutoClear = renderingRenderer.autoClear;
                     try {
+                        this.depthRestoreMaterial.uniforms.tSceneDepth.value =
+                            this.sceneDepthPass.dustOcclusionDepthTexture;
                         renderingRenderer.autoClear = false;
                         renderingRenderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
                         this.copyMaterial.uniforms.tDiffuse.value = readBuffer.texture;
@@ -2766,7 +2823,7 @@
                 }
             }
             composer.addPass(new ForegroundOverlayPass(
-                foregroundOverlayScene, camera, sceneContourPass.normalTarget.depthTexture
+                foregroundOverlayScene, camera, sceneContourPass
             ));
             // Restore the renderer's output color-space and tone-mapping
             // transforms after the post-processing passes.
@@ -2780,7 +2837,7 @@
             const skyFill = new THREE.HemisphereLight(0xa8cfff, 0x95657f, 0.38);
             scene.add(skyFill);
 
-            const sun = new THREE.DirectionalLight(0xffffff, 1.0);
+            const sun = new THREE.DirectionalLight(0xffffff, 1.2);
             sun.castShadow = true;
             const SHADOW_SETTINGS = window.SHADOW_SETTINGS = {
                 fullStrengthRadius: 8, // Full-strength shadow area is 16x16 world units.
@@ -2865,7 +2922,7 @@
                 const airMass = 1 / (Math.sin(THREE.MathUtils.degToRad(sunAltitude))
                     + 0.50572 * Math.pow(sunAltitude + 6.07995, -1.6364));
                 const directTransmission = Math.exp(-0.075 * Math.max(airMass - 1, 0));
-                sun.intensity = 0.9 * directTransmission * sunAboveHorizon;
+                sun.intensity = 1.2 * directTransmission * sunAboveHorizon;
                 // The moon follows the true opposite solar direction, so it rises
                 // from below the horizon as the sun descends instead of pivoting up.
                 // Fade it in by elevation, not sun intensity: atmospheric dimming
@@ -3333,7 +3390,7 @@
             function loadCustomObjectModel(definition) {
                 const assetUrl = definition.visual.assetUrl;
                 if (!customObjectModels.has(assetUrl)) {
-                    const modelPromise = customObjectLoader.loadAsync(assetUrl).then((gltf) => gltf.scene);
+                    const modelPromise = customObjectLoader.loadAsync(assetUrl);
                     customObjectModels.set(assetUrl, modelPromise);
                     modelPromise.catch(() => {
                         if (customObjectModels.get(assetUrl) === modelPromise) customObjectModels.delete(assetUrl);
@@ -3345,17 +3402,21 @@
             function attachCustomObjectModel(group, definition, ghost = false) {
                 const loadToken = Symbol(definition.id);
                 group.userData.customAssetLoadToken = loadToken;
-                loadCustomObjectModel(definition).then((sourceModel) => {
+                loadCustomObjectModel(definition).then((gltf) => {
                     if (group.userData.customAssetLoadToken !== loadToken || !group.parent) return;
-                    const model = sourceModel.clone(true);
+                    const model = gltf.scene.clone(true);
                     model.scale.multiplyScalar(definition.visual.modelScale ?? 1);
                     model.updateMatrixWorld(true);
                     const modelBounds = new THREE.Box3().setFromObject(model);
                     if (!modelBounds.isEmpty()) {
-                        const modelCenter = modelBounds.getCenter(new THREE.Vector3());
-                        model.position.x -= modelCenter.x;
+                        const modelCenter = definition.visual.centerModel === false
+                            ? new THREE.Vector3(0, modelBounds.min.y, 0)
+                            : modelBounds.getCenter(new THREE.Vector3());
+                        if (definition.visual.centerModel !== false) {
+                            model.position.x -= modelCenter.x;
+                            model.position.z -= modelCenter.z;
+                        }
                         model.position.y -= modelBounds.min.y;
-                        model.position.z -= modelCenter.z;
                     }
                     model.traverse((node) => {
                         if (!node.isMesh) return;
@@ -3407,6 +3468,29 @@
                         });
                     }
                     group.add(model);
+                    if (gltf.animations?.length) {
+                        const mixer = new THREE.AnimationMixer(model);
+                        const openClip = gltf.animations.find((clip) => clip.name.toLowerCase().includes('open'));
+                        if (openClip) {
+                            const closedPoseAction = mixer.clipAction(openClip);
+                            closedPoseAction.play();
+                            mixer.update(0);
+                            closedPoseAction.paused = true;
+                            if (ghost) {
+                                group.userData.previewPoseMixer = mixer;
+                            } else {
+                                group.userData.animationMixer = mixer;
+                                group.userData.animationClips = gltf.animations;
+                                group.userData.animationActions = new Map(
+                                    gltf.animations.map((clip) => [clip, mixer.clipAction(clip)])
+                                );
+                                group.userData.doorIsOpen = false;
+                                if (objectsById.get(group.userData.objectId)?.doorOpen) {
+                                    playDoorAnimation(objectsById.get(group.userData.objectId), true);
+                                }
+                            }
+                        }
+                    }
                 }).catch((error) => {
                     console.error(`[Custom object] Could not load ${definition.name}:`, error);
                 });
@@ -3467,7 +3551,7 @@
                 scene.add(group);
                 if (definition.visual.kind === 'gltf') attachCustomObjectModel(group, definition);
                 objectVisualMeshes.set(object.id, group);
-                objectsById.set(object.id, { ...object, rotation });
+                objectsById.set(object.id, { ...object, rotation, doorOpen: Boolean(object.doorOpen) });
                 if (definition.isAnchor && !optimistic) {
                     const rayProxy = new THREE.Mesh(
                         new THREE.BoxGeometry(...definition.visual.size),
@@ -3658,6 +3742,7 @@
                 const definition = objectDefinitions.get(object.type);
                 const group = objectVisualMeshes.get(objectId);
                 if (group) {
+                    group.userData.animationMixer?.stopAllAction();
                     scene.remove(group);
                     group.userData.customAssetLoadToken = null;
                     disposeVisualGroup(group);
@@ -3829,7 +3914,22 @@
                 });
             }
 
-            function makeClientCollider(part, origin, rotation = 0) {
+            function makeClientCollider(part, origin, rotation = 0, object = null) {
+                if (part.shape === 'hingedBox') {
+                    const objectYaw = -rotation * Math.PI / 2;
+                    const yaw = objectYaw + (object?.doorOpen ? part.openAngle : 0);
+                    const [hingeX, hingeY, hingeZ] = rotateHorizontalOffset(part.hinge, rotation);
+                    const [offsetX, offsetY, offsetZ] = part.centerOffset;
+                    const x = origin[0] + hingeX + Math.cos(yaw) * offsetX + Math.sin(yaw) * offsetZ;
+                    const y = origin[1] + hingeY + offsetY;
+                    const z = origin[2] + hingeZ - Math.sin(yaw) * offsetX + Math.cos(yaw) * offsetZ;
+                    const [hx, hy, hz] = part.halfExtents;
+                    const extentX = Math.abs(Math.cos(yaw)) * hx + Math.abs(Math.sin(yaw)) * hz;
+                    const extentZ = Math.abs(Math.sin(yaw)) * hx + Math.abs(Math.cos(yaw)) * hz;
+                    return { shape: 'orientedBox', x, y, z, yaw, halfExtents: part.halfExtents,
+                        minX: x - extentX, maxX: x + extentX, minY: y - hy, maxY: y + hy,
+                        minZ: z - extentZ, maxZ: z + extentZ };
+                }
                 const [xOffset, yOffset, zOffset] = rotateHorizontalOffset(part.center, rotation);
                 const [x, y, z] = [xOffset + origin[0], yOffset + origin[1], zOffset + origin[2]];
                 if (part.shape === 'box') {
@@ -3852,7 +3952,7 @@
                         const def = objectDefinitions.get(object.type);
                         const origin = [object.gridX * GRID_CELL_SIZE, object.gridY * GRID_CELL_SIZE, object.gridZ * GRID_CELL_SIZE];
                         for (const part of def.colliders || []) {
-                            const collider = makeClientCollider(part, origin, object.rotation || 0);
+                            const collider = makeClientCollider(part, origin, object.rotation || 0, object);
                             if (collider && bounds.maxX >= collider.minX && bounds.minX <= collider.maxX && bounds.maxY >= collider.minY && bounds.minY <= collider.maxY && bounds.maxZ >= collider.minZ && bounds.minZ <= collider.maxZ) found.push(collider);
                         }
                     }
@@ -3863,9 +3963,21 @@
             function cameraPositionCollides(x, y, z) {
                 const r = CAMERA_COLLISION_RADIUS;
                 return clientCollisionSource.getColliders({ minX:x-r,maxX:x+r,minY:y-r,maxY:y+r,minZ:z-r,maxZ:z+r })
-                    .some((c) => c.shape === 'box'
-                        ? x+r > c.minX && x-r < c.maxX && y+r > c.minY && y-r < c.maxY && z+r > c.minZ && z-r < c.maxZ
-                        : Math.hypot(x-c.x, z-c.z) < r + c.radius && y+r > c.minY && y-r < c.maxY);
+                    .some((c) => {
+                        if (c.shape === 'orientedBox') {
+                            const dx = x - c.x, dz = z - c.z;
+                            const cos = Math.cos(c.yaw), sin = Math.sin(c.yaw);
+                            const localX = cos * dx - sin * dz, localZ = sin * dx + cos * dz;
+                            const [hx, hy, hz] = c.halfExtents;
+                            const nearestX = Math.max(-hx, Math.min(hx, localX));
+                            const nearestZ = Math.max(-hz, Math.min(hz, localZ));
+                            return Math.hypot(localX - nearestX, localZ - nearestZ) < r &&
+                                y + r > c.minY && y - r < c.maxY;
+                        }
+                        return c.shape === 'box'
+                            ? x+r > c.minX && x-r < c.maxX && y+r > c.minY && y-r < c.maxY && z+r > c.minZ && z-r < c.maxZ
+                            : Math.hypot(x-c.x, z-c.z) < r + c.radius && y+r > c.minY && y-r < c.maxY;
+                    });
             }
 
             // ================================================================
@@ -5220,6 +5332,12 @@
                 deleteObject(objectId);
                 if (localRequestId) flushPlacementsAfterRemoval(localRequestId);
             });
+            socket.on('object:door-state', ({ objectId, isOpen }) => {
+                const object = objectsById.get(objectId);
+                if (!object || object.type !== 'door') return;
+                object.doorOpen = Boolean(isOpen);
+                playDoorAnimation(object, object.doorOpen);
+            });
 
             // --- Rejected actions ---
             socket.on('request_rejected', (data) => {
@@ -5493,6 +5611,15 @@
                     document.activeElement.tagName === 'TEXTAREA'
                 );
                 if (isTyping) {
+                    return;
+                }
+
+                if (e.code === 'KeyE' && !buildMode) {
+                    e.preventDefault();
+                    if (!e.repeat && pointerLocked) {
+                        const targetObject = getTargetAnimatedObject();
+                        if (targetObject) socket.emit('object:door-toggle', { objectId: targetObject.id });
+                    }
                     return;
                 }
 
@@ -6502,6 +6629,52 @@
                 return null;
             }
 
+            function getTargetAnimatedObject() {
+                raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+                const targets = [...objectVisualMeshes.values()].filter(Boolean);
+                for (const hit of raycaster.intersectObjects(targets, true)) {
+                    if (hit.point.distanceTo(new THREE.Vector3(localPos.x, localPos.y, localPos.z)) > 7) continue;
+                    let node = hit.object;
+                    while (node && !node.userData.objectId) node = node.parent;
+                    if (!node?.userData.objectId) continue;
+                    const object = objectsById.get(node.userData.objectId);
+                    return object?.type === 'door' ? object : null;
+                }
+                return null;
+            }
+
+            function playDoorAnimation(object) {
+                const group = object && objectVisualMeshes.get(object.id);
+                if (!group) return;
+                const clips = group?.userData.animationClips;
+                const actions = group?.userData.animationActions;
+                const mixer = group?.userData.animationMixer;
+                if (!clips?.length || !actions || !mixer) return;
+
+                for (const existingAction of actions.values()) existingAction.stop();
+                const isOpening = Boolean(object.doorOpen);
+                const findClip = (word) => clips.find((clip) => clip.name.toLowerCase().includes(word));
+                const openClip = findClip('open') ?? clips[0];
+                const closeClip = findClip('close');
+                const clip = isOpening ? openClip : (closeClip ?? openClip);
+                const action = actions.get(clip);
+                if (!action) return;
+
+                action.stop();
+                action.reset();
+                action.enabled = true;
+                action.clampWhenFinished = true;
+                action.setLoop(THREE.LoopOnce, 1);
+                if (!isOpening && !closeClip) {
+                    action.time = clip.duration;
+                    action.timeScale = -1;
+                } else {
+                    action.timeScale = 1;
+                }
+                action.play();
+                group.userData.doorIsOpen = isOpening;
+            }
+
             function getPlacementValidation(surface, cell = surface?.cell) {
                 if (!surface || !cell || !canBuild) return { valid: false, reason: 'permission', overlapIds: new Set() };
                 const definition = objectDefinitions.get(selectedObjectId);
@@ -6893,6 +7066,9 @@
 
                 const dt = clock.getDelta();
                 updateDustEffects(dt);
+                for (const group of objectVisualMeshes.values()) {
+                    group.userData.animationMixer?.update(dt);
+                }
 
                 // --- CLIENT-SIDE PHYSICS PREDICTION ---
                 // Run the same physics step locally so movement feels instant.

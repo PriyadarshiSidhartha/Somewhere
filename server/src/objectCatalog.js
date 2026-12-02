@@ -196,7 +196,7 @@ function loadCustomObjects() {
     return manifest.objects.map((entry, index) => {
         const label = `Custom object #${index + 1}`;
         if (!entry || typeof entry !== 'object') throw new Error(`${label} must be an object.`);
-        const { id, name, category = 'custom', asset, size, image } = entry;
+        const { id, name, category = 'custom', asset, size, image, centerModel, colliders: customColliders } = entry;
         if (typeof id !== 'string' || !/^[a-z][a-z0-9_-]{1,47}$/.test(id)) {
             throw new Error(`${label} has an invalid id. Use 2–48 lowercase letters, numbers, _ or -.`);
         }
@@ -242,6 +242,26 @@ function loadCustomObjects() {
             ? entry.hex
             : '#b8a184';
         const center = [offset[0], offset[1] + worldSize[1] / 2, offset[2]];
+        const colliders = Array.isArray(customColliders) && customColliders.length
+            ? customColliders
+            : [{ shape: 'box', center, halfExtents: worldSize.map((value) => value / 2) }];
+        for (const [colliderIndex, collider] of colliders.entries()) {
+            if (!collider || !['box', 'sphere', 'cylinder', 'hingedBox'].includes(collider.shape)) {
+                throw new Error(`${label} collider #${colliderIndex + 1} has an unsupported shape.`);
+            }
+            if (collider.shape === 'hingedBox') {
+                if (![collider.hinge, collider.centerOffset, collider.halfExtents].every((value) =>
+                    Array.isArray(value) && value.length === 3 && value.every(Number.isFinite)) ||
+                    !Number.isFinite(collider.openAngle)) {
+                    throw new Error(`${label} hingedBox collider #${colliderIndex + 1} has invalid dimensions or angle.`);
+                }
+            } else if (!Array.isArray(collider.center) || collider.center.length !== 3 ||
+                !collider.center.every(Number.isFinite) ||
+                (collider.shape !== 'cylinder' && (!Array.isArray(collider.halfExtents) ||
+                    collider.halfExtents.length !== 3 || !collider.halfExtents.every(Number.isFinite)))) {
+                throw new Error(`${label} collider #${colliderIndex + 1} has invalid dimensions.`);
+            }
+        }
         customIds.add(id);
         return {
             id,
@@ -257,14 +277,11 @@ function loadCustomObjects() {
                 assetUrl: `/custom-objects/${encodeURIComponent(asset)}`,
                 size: worldSize,
                 modelScale: GRID_CELL_SIZE,
+                centerModel: centerModel !== false,
                 offset,
             },
             occupiedCells: voxelizeBox(center, worldSize),
-            colliders: [{
-                shape: 'box',
-                center,
-                halfExtents: worldSize.map((value) => value / 2),
-            }],
+            colliders,
         };
     });
 }

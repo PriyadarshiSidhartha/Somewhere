@@ -24,7 +24,7 @@ function worldKey(worldId, x, y, z) {
 }
 
 function makeWorldState() {
-    return { objects: new Map(), occupied: new Map() };
+    return { objects: new Map(), occupied: new Map(), doorOpen: new Map() };
 }
 
 function getState(worldId) {
@@ -60,6 +60,7 @@ async function loadWorld(worldId) {
     const state = getState(id);
     state.objects.clear();
     state.occupied.clear();
+    state.doorOpen.clear();
 
     const rows = await prisma.worldObject.findMany({ where: { worldId: id } });
     for (const row of rows) {
@@ -142,8 +143,10 @@ async function ensureWorldAnchor(worldRecord) {
 }
 
 function getAllObjects(worldId) {
-    return [...getState(worldId).objects.values()].map(({ id, type, gridX, gridY, gridZ, rotation = 0 }) => ({
+    const state = getState(worldId);
+    return [...state.objects.values()].map(({ id, type, gridX, gridY, gridZ, rotation = 0 }) => ({
         id, type, gridX, gridY, gridZ, rotation,
+        ...(type === 'door' ? { doorOpen: Boolean(state.doorOpen.get(id)) } : {}),
     }));
 }
 
@@ -207,7 +210,17 @@ async function removeObject(worldId, objectId) {
         state.occupied.delete(cellKey(x, y, z));
     }
     state.objects.delete(object.id);
+    state.doorOpen.delete(object.id);
     return object;
+}
+
+function toggleDoor(worldId, objectId) {
+    const state = worlds.get(String(worldId || ''));
+    const object = state?.objects.get(String(objectId || ''));
+    if (!object || object.type !== 'door') return null;
+    const isOpen = !state.doorOpen.get(object.id);
+    state.doorOpen.set(object.id, isOpen);
+    return isOpen;
 }
 
 function getCollisionSource(worldId) {
@@ -221,6 +234,29 @@ function getCollisionSource(worldId) {
                 const definition = objectCatalog.getObject(object.type);
                 const origin = [object.gridX * CELL_SIZE, object.gridY * CELL_SIZE, object.gridZ * CELL_SIZE];
                 for (const part of definition.colliders) {
+                    if (part.shape === 'hingedBox') {
+                        const objectRotation = objectCatalog.normalizeRotation(object.rotation ?? 0) ?? 0;
+                        const objectYaw = -objectRotation * Math.PI / 2;
+                        const doorYaw = state.doorOpen.get(object.id) ? part.openAngle : 0;
+                        const yaw = objectYaw + doorYaw;
+                        const [hingeX, hingeY, hingeZ] = objectCatalog.rotateHorizontalOffset(part.hinge, objectRotation);
+                        const [offsetX, offsetY, offsetZ] = part.centerOffset;
+                        const x = origin[0] + hingeX + Math.cos(yaw) * offsetX + Math.sin(yaw) * offsetZ;
+                        const y = origin[1] + hingeY + offsetY;
+                        const z = origin[2] + hingeZ - Math.sin(yaw) * offsetX + Math.cos(yaw) * offsetZ;
+                        const [hx, hy, hz] = part.halfExtents;
+                        const extentX = Math.abs(Math.cos(yaw)) * hx + Math.abs(Math.sin(yaw)) * hz;
+                        const extentZ = Math.abs(Math.sin(yaw)) * hx + Math.abs(Math.cos(yaw)) * hz;
+                        const collider = {
+                            shape: 'orientedBox', x, y, z, yaw, halfExtents: part.halfExtents,
+                            minX: x - extentX, maxX: x + extentX, minY: y - hy, maxY: y + hy,
+                            minZ: z - extentZ, maxZ: z + extentZ,
+                        };
+                        if (bounds.maxX >= collider.minX && bounds.minX <= collider.maxX &&
+                            bounds.maxY >= collider.minY && bounds.minY <= collider.maxY &&
+                            bounds.maxZ >= collider.minZ && bounds.minZ <= collider.maxZ) colliders.push(collider);
+                        continue;
+                    }
                     const [offsetX, offsetY, offsetZ] = objectCatalog.rotateHorizontalOffset(part.center, object.rotation ?? 0);
                     const [x, y, z] = [offsetX + origin[0], offsetY + origin[1], offsetZ + origin[2]];
                     let collider;
@@ -264,5 +300,6 @@ module.exports = {
     getObject,
     placeObject,
     removeObject,
+    toggleDoor,
     getCollisionSource,
 };

@@ -293,9 +293,30 @@ function capsuleVsCylinder(cx, cy, cz, config, cylinder) {
     };
 }
 
+function capsuleVsOrientedBox(cx, cy, cz, config, box) {
+    const dx = cx - box.x;
+    const dz = cz - box.z;
+    const cos = Math.cos(box.yaw);
+    const sin = Math.sin(box.yaw);
+    const localX = cos * dx - sin * dz;
+    const localZ = sin * dx + cos * dz;
+    const [hx, hy, hz] = box.halfExtents;
+    const hit = capsuleVsAABB(localX, cy, localZ, config, {
+        minX: -hx, maxX: hx, minY: box.y - hy, maxY: box.y + hy,
+        minZ: -hz, maxZ: hz,
+    });
+    if (!hit) return null;
+    return {
+        ...hit,
+        nx: cos * hit.nx + sin * hit.nz,
+        nz: -sin * hit.nx + cos * hit.nz,
+    };
+}
+
 function capsuleVsCollider(cx, cy, cz, config, collider) {
     if (collider.shape === 'sphere') return capsuleVsSphere(cx, cy, cz, config, collider);
     if (collider.shape === 'cylinder') return capsuleVsCylinder(cx, cy, cz, config, collider);
+    if (collider.shape === 'orientedBox') return capsuleVsOrientedBox(cx, cy, cz, config, collider);
     return capsuleVsAABB(cx, cy, cz, config, collider);
 }
 

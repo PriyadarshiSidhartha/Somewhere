@@ -1100,6 +1100,17 @@ io.on("connection", async (socket) => {
         }
     });
 
+    socket.on("object:door-toggle", (data) => {
+        const p = players.get(socket.id);
+        const objectId = typeof data?.objectId === 'string' ? data.objectId : '';
+        if (!p || !objectId) return;
+        const currentWorld = worldsById.get(p.worldId);
+        if (!currentWorld) return;
+        const isOpen = objectWorld.toggleDoor(currentWorld.id, objectId);
+        if (isOpen === null) return;
+        io.to(worldRoom(currentWorld.id)).emit('object:door-state', { objectId, isOpen });
+    });
+
     // --------------------------------------------------
     // CHAT
     // --------------------------------------------------

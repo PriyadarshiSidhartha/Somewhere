@@ -4,9 +4,22 @@
       "id": "door",
       "name": "Door",
       "category": "building",
-      "asset": "door.glb",
+      "asset": "doorBlue.glb",
+      "centerModel": false,
       "size": [3, 6, 1],
-      "hex": "#4f7ba5"
+      "hex": "#4f7ba5",
+      "colliders": [
+        { "shape": "box", "center": [-0.713, 1.212, 0], "halfExtents": [0.037, 1.462, 0.125] },
+        { "shape": "box", "center": [0.713, 1.212, 0], "halfExtents": [0.037, 1.462, 0.125] },
+        { "shape": "box", "center": [0, 2.712, 0], "halfExtents": [0.75, 0.038, 0.125] },
+        {
+          "shape": "hingedBox",
+          "hinge": [-0.675868, 1.211998, 0],
+          "centerOffset": [0.675868, 0, 0],
+          "halfExtents": [0.675868, 1.461998, 0.049844],
+          "openAngle": -1.48353
+        }
+      ]
     }
   ]
 }
