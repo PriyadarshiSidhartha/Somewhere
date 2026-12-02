@@ -161,7 +161,6 @@ function mountAuthRoutes(app) {
                         z: req.user.posZ,
                     },
                     recentBlocks: req.user.recentBlocks || [],
-                    recentObjects: req.user.recentObjects || [],
                 },
             });
         } else {

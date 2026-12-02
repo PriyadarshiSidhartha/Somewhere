@@ -33,7 +33,6 @@ model User {
   showWorldToFriends Boolean? @default(false) // Privacy setting: default OFF
   lastActive         DateTime? @default(now())
   recentBlocks       String[] @default([])
-  recentObjects      String[] @default([])
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 }

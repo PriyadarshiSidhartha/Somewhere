@@ -939,6 +939,8 @@
         }
 
         .build-mode #block-panel {
+            align-self: flex-start;
+            width: min(440px, calc(100vw - 32px));
             max-height: calc(100vh - 48px);
             padding-top: 8px;
             padding-bottom: 8px;
@@ -946,6 +948,10 @@
             visibility: visible;
             transform: translateY(0);
             transition-delay: 0s;
+        }
+
+        .build-mode #block-panel.single-column {
+            width: min(240px, calc(100vw - 32px));
         }
 
         #block-search-bar {
@@ -986,16 +992,29 @@
         }
 
         #block-slots {
-            display: flex;
-            flex-direction: column;
-            gap: 3px;
+            display: grid;
+            grid-template-columns: minmax(0, 1fr);
+            grid-template-rows: repeat(5, minmax(54px, auto));
+            grid-auto-flow: row;
+            gap: 5px;
+            overflow-y: auto;
+            overscroll-behavior: contain;
+        }
+
+        #block-slots.two-column {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            grid-template-rows: repeat(5, minmax(54px, auto));
+            grid-auto-flow: column;
         }
 
         .block-slot {
+            position: relative;
             display: flex;
             align-items: center;
             gap: 8px;
-            padding: 4px 6px;
+            min-width: 0;
+            min-height: 60px;
+            padding: 0 7px 0 27px;
             border-radius: 6px;
             border: 1px solid transparent;
             cursor: pointer;
@@ -1008,7 +1027,8 @@
             background: rgba(255, 255, 255, 0.08);
         }
 
-        .block-slot.active {
+        .block-slot.active,
+        .block-slot.active:hover:not(.empty) {
             background: rgba(255, 255, 255, 0.15);
             border-color: rgba(255, 255, 255, 0.5);
             color: #fff;
@@ -1018,36 +1038,84 @@
 
         .block-slot.empty {
             cursor: default;
-            opacity: 0.35;
-            border: 1px dashed rgba(255, 255, 255, 0.15);
+            opacity: 0;
+            border-color: transparent;
         }
 
         .slot-key {
+            position: absolute;
+            top: 4px;
+            left: 7px;
             display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            width: 18px;
-            height: 18px;
-            background: rgba(255, 255, 255, 0.1);
-            border-radius: 4px;
-            font-size: 0.65rem;
-            font-weight: 700;
+            font-size: 0.72rem;
+            font-weight: 800;
             color: #bbb;
             flex-shrink: 0;
         }
 
         .block-slot.active .slot-key {
-            background: #ffffff;
+            top: 0;
+            left: 0;
+            align-items: flex-start;
+            width: 36px;
+            height: 100%;
+            padding: 4px 0 0 7px;
+            background: #fff;
+            border-radius: 5px 0 0 5px;
             color: #111116;
         }
 
         .slot-swatch {
-            width: 18px;
-            height: 18px;
-            border-radius: 4px;
-            border: 1px solid rgba(0, 0, 0, 0.3);
-            box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.3), 0 1px 2px rgba(0, 0, 0, 0.4);
+            position: relative;
+            z-index: 1;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 54px;
+            height: auto;
+            align-self: stretch;
+            margin-left: -5px;
+            overflow: hidden;
+            border-radius: 6px;
+            border: 1px solid rgba(255, 255, 255, 0.18);
+            box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.2), 0 1px 2px rgba(0, 0, 0, 0.4);
             flex-shrink: 0;
+        }
+
+        .slot-swatch img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+
+        .slot-set-swatch {
+            overflow: visible;
+            border-color: transparent;
+            background: transparent;
+            box-shadow: none;
+        }
+
+        .slot-folder-icon {
+            display: block;
+            width: 54px;
+            height: auto;
+            aspect-ratio: 38 / 34;
+            background: #aab5c1;
+            clip-path: polygon(0 18%, 36% 18%, 47% 30%, 100% 30%, 100% 100%, 0 100%);
+            filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.45));
+        }
+
+        .slot-set-heart {
+            color: #fff;
+            font-size: 1.55rem;
+            line-height: 1;
+            text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+        }
+
+        .slot-picture-fallback {
+            font-size: 1.45rem;
+            line-height: 1;
+            filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
         }
 
         .slot-name {
@@ -1055,6 +1123,95 @@
             overflow: hidden;
             text-overflow: ellipsis;
             flex-grow: 1;
+        }
+
+        .slot-favourite {
+            flex: 0 0 28px;
+            width: 28px;
+            height: 32px;
+            padding: 0;
+            border: 0;
+            border-radius: 5px;
+            color: #fff;
+            background: transparent;
+            font-size: 1.15rem;
+            text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+            cursor: pointer;
+        }
+
+        .slot-favourite:hover,
+        .slot-favourite.is-favourite {
+            color: #fff;
+            background: transparent;
+        }
+
+        .build-set-header {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            min-height: 34px;
+            color: #fff;
+            font-size: 0.8rem;
+            font-weight: 700;
+        }
+
+        .build-set-header[hidden] {
+            display: none;
+        }
+
+        .build-set-back {
+            width: 24px;
+            height: 28px;
+            padding: 0;
+            border: 0;
+            border-radius: 0;
+            color: #fff;
+            background: transparent;
+            font: inherit;
+            font-size: 1.35rem;
+            font-weight: 400;
+            line-height: 1;
+            cursor: pointer;
+        }
+
+        .build-set-icon {
+            font-size: 1.1rem;
+        }
+
+        .build-set-count {
+            margin-left: auto;
+            color: #9ca3af;
+            font-size: 0.68rem;
+            font-weight: 500;
+        }
+
+        .block-slot.drag-over {
+            border-color: rgba(255, 255, 255, 0.8);
+            background: rgba(255, 255, 255, 0.16);
+        }
+
+        .block-slot.empty.drag-over {
+            opacity: 1;
+            border: 1px dashed rgba(255, 255, 255, 0.65);
+        }
+
+        @media (max-width: 480px) {
+            .build-mode #block-panel {
+                width: calc(100vw - 24px);
+            }
+            #block-slots {
+                grid-template-columns: minmax(0, 1fr);
+                grid-template-rows: repeat(5, minmax(54px, auto));
+                grid-auto-flow: row;
+            }
+            #block-slots.two-column {
+                grid-template-columns: minmax(0, 1fr);
+                grid-template-rows: repeat(5, minmax(54px, auto));
+                grid-auto-flow: row;
+            }
+            .build-mode #block-panel.single-column {
+                width: min(240px, calc(100vw - 24px));
+            }
         }
 
         /* Chat Mode Bottom Soft White Vertical Gradient Overlay */
@@ -1300,10 +1457,11 @@
             <!-- Bottom Object Selection Panel -->
             <div id="block-panel" class="left-panel">
                 <div id="block-search-bar">
-                    <input type="text" id="block-search-input" placeholder="Search objects... [Tab]" autocomplete="off"
+                    <input type="text" id="block-search-input" placeholder="Search objects and sets" autocomplete="off"
                         spellcheck="false" maxlength="30">
                     <span id="block-search-badge">Tab</span>
                 </div>
+                <div id="block-set-header" class="build-set-header" hidden></div>
                 <div id="block-slots">
                     <!-- 10 dynamic slots rendered by JS -->
                 </div>
@@ -1635,13 +1793,12 @@
                 meData = await meRes.json().catch(() => ({ loggedIn: false }));
             }
 
-            let objectsData = { objects: [], defaultRecent: [] };
+            let objectsData = { objects: [] };
             if (objectsRes.ok) {
-                objectsData = await objectsRes.json().catch(() => ({ objects: [], defaultRecent: [] }));
+                objectsData = await objectsRes.json().catch(() => ({ objects: [] }));
             }
 
             const blockCatalog = objectsData.objects || [];
-            const defaultRecent = objectsData.defaultRecent || [];
 
             if (!meData.loggedIn) {
                 // Case A: User is NOT authenticated
@@ -1661,7 +1818,7 @@
                 if (hudName) hudName.textContent = currentUser.displayName;
 
                 // Wait until game session, world, and player are fully ready
-                await startGame(currentUser, blockCatalog, defaultRecent);
+                await startGame(currentUser, blockCatalog);
 
                 // Reveal the game world cleanly
                 await ScreenTransition.fadeFromBlack(500);
@@ -1680,7 +1837,7 @@
         // STEP 2: THE GAME
         // ================================================================
 
-        function startGame(user, blockCatalog, defaultRecent) {
+        function startGame(user, blockCatalog) {
             return new Promise((resolveGameReady) => {
                 let isGameReady = false;
                 let receivedWelcome = false;
@@ -1876,7 +2033,7 @@
             skyDome.renderOrder = -100;
             scene.add(skyDome);
 
-            const camera = new THREE.PerspectiveCamera(CAMERA_FOV, window.innerWidth / window.innerHeight, 0.1, 100);
+            const camera = new THREE.PerspectiveCamera(CAMERA_FOV, window.innerWidth / window.innerHeight, 0.01, 100);
             skyUniforms.uInverseProjectionMatrix.value.copy(camera.projectionMatrixInverse);
             const composer = new EffectComposer(renderer);
             composer.setPixelRatio(renderer.getPixelRatio());
@@ -1889,6 +2046,7 @@
                 width: 1.25,
             };
             let cartoonStyleEnabled = true;
+            let localPlayerMesh = null;
 
             class SceneContourPass extends Pass {
                 constructor(targetScene, targetCamera) {
@@ -2002,6 +2160,13 @@
                     const previousClearColor = renderingRenderer.getClearColor(new THREE.Color()).clone();
                     const previousClearAlpha = renderingRenderer.getClearAlpha();
                     const hiddenContourHelpers = [];
+                    let hideLocalPlayerFromDepth = false;
+                    if (localPlayerMesh?.visible) {
+                        localPlayerMesh.updateMatrixWorld(true);
+                        const cameraLocalPosition = localPlayerMesh.worldToLocal(this.camera.position.clone());
+                        const bounds = localPlayerMesh.geometry.boundingBox;
+                        if (bounds) hideLocalPlayerFromDepth = bounds.containsPoint(cameraLocalPosition);
+                    }
                     this.scene.traverse((object) => {
                         const materials = Array.isArray(object.material) ? object.material : [object.material];
                         const hasOnlyNonSolidMaterials = materials.length > 0 && materials.every((material) =>
@@ -2013,6 +2178,10 @@
                             object.visible = false;
                         }
                         if (object.visible && object.userData.excludeFromContours) {
+                            hiddenContourHelpers.push(object);
+                            object.visible = false;
+                        }
+                        if (object.visible && object === localPlayerMesh && hideLocalPlayerFromDepth) {
                             hiddenContourHelpers.push(object);
                             object.visible = false;
                         }
@@ -2515,11 +2684,39 @@
                 window.innerHeight * renderer.getPixelRatio()
             ));
             class ForegroundOverlayPass extends Pass {
-                constructor(targetScene, targetCamera) {
+                constructor(targetScene, targetCamera, sceneDepthTexture) {
                     super();
                     this.scene = targetScene;
                     this.camera = targetCamera;
                     this.needsSwap = true;
+                    this.depthRestoreMaterial = new THREE.ShaderMaterial({
+                        glslVersion: THREE.GLSL3,
+                        uniforms: { tSceneDepth: { value: sceneDepthTexture } },
+                        vertexShader: `
+                            in vec3 position;
+                            in vec2 uv;
+                            out vec2 vUv;
+                            void main() {
+                                vUv = uv;
+                                gl_Position = vec4(position.xy, 0.0, 1.0);
+                            }
+                        `,
+                        fragmentShader: `
+                            uniform sampler2D tSceneDepth;
+                            in vec2 vUv;
+                            out vec4 outputColor;
+                            void main() {
+                                gl_FragDepth = texture(tSceneDepth, vUv).r;
+                                outputColor = vec4(0.0);
+                            }
+                        `,
+                        colorWrite: false,
+                        depthTest: true,
+                        depthWrite: true,
+                        depthFunc: THREE.AlwaysDepth,
+                        toneMapped: false,
+                    });
+                    this.depthRestoreQuad = new FullScreenQuad(this.depthRestoreMaterial);
                     this.copyMaterial = new THREE.ShaderMaterial({
                         uniforms: { tDiffuse: { value: null } },
                         vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=vec4(position.xy,0.0,1.0); }`,
@@ -2538,19 +2735,39 @@
                         renderingRenderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
                         this.copyMaterial.uniforms.tDiffuse.value = readBuffer.texture;
                         this.copyQuad.render(renderingRenderer);
+
+                        const renderables = [];
+                        this.scene.traverse((object) => {
+                            if (object.isMesh || object.isSprite || object.isPoints || object.isLine) {
+                                renderables.push([object, object.visible]);
+                                object.visible = object.visible && Boolean(object.userData.depthOccludedDust);
+                            }
+                        });
+                        renderingRenderer.clearDepth();
+                        this.depthRestoreQuad.render(renderingRenderer);
+                        renderingRenderer.render(this.scene, this.camera);
+
+                        for (const [object, wasVisible] of renderables) {
+                            object.visible = wasVisible && !object.userData.depthOccludedDust;
+                        }
                         renderingRenderer.clearDepth();
                         renderingRenderer.render(this.scene, this.camera);
+                        for (const [object, wasVisible] of renderables) object.visible = wasVisible;
                     } finally {
                         renderingRenderer.autoClear = previousAutoClear;
                     }
                 }
 
                 dispose() {
+                    this.depthRestoreMaterial.dispose();
+                    this.depthRestoreQuad.dispose();
                     this.copyMaterial.dispose();
                     this.copyQuad.dispose();
                 }
             }
-            composer.addPass(new ForegroundOverlayPass(foregroundOverlayScene, camera));
+            composer.addPass(new ForegroundOverlayPass(
+                foregroundOverlayScene, camera, sceneContourPass.normalTarget.depthTexture
+            ));
             // Restore the renderer's output color-space and tone-mapping
             // transforms after the post-processing passes.
             composer.addPass(new OutputPass());
@@ -2818,8 +3035,9 @@
             // and the camera continue to use the true capsule center.
             const PLAYER_VISUAL_GROUNDING_OFFSET = 0.035;
             const localPlayerGeo = new THREE.BoxGeometry(0.6, 1.8, 0.6);
+            localPlayerGeo.computeBoundingBox();
             const localPlayerMat = makeToonMaterial({ color: 0x3a86ff }); // blue
-            const localPlayerMesh = new THREE.Mesh(localPlayerGeo, localPlayerMat);
+            localPlayerMesh = new THREE.Mesh(localPlayerGeo, localPlayerMat);
             localPlayerMesh.castShadow = true;
             scene.add(localPlayerMesh);
 
@@ -3512,6 +3730,7 @@
                 const spread = Math.max(0.28, Math.min(0.72, footprint * 0.32));
                 for (let i = 0; i < count; i++) {
                     const sprite = new THREE.Sprite(material);
+                    sprite.userData.depthOccludedDust = true;
                     const angle = Math.random() * Math.PI * 2;
                     sprite.position.set(0, 0, 0);
                     const baseScale = spread * (0.8 + Math.random() * 0.9);
@@ -4782,11 +5001,6 @@
                     updateHudPlayers();
                 }
 
-                // Load persistent recent objects from server profile
-                if (data.recentObjects && Array.isArray(data.recentObjects)) {
-                    loadRecentObjectsFromServer(data.recentObjects);
-                }
-
                 // Authoritative welcome signal received
                 receivedWelcome = true;
                 checkGameReady();
@@ -5282,6 +5496,24 @@
                     return;
                 }
 
+                if (buildMode && e.key.toLowerCase() === 'q') {
+                    e.preventDefault();
+                    if (!e.repeat) openFavouritesSet();
+                    return;
+                }
+
+                if (buildMode && activeSetId && (e.key === '~' || (e.code === 'Backquote' && e.shiftKey))) {
+                    e.preventDefault();
+                    if (!e.repeat) returnToSearchResults();
+                    return;
+                }
+
+                if (buildMode && e.key.toLowerCase() === 'f' && selectedObjectId) {
+                    e.preventDefault();
+                    if (!e.repeat) toggleFavourite(selectedObjectId);
+                    return;
+                }
+
                 if (e.key.toLowerCase() === 'r' && buildMode && !removeMode && selectedObjectId) {
                     e.preventDefault();
                     if (!e.repeat) placementRotation = (placementRotation + 1) % 4;
@@ -5752,38 +5984,15 @@
                 return objectMap.get(id) || null;
             }
 
-            // Player's 10 recently selected objects (persisted in MongoDB user profile)
-            let recentObjects = [];
-            if (user.recentObjects && Array.isArray(user.recentObjects) && user.recentObjects.length > 0) {
-                recentObjects = user.recentObjects.filter(id => objectMap.has(id));
-            }
-            if (recentObjects.length < 10) {
-                for (const defId of defaultRecent) {
-                    if (!recentObjects.includes(defId) && objectMap.has(defId)) {
-                        recentObjects.push(defId);
-                    }
-                    if (recentObjects.length >= 10) break;
-                }
-            }
-
-            function loadRecentObjectsFromServer(serverRecent) {
-                if (!Array.isArray(serverRecent)) return;
-                const valid = serverRecent.filter(id => objectMap.has(id));
-                if (valid.length > 0) {
-                    recentObjects = valid;
-                    if (!recentObjects.includes(selectedObjectId)) {
-                        selectedObjectId = recentObjects[0];
-                    }
-                    renderSlots();
-                }
-            }
-
-            let selectedObjectId = recentObjects[0] || 'vase';
+            let selectedObjectId = objectMap.has('vase') ? 'vase' : (objectMap.keys().next().value || null);
             let currentSearchQuery = '';
+            let activeSetId = 'favourites';
+            let draggedFavouriteId = null;
 
             const blockPanel = document.getElementById('block-panel');
             const blockSearchInput = document.getElementById('block-search-input');
             const blockSlotsContainer = document.getElementById('block-slots');
+            const blockSetHeader = document.getElementById('block-set-header');
 
             const updateBuildHintPosition = () => {
                 if (!blockPanel || !buildHintEl) return;
@@ -5795,124 +6004,380 @@
             }
             window.addEventListener('resize', updateBuildHintPosition);
 
-            let currentSlots = []; // Currently displayed 10 slots (either search results or recent objects)
-
-            function updateRecentObjects(objectId) {
-                const idx = recentObjects.indexOf(objectId);
-                if (idx !== -1) {
-                    recentObjects.splice(idx, 1);
+            const favouriteStorageKey = `somewhere:favourites:${user.id || user._id || user.email || user.displayName || 'player'}`;
+            let favouriteItemIds = [];
+            try {
+                const savedFavourites = JSON.parse(localStorage.getItem(favouriteStorageKey) || '[]');
+                if (Array.isArray(savedFavourites)) {
+                    favouriteItemIds = [...new Set(savedFavourites.filter((id) => typeof id === 'string'))].slice(0, 10);
                 }
-                recentObjects.unshift(objectId);
-                if (recentObjects.length > 10) {
-                    recentObjects = recentObjects.slice(0, 10);
-                }
+            } catch (_) {
+                favouriteItemIds = [];
+            }
 
-                // Persist recent objects to server (MongoDB profile)
-                if (socket.connected) {
-                    socket.emit('player:recent_objects', { recentObjects });
+            function saveFavourites() {
+                try {
+                    localStorage.setItem(favouriteStorageKey, JSON.stringify(favouriteItemIds));
+                } catch (_) {
+                    showToast('Could not save favourites on this device.');
                 }
             }
+
+            const categoryNames = {
+                building: 'House',
+                furniture: 'Furniture',
+                decor: 'Decor',
+                nature: 'Nature',
+            };
+            const objectsBySetName = new Map();
+            for (const item of blockCatalog.filter((entry) => entry.buildable !== false)) {
+                const category = String(item.category || 'objects').toLowerCase();
+                const setName = categoryNames[category]
+                    || category.replace(/[_-]+/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
+                if (!objectsBySetName.has(setName)) objectsBySetName.set(setName, []);
+                objectsBySetName.get(setName).push(item.id);
+            }
+            const objectSets = [];
+            for (const [setName, itemIds] of objectsBySetName) {
+                for (let start = 0; start < itemIds.length; start += 10) {
+                    const part = Math.floor(start / 10) + 1;
+                    const name = start === 0 ? setName : `${setName} ${part}`;
+                    objectSets.push({
+                        kind: 'set',
+                        id: `set:${setName.toLowerCase().replace(/\s+/g, '-')}:${part}`,
+                        name,
+                        icon: '📁',
+                        itemIds: itemIds.slice(start, start + 10),
+                    });
+                }
+            }
+            const favouritesSet = {
+                kind: 'set', id: 'favourites', name: 'Favourites', icon: '♥',
+                isFavourites: true, itemIds: [],
+            };
+            const searchableSets = [favouritesSet, ...objectSets];
+
+            function getSet(setId) {
+                return searchableSets.find((set) => set.id === setId) || null;
+            }
+
+            const isFavouritableId = (id) => objectMap.has(id) || Boolean(getSet(id) && !getSet(id).isFavourites);
+            favouriteItemIds = favouriteItemIds.filter(isFavouritableId).slice(0, 10);
+
+            let currentSlots = [];
 
             function selectObject(objectId) {
                 if (!objectMap.has(objectId)) return;
                 selectedObjectId = objectId;
-                updateRecentObjects(objectId);
                 renderSlots();
+            }
+
+            function toggleFavourite(itemId) {
+                if (!isFavouritableId(itemId)) return false;
+                const itemName = objectMap.get(itemId)?.name || getSet(itemId)?.name || itemId;
+                const index = favouriteItemIds.indexOf(itemId);
+                if (index >= 0) {
+                    favouriteItemIds.splice(index, 1);
+                    showToast(`${itemName} removed from Favourites`);
+                } else {
+                    if (favouriteItemIds.length >= 10) {
+                        showToast('Favourites is full. Remove an item to make room.');
+                        return false;
+                    }
+                    favouriteItemIds.push(itemId);
+                    showToast(`${itemName} added to Favourites`);
+                }
+                saveFavourites();
+                renderSlots();
+                return true;
+            }
+
+            function reorderFavourites(itemId, targetIndex) {
+                const sourceIndex = favouriteItemIds.indexOf(itemId);
+                if (sourceIndex < 0) return;
+                const [item] = favouriteItemIds.splice(sourceIndex, 1);
+                const insertAt = Math.max(0, Math.min(targetIndex, favouriteItemIds.length));
+                favouriteItemIds.splice(insertAt, 0, item);
+                saveFavourites();
+                renderSlots();
+            }
+
+            function openSet(setId) {
+                if (!getSet(setId)) return;
+                activeSetId = setId;
+                renderSlots();
+            }
+
+            function openFavouritesSet() {
+                activeSetId = favouritesSet.id;
+                renderSlots();
+            }
+
+            function returnToSearchResults() {
+                if (activeSetId === favouritesSet.id && !currentSearchQuery) return;
+                activeSetId = currentSearchQuery ? null : favouritesSet.id;
+                renderSlots();
+            }
+
+            function activateSlotByIndex(index) {
+                if (index < 0 || index >= currentSlots.length) return;
+                const entry = currentSlots[index];
+                if (!entry) return;
+                if (entry.kind === 'set') openSet(entry.id);
+                else selectObject(entry.id);
             }
 
             function selectSlotByIndex(index) {
-                if (index < 0 || index >= currentSlots.length) return;
-                const block = currentSlots[index];
-                if (block) {
-                    selectObject(block.id);
-                }
+                activateSlotByIndex(index);
             }
 
             function getActiveSlots() {
-                if (currentSearchQuery === '') {
-                    return recentObjects.map(id => getCatalogObject(id)).filter(Boolean);
+                if (activeSetId) {
+                    const activeSet = getSet(activeSetId);
+                    if (!activeSet) return [];
+                    const ids = activeSet.isFavourites ? favouriteItemIds : activeSet.itemIds;
+                    return ids.map((id) => {
+                        const object = objectMap.get(id);
+                        const set = getSet(id);
+                        const item = object || set;
+                        return item ? { ...item, kind: object ? 'object' : 'set' } : null;
+                    }).filter(Boolean).slice(0, 10);
                 }
-                const q = currentSearchQuery.toLowerCase();
-                const matches = blockCatalog.filter(b => b.buildable !== false && (
-                    b.name.toLowerCase().includes(q) || b.id.toLowerCase().includes(q)
-                ));
-                return matches.slice(0, 10);
+                if (currentSearchQuery === '') {
+                    return favouriteItemIds.map((id) => {
+                        const object = objectMap.get(id);
+                        const set = getSet(id);
+                        const item = object || set;
+                        return item ? { ...item, kind: object ? 'object' : 'set' } : null;
+                    }).filter(Boolean).slice(0, 10);
+                }
+
+                const query = currentSearchQuery.toLowerCase();
+                const score = (entry) => {
+                    const terms = [entry.name, entry.id.replace(/^set:/, '').replace(/[-_]/g, ' ')].map((term) => term.toLowerCase());
+                    if (entry.isFavourites) {
+                        return ['favourites', 'favourite', 'favorites', 'favorite'].includes(query)
+                            ? 0 : Number.POSITIVE_INFINITY;
+                    }
+                    if (terms.some((term) => term === query)) return 0;
+                    if (terms.some((term) => term.startsWith(query))) return 1;
+                    if (terms.some((term) => term.includes(query))) return 2;
+                    return Number.POSITIVE_INFINITY;
+                };
+                const results = [
+                    ...searchableSets,
+                    ...blockCatalog.filter((item) => item.buildable !== false)
+                        .map((item) => ({ ...item, kind: 'object' })),
+                ].map((entry, order) => ({ entry, order, score: score(entry) }))
+                    .filter((result) => Number.isFinite(result.score))
+                    .sort((a, b) => a.score - b.score || a.order - b.order)
+                    .slice(0, 10)
+                    .map(({ entry }) => entry);
+                return results;
             }
 
             function renderSlots() {
+                const activeSet = activeSetId ? getSet(activeSetId) : null;
+                if (activeSet) {
+                    blockSetHeader.hidden = false;
+                    blockSetHeader.innerHTML = '';
+                    if (!(activeSet.isFavourites && !currentSearchQuery)) {
+                        const backButton = document.createElement('button');
+                        backButton.type = 'button';
+                        backButton.className = 'build-set-back';
+                        backButton.textContent = '←';
+                        backButton.title = 'Back to search results';
+                        backButton.addEventListener('click', returnToSearchResults);
+                        blockSetHeader.appendChild(backButton);
+                    }
+                    if (activeSet.isFavourites) {
+                        const icon = document.createElement('span');
+                        icon.className = 'build-set-icon';
+                        icon.textContent = '♥';
+                        blockSetHeader.appendChild(icon);
+                    }
+                    const name = document.createElement('span');
+                    name.textContent = activeSet.name;
+                    const count = document.createElement('span');
+                    count.className = 'build-set-count';
+                    count.textContent = `${activeSet.isFavourites ? favouriteItemIds.length : activeSet.itemIds.length}/10`;
+                    blockSetHeader.append(name, count);
+                } else {
+                    blockSetHeader.hidden = true;
+                }
+
                 currentSlots = getActiveSlots();
+                const useTwoColumns = currentSlots.length > 5;
+                blockSlotsContainer.classList.toggle('two-column', useTwoColumns);
+                blockPanel.classList.toggle('single-column', !useTwoColumns);
                 blockSlotsContainer.innerHTML = '';
-
-                for (let i = 0; i < 10; i++) {
-                    const block = currentSlots[i] || null;
-                    const keyLabel = (i + 1) % 10; // 1 to 9, then 0 for slot 10
-
+                const slotCount = useTwoColumns ? 10 : 5;
+                for (let i = 0; i < slotCount; i++) {
+                    const entry = currentSlots[i] || null;
+                    const keyLabel = (i + 1) % 10;
                     const slotEl = document.createElement('div');
-                    slotEl.className = 'block-slot' + (block ? '' : ' empty');
-                    if (block && block.id === selectedObjectId) {
-                        slotEl.classList.add('active');
+                    slotEl.className = 'block-slot' + (entry ? '' : ' empty');
+                    if (!entry) slotEl.setAttribute('aria-hidden', 'true');
+                    if (entry?.kind === 'object' && entry.id === selectedObjectId) slotEl.classList.add('active');
+
+                    if (entry) {
+                        const keyEl = document.createElement('span');
+                        keyEl.className = 'slot-key';
+                        keyEl.textContent = keyLabel;
+                        slotEl.appendChild(keyEl);
                     }
 
-                    const keyEl = document.createElement('span');
-                    keyEl.className = 'slot-key';
-                    keyEl.textContent = keyLabel;
-                    slotEl.appendChild(keyEl);
-
-                    if (block) {
-                        const swatchEl = document.createElement('span');
-                        swatchEl.className = 'slot-swatch';
-                        swatchEl.style.backgroundColor = block.hex;
-                        slotEl.appendChild(swatchEl);
+                    if (entry?.kind === 'set') {
+                        const picture = document.createElement('span');
+                        picture.className = 'slot-swatch slot-set-swatch';
+                        if (entry.isFavourites) {
+                            const heart = document.createElement('span');
+                            heart.className = 'slot-set-heart';
+                            heart.textContent = '♥';
+                            picture.appendChild(heart);
+                        } else {
+                            const folder = document.createElement('span');
+                            folder.className = 'slot-folder-icon';
+                            folder.setAttribute('aria-hidden', 'true');
+                            picture.appendChild(folder);
+                        }
+                        slotEl.appendChild(picture);
+                        const nameEl = document.createElement('span');
+                        nameEl.className = 'slot-name';
+                        nameEl.textContent = `${entry.name} · ${entry.isFavourites ? favouriteItemIds.length : entry.itemIds.length}`;
+                        slotEl.appendChild(nameEl);
+                        if (!entry.isFavourites) {
+                            const isFavourite = favouriteItemIds.includes(entry.id);
+                            const favouriteButton = document.createElement('button');
+                            favouriteButton.type = 'button';
+                            favouriteButton.className = `slot-favourite${isFavourite ? ' is-favourite' : ''}`;
+                            favouriteButton.textContent = activeSet?.isFavourites || isFavourite ? '♥' : '♡';
+                            favouriteButton.title = activeSet?.isFavourites || isFavourite
+                                ? 'Remove from favourites' : 'Add to favourites';
+                            favouriteButton.setAttribute('aria-label', favouriteButton.title);
+                            favouriteButton.addEventListener('click', (event) => {
+                                event.stopPropagation();
+                                toggleFavourite(entry.id);
+                            });
+                            slotEl.appendChild(favouriteButton);
+                        }
+                        slotEl.addEventListener('click', () => openSet(entry.id));
+                    } else if (entry) {
+                        const picture = document.createElement('span');
+                        picture.className = 'slot-swatch';
+                        picture.style.backgroundColor = entry.hex || '#667866';
+                        if (entry.imageUrl) {
+                            const image = document.createElement('img');
+                            image.src = entry.imageUrl;
+                            image.alt = '';
+                            image.loading = 'lazy';
+                            image.onerror = () => {
+                                image.remove();
+                                const fallback = document.createElement('span');
+                                fallback.className = 'slot-picture-fallback';
+                                fallback.textContent = getObjectPictureFallback(entry);
+                                picture.appendChild(fallback);
+                            };
+                            picture.appendChild(image);
+                        } else {
+                            const fallback = document.createElement('span');
+                            fallback.className = 'slot-picture-fallback';
+                            fallback.textContent = getObjectPictureFallback(entry);
+                            picture.appendChild(fallback);
+                        }
+                        slotEl.appendChild(picture);
 
                         const nameEl = document.createElement('span');
                         nameEl.className = 'slot-name';
-                        nameEl.textContent = block.name;
+                        nameEl.textContent = entry.name;
                         slotEl.appendChild(nameEl);
 
-                        slotEl.title = `${block.name} (Key: ${keyLabel})`;
-
-                        slotEl.addEventListener('click', (e) => {
-                            e.stopPropagation();
-                            if (!buildMode) return;
-                            selectObject(block.id);
+                        const isFavourite = favouriteItemIds.includes(entry.id);
+                        const favouriteButton = document.createElement('button');
+                        favouriteButton.type = 'button';
+                        favouriteButton.className = `slot-favourite${isFavourite ? ' is-favourite' : ''}`;
+                        favouriteButton.textContent = activeSet?.isFavourites || isFavourite ? '♥' : '♡';
+                        favouriteButton.title = activeSet?.isFavourites || isFavourite
+                            ? 'Remove from favourites' : 'Add to favourites';
+                        favouriteButton.setAttribute('aria-label', favouriteButton.title);
+                        favouriteButton.addEventListener('click', (event) => {
+                            event.stopPropagation();
+                            toggleFavourite(entry.id);
                         });
-                    } else {
-                        const emptyNameEl = document.createElement('span');
-                        emptyNameEl.className = 'slot-name';
-                        emptyNameEl.style.opacity = '0.4';
-                        emptyNameEl.textContent = currentSearchQuery ? 'No match' : 'Empty';
-                        slotEl.appendChild(emptyNameEl);
+                        slotEl.appendChild(favouriteButton);
+                        slotEl.title = `${entry.name} (Key: ${keyLabel})`;
+                        slotEl.addEventListener('click', () => {
+                            if (!buildMode) return;
+                            selectObject(entry.id);
+                        });
+
                     }
 
+                    if (entry && activeSet?.isFavourites) {
+                        slotEl.draggable = true;
+                        slotEl.addEventListener('dragstart', (event) => {
+                            draggedFavouriteId = entry.id;
+                            event.dataTransfer?.setData('text/plain', entry.id);
+                            if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+                        });
+                        slotEl.addEventListener('dragend', (event) => {
+                            slotEl.classList.remove('drag-over');
+                            const target = document.elementFromPoint(event.clientX, event.clientY);
+                            if (draggedFavouriteId === entry.id && !blockPanel.contains(target)) {
+                                toggleFavourite(entry.id);
+                            }
+                            draggedFavouriteId = null;
+                        });
+                    }
+
+                    if (activeSet?.isFavourites) {
+                        slotEl.addEventListener('dragover', (event) => {
+                            if (!draggedFavouriteId) return;
+                            event.preventDefault();
+                            slotEl.classList.add('drag-over');
+                        });
+                        slotEl.addEventListener('dragleave', () => slotEl.classList.remove('drag-over'));
+                        slotEl.addEventListener('drop', (event) => {
+                            event.preventDefault();
+                            slotEl.classList.remove('drag-over');
+                            const draggedId = draggedFavouriteId || event.dataTransfer?.getData('text/plain');
+                            if (draggedId) reorderFavourites(draggedId, i);
+                        });
+                    }
                     blockSlotsContainer.appendChild(slotEl);
                 }
+                updateBuildHintPosition();
             }
 
-            // Search input live filtering
+            function getObjectPictureFallback(item) {
+                const symbols = {
+                    furniture: '🛏️', building: '🚪', decor: '🏺', nature: '🌳', custom: '🧩',
+                };
+                return symbols[String(item.category || '').toLowerCase()] || '◈';
+            }
+
+            // Search both buildable objects and fixed-order category sets.
             blockSearchInput.addEventListener('input', () => {
                 if (!buildMode) return;
                 currentSearchQuery = blockSearchInput.value.trim();
+                activeSetId = currentSearchQuery ? null : favouritesSet.id;
                 renderSlots();
             });
 
-            // Enter auto-selects top result (if present) and exits search input mode; Escape or Tab blurs
-            blockSearchInput.addEventListener('keydown', (e) => {
+            blockSearchInput.addEventListener('keydown', (event) => {
                 if (!buildMode) return;
-                if (e.key === 'Enter') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (currentSlots.length > 0 && currentSlots[0]) {
-                        selectObject(currentSlots[0].id);
-                    }
+                if (event.key === 'Enter') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    activateSlotByIndex(0);
                     blockSearchInput.blur();
-                } else if (e.key === 'Escape' || e.key === 'Tab') {
-                    e.preventDefault();
-                    e.stopPropagation();
+                } else if (event.key === 'Escape' || event.key === 'Tab') {
+                    event.preventDefault();
+                    event.stopPropagation();
                     blockSearchInput.blur();
                 }
             });
 
-            // Initial slot rendering
             setBuildMode(false);
             renderSlots();
 

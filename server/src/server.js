@@ -65,10 +65,7 @@ mountAuthRoutes(app);
 
 // Placeable object catalogue endpoint
 app.get("/api/objects", (req, res) => {
-    res.json({
-        objects: objectCatalog.getPublicCatalog(),
-        defaultRecent: objectCatalog.getPlaceableObjects().map((object) => object.id),
-    });
+    res.json({ objects: objectCatalog.getPublicCatalog() });
 });
 
 // Health check
@@ -821,15 +818,10 @@ io.on("connection", async (socket) => {
     console.log(`${player.name} connected (userId: ${dbUser.id})`);
 
     // 1. Tell this client who they are + world config.
-    const initialRecentObjects = (dbUser.recentObjects && dbUser.recentObjects.length > 0)
-        ? dbUser.recentObjects
-        : objectCatalog.getPlaceableObjects().map((object) => object.id);
-
     socket.emit("welcome", {
         player: getPublicPlayerState(player),
         world: WORLD_CONFIG,
         physics: PHYSICS_CONFIG,
-        recentObjects: initialRecentObjects,
         worldName: activeWorld.name,
         playerCount: [...players.values()].filter((entry) => entry.worldId === activeWorld.id).length,
         worldInfo: serializeWorld(activeWorld, dbUser.id, player.canBuild, player.isAdmin),
@@ -1026,19 +1018,6 @@ io.on("connection", async (socket) => {
     // --------------------------------------------------
     // OBJECTS: AUTHORITATIVE PLACEMENT AND REMOVAL
     // --------------------------------------------------
-
-    socket.on("player:recent_objects", async (data) => {
-        if (!data || !Array.isArray(data.recentObjects)) return;
-        const validIds = data.recentObjects.filter((id) => {
-            const definition = objectCatalog.getObject(id);
-            return definition && definition.buildable !== false;
-        }).slice(0, 10);
-        try {
-            await prisma.user.update({ where: { id: player.userId }, data: { recentObjects: validIds } });
-        } catch (err) {
-            console.error(`Failed to update recent objects for ${player.name}:`, err);
-        }
-    });
 
     socket.on("object:place", async (data) => {
         if (!data) return;

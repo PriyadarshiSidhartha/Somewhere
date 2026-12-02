@@ -1,8 +1,10 @@
 # Custom GLB objects
 
 1. Put each exported `.glb` file in this folder.
-2. Add one entry for it to `catalog.json`.
+2. Add one entry for it to `catalog.json`. Add an optional `image` filename to show a thumbnail for that object.
 3. Restart the server with `npm start`; the server validates the manifest on startup.
+
+To assign thumbnails to built-in objects or set an image for an existing object, add an `images` map to `catalog.json`, keyed by object id. Images must be PNG, JPG, or WebP files in this folder.
 
 Example entry for a 3 × 6 × 1 world-unit door:
 
@@ -17,7 +19,11 @@ Example entry for a 3 × 6 × 1 world-unit door:
       "size": [3, 6, 1],
       "hex": "#4f7ba5"
     }
-  ]
+  ],
+  "images": {
+    "bed": "bed-preview.png",
+    "door": "door-preview.jpg"
+  }
 }
 ```
 

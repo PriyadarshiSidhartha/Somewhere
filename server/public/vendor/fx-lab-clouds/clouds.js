@@ -229,11 +229,84 @@ float marchCloudLight(vec3 p, vec3 lightDirection, float coverage, float base, f
   return opticalDepth;
 }
 
-vec2 slabInterval(vec3 origin, vec3 direction, float base, float height) {
-  if (abs(direction.y) < 0.0001) return vec2(-1.0);
-  float a = (base - origin.y) / direction.y;
-  float b = (base + height - origin.y) / direction.y;
-  return vec2(max(min(a, b), 0.0), max(a, b));
+struct CloudShellIntervals {
+  vec2 nearPart;
+  vec2 farPart;
+};
+
+CloudShellIntervals curvedShellIntervals(vec3 origin, vec3 direction, float base, float height,
+                                         float maxDistance) {
+  // Match cloudHeightFrac's parabolic horizon curvature when finding where
+  // the ray enters and leaves the cloud deck. A flat Y-plane intersection
+  // diverges from the curved density field at grazing view angles, exposing
+  // a sharp horizontal cutoff.
+  const float CURVATURE = 0.000005;
+  float horizontalSpeedSq = dot(direction.xz, direction.xz);
+  float quadratic = CURVATURE * horizontalSpeedSq;
+  float linear = direction.y + 2.0 * CURVATURE * dot(origin.xz, direction.xz);
+  float originCurve = origin.y + CURVATURE * dot(origin.xz, origin.xz);
+  float roots[4];
+  for (int i = 0; i < 4; i++) roots[i] = 0.0;
+  int rootCount = 0;
+
+  for (int boundary = 0; boundary < 2; boundary++) {
+    float level = base + float(boundary) * height;
+    float constant = originCurve - level;
+    if (quadratic < 0.0000001) {
+      if (abs(linear) > 0.0000001) {
+        float root = -constant / linear;
+        if (root > 0.0001 && root < maxDistance && rootCount < 4) {
+          roots[rootCount] = root;
+          rootCount++;
+        }
+      }
+    } else {
+      float discriminant = linear * linear - 4.0 * quadratic * constant;
+      if (discriminant >= 0.0) {
+        float rootOffset = sqrt(discriminant);
+        float rootA = (-linear - rootOffset) / (2.0 * quadratic);
+        float rootB = (-linear + rootOffset) / (2.0 * quadratic);
+        if (rootA > 0.0001 && rootA < maxDistance && rootCount < 4) {
+          roots[rootCount] = rootA;
+          rootCount++;
+        }
+        if (rootB > 0.0001 && rootB < maxDistance && rootCount < 4) {
+          roots[rootCount] = rootB;
+          rootCount++;
+        }
+      }
+    }
+  }
+
+  for (int i = 0; i < 4; i++) {
+    for (int j = i + 1; j < 4; j++) {
+      if (i < rootCount && j < rootCount && roots[j] < roots[i]) {
+        float swapRoot = roots[i];
+        roots[i] = roots[j];
+        roots[j] = swapRoot;
+      }
+    }
+  }
+
+  CloudShellIntervals intervals;
+  intervals.nearPart = vec2(-1.0);
+  intervals.farPart = vec2(-1.0);
+  float segmentStart = 0.0;
+  for (int segment = 0; segment < 5; segment++) {
+    float segmentEnd = maxDistance;
+    if (segment < rootCount) segmentEnd = roots[segment];
+    if (segmentEnd > segmentStart + 0.0001) {
+      float midpoint = 0.5 * (segmentStart + segmentEnd);
+      float curveHeight = cloudHeightFrac(origin + direction * midpoint, base, height);
+      if (curveHeight >= 0.0 && curveHeight <= 1.0) {
+        if (intervals.nearPart.x < 0.0) intervals.nearPart = vec2(segmentStart, segmentEnd);
+        else intervals.farPart = vec2(segmentStart, segmentEnd);
+      }
+    }
+    segmentStart = segmentEnd;
+    if (segment >= rootCount) break;
+  }
+  return intervals;
 }
 
 // A stable screen-space phase offset breaks up visible marching bands while
@@ -386,21 +459,64 @@ void main() {
     sceneDistance = max(dot(scenePoint.xyz - uCameraPosition, rayDirection), 0.0);
   }
 
-  vec2 upper = slabInterval(uCameraPosition, rayDirection, uLayerBase.x, uLayerHeight.x);
-  vec2 lower = slabInterval(uCameraPosition, rayDirection, uLayerBase.y, uLayerHeight.y);
-  if (upper.y <= upper.x || upper.x >= sceneDistance) upper = vec2(-1.0);
-  else upper.y = min(upper.y, sceneDistance);
-  if (lower.y <= lower.x || lower.x >= sceneDistance) lower = vec2(-1.0);
-  else lower.y = min(lower.y, sceneDistance);
+  const float CLOUD_DRAW_DISTANCE = 1000.0;
+  float rayLimit = min(sceneDistance, CLOUD_DRAW_DISTANCE);
+  CloudShellIntervals upper = curvedShellIntervals(uCameraPosition, rayDirection,
+    uLayerBase.x, uLayerHeight.x, rayLimit);
+  CloudShellIntervals lower = curvedShellIntervals(uCameraPosition, rayDirection,
+    uLayerBase.y, uLayerHeight.y, rayLimit);
+
+  vec2 intervals[4];
+  int intervalDecks[4];
+  for (int i = 0; i < 4; i++) {
+    intervals[i] = vec2(-1.0);
+    intervalDecks[i] = 0;
+  }
+  int intervalCount = 0;
+  if (upper.nearPart.x >= 0.0) {
+    intervals[intervalCount] = upper.nearPart;
+    intervalDecks[intervalCount] = 0;
+    intervalCount++;
+  }
+  if (upper.farPart.x >= 0.0) {
+    intervals[intervalCount] = upper.farPart;
+    intervalDecks[intervalCount] = 0;
+    intervalCount++;
+  }
+  if (lower.nearPart.x >= 0.0) {
+    intervals[intervalCount] = lower.nearPart;
+    intervalDecks[intervalCount] = 1;
+    intervalCount++;
+  }
+  if (lower.farPart.x >= 0.0) {
+    intervals[intervalCount] = lower.farPart;
+    intervalDecks[intervalCount] = 1;
+    intervalCount++;
+  }
+  for (int i = 0; i < 4; i++) {
+    for (int j = i + 1; j < 4; j++) {
+      if (i < intervalCount && j < intervalCount && intervals[j].x < intervals[i].x) {
+        vec2 swapInterval = intervals[i];
+        int swapDeck = intervalDecks[i];
+        intervals[i] = intervals[j];
+        intervalDecks[i] = intervalDecks[j];
+        intervals[j] = swapInterval;
+        intervalDecks[j] = swapDeck;
+      }
+    }
+  }
 
   vec3 light = vec3(0.0);
   float transmittance = 1.0;
-  if (upper.x <= lower.x) {
-    marchDeck(uCameraPosition, rayDirection, upper, uLayerBase.x, uLayerHeight.x, light, transmittance);
-    marchDeck(uCameraPosition, rayDirection, lower, uLayerBase.y, uLayerHeight.y, light, transmittance);
-  } else {
-    marchDeck(uCameraPosition, rayDirection, lower, uLayerBase.y, uLayerHeight.y, light, transmittance);
-    marchDeck(uCameraPosition, rayDirection, upper, uLayerBase.x, uLayerHeight.x, light, transmittance);
+  for (int i = 0; i < 4; i++) {
+    if (i >= intervalCount) break;
+    if (intervalDecks[i] == 0) {
+      marchDeck(uCameraPosition, rayDirection, intervals[i],
+        uLayerBase.x, uLayerHeight.x, light, transmittance);
+    } else {
+      marchDeck(uCameraPosition, rayDirection, intervals[i],
+        uLayerBase.y, uLayerHeight.y, light, transmittance);
+    }
   }
 
   float alpha = 1.0 - transmittance;

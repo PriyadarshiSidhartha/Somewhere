@@ -196,7 +196,7 @@ function loadCustomObjects() {
     return manifest.objects.map((entry, index) => {
         const label = `Custom object #${index + 1}`;
         if (!entry || typeof entry !== 'object') throw new Error(`${label} must be an object.`);
-        const { id, name, category = 'custom', asset, size } = entry;
+        const { id, name, category = 'custom', asset, size, image } = entry;
         if (typeof id !== 'string' || !/^[a-z][a-z0-9_-]{1,47}$/.test(id)) {
             throw new Error(`${label} has an invalid id. Use 2–48 lowercase letters, numbers, _ or -.`);
         }
@@ -216,6 +216,17 @@ function loadCustomObjects() {
         }
         if (!Array.isArray(size) || size.length !== 3 || size.some((value) => !Number.isInteger(value) || value <= 0)) {
             throw new Error(`${label} size must be three positive whole grid-cell counts: [width, height, depth].`);
+        }
+        let imageUrl = null;
+        if (image !== undefined) {
+            if (typeof image !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.(png|jpe?g|webp)$/i.test(image)) {
+                throw new Error(`${label} image must be a PNG, JPG, or WebP filename stored beside catalog.json.`);
+            }
+            const imagePath = path.resolve(CUSTOM_OBJECTS_DIR, image);
+            if (!imagePath.startsWith(`${path.resolve(CUSTOM_OBJECTS_DIR)}${path.sep}`) || !fs.existsSync(imagePath)) {
+                throw new Error(`${label} image file "${image}" was not found in public/custom-objects/.`);
+            }
+            imageUrl = `/custom-objects/${encodeURIComponent(image)}`;
         }
         const gridDimensions = [...size];
         if (gridDimensions.reduce((volume, cells) => volume * cells, 1) > 10000) {
@@ -240,6 +251,7 @@ function loadCustomObjects() {
             isAnchor: false,
             color: Number.parseInt(colorHex.slice(1), 16),
             hex: colorHex,
+            imageUrl,
             visual: {
                 kind: 'gltf',
                 assetUrl: `/custom-objects/${encodeURIComponent(asset)}`,
@@ -261,13 +273,36 @@ const OBJECT_CATALOG = [...BUILTIN_OBJECTS, ...loadCustomObjects()];
 
 const OBJECT_MAP = new Map(OBJECT_CATALOG.map((object) => [object.id, object]));
 
+// Optional thumbnails may be assigned to built-in or custom objects from the
+// same catalog. This keeps image files local to the public custom-objects dir.
+if (fs.existsSync(CUSTOM_OBJECTS_MANIFEST)) {
+    const manifest = JSON.parse(fs.readFileSync(CUSTOM_OBJECTS_MANIFEST, 'utf8'));
+    if (manifest.images !== undefined) {
+        if (!manifest.images || typeof manifest.images !== 'object' || Array.isArray(manifest.images)) {
+            throw new Error('Custom object catalog "images" must map object ids to image filenames.');
+        }
+        for (const [objectId, image] of Object.entries(manifest.images)) {
+            const object = OBJECT_MAP.get(objectId);
+            if (!object) throw new Error(`Thumbnail references unknown object "${objectId}".`);
+            if (typeof image !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.(png|jpe?g|webp)$/i.test(image)) {
+                throw new Error(`Thumbnail for "${objectId}" must be a PNG, JPG, or WebP filename.`);
+            }
+            const imagePath = path.resolve(CUSTOM_OBJECTS_DIR, image);
+            if (!imagePath.startsWith(`${path.resolve(CUSTOM_OBJECTS_DIR)}${path.sep}`) || !fs.existsSync(imagePath)) {
+                throw new Error(`Thumbnail file "${image}" was not found in public/custom-objects/.`);
+            }
+            object.imageUrl = `/custom-objects/${encodeURIComponent(image)}`;
+        }
+    }
+}
+
 function getObject(id) {
     return typeof id === 'string' ? OBJECT_MAP.get(id) || null : null;
 }
 
 function getPublicCatalog() {
-    return OBJECT_CATALOG.map(({ id, name, category, buildable, isAnchor, color, hex, visual, occupiedCells, colliders }) => ({
-        id, name, category, buildable, isAnchor, color, hex, visual, occupiedCells, colliders,
+    return OBJECT_CATALOG.map(({ id, name, category, buildable, isAnchor, color, hex, imageUrl, visual, occupiedCells, colliders }) => ({
+        id, name, category, buildable, isAnchor, color, hex, imageUrl, visual, occupiedCells, colliders,
     }));
 }
 
