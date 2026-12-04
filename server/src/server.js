@@ -34,8 +34,8 @@ const httpServer = http.createServer(app);
 const io         = new Server(httpServer);
 const PORT       = process.env.PORT || 3000;
 const INTERACTION_HANDLERS = new Map([
-    ['door', (worldId, objectId) => {
-        const isOpen = objectWorld.toggleDoor(worldId, objectId);
+    ['door', async (worldId, objectId) => {
+        const isOpen = await objectWorld.toggleDoor(worldId, objectId);
         if (isOpen === null) return false;
         io.to(worldRoom(worldId)).emit('object:door-state', { objectId, isOpen });
         return true;
@@ -90,6 +90,9 @@ const DEFAULT_WORLD_NAME = "Somewhere";
 const DEFAULT_WORLD_PROTECTED_RADIUS = 10;
 const DEFAULT_SKY_COLOR = "#f5a3bf";
 const RESERVED_WORLD_NAMES = new Set(["center"]);
+const COLLISION_WARM_INTERVAL_MS = Number(process.env.WORLD_COLLISION_WARM_INTERVAL_MS) || 250;
+const COLLISION_WARM_RADIUS_XZ = Number(process.env.WORLD_COLLISION_WARM_RADIUS_XZ) || 18;
+const COLLISION_WARM_RADIUS_Y = Number(process.env.WORLD_COLLISION_WARM_RADIUS_Y) || 12;
 let defaultWorld = null;
 const worldsById = new Map();
 
@@ -147,7 +150,7 @@ async function ensureDefaultWorld() {
     }
     defaultWorld = record;
     worldsById.set(record.id, record);
-    await objectWorld.ensureWorldLoaded(record.id);
+    await objectWorld.initializeWorld(record.id);
     await objectWorld.ensureWorldAnchor(record);
     return record;
 }
@@ -177,7 +180,7 @@ async function ensureHomeWorld(user) {
         user.homeWorldId = record.id;
     }
     worldsById.set(record.id, record);
-    await objectWorld.ensureWorldLoaded(record.id);
+    await objectWorld.initializeWorld(record.id);
     await objectWorld.ensureWorldAnchor(record);
     return record;
 }
@@ -755,6 +758,45 @@ const simulationInterval = setInterval(() => {
     }
 }, 1000 / WORLD_CONFIG.simulationTickRate);
 
+// Warm a bounded collision neighbourhood ahead of movement. Physics ticks use
+// only the synchronous cache; MongoDB is never queried from collision checks.
+function playerNeighborhoodBounds(position, velocity = null) {
+    const lookaheadX = Math.max(-16, Math.min(16, (velocity?.x || 0) * 0.5));
+    const lookaheadY = Math.max(-16, Math.min(16, (velocity?.y || 0) * 0.5));
+    const lookaheadZ = Math.max(-16, Math.min(16, (velocity?.z || 0) * 0.5));
+    return {
+        minX: position.x + Math.min(0, lookaheadX) - COLLISION_WARM_RADIUS_XZ,
+        maxX: position.x + Math.max(0, lookaheadX) + COLLISION_WARM_RADIUS_XZ,
+        minY: position.y + Math.min(0, lookaheadY) - COLLISION_WARM_RADIUS_Y,
+        maxY: position.y + Math.max(0, lookaheadY) + COLLISION_WARM_RADIUS_Y,
+        minZ: position.z + Math.min(0, lookaheadZ) - COLLISION_WARM_RADIUS_XZ,
+        maxZ: position.z + Math.max(0, lookaheadZ) + COLLISION_WARM_RADIUS_XZ,
+    };
+}
+
+let collisionWarmRunning = false;
+const collisionWarmInterval = setInterval(async () => {
+    // Avoid piling up interval runs when MongoDB is slow. Collision queries
+    // remain protected by cold-chunk barriers while this pass is outstanding.
+    if (collisionWarmRunning) return;
+    collisionWarmRunning = true;
+    try {
+        const warming = new Map();
+        for (const player of players.values()) {
+            const bounds = playerNeighborhoodBounds(player.physics.position, player.physics.velocity);
+            if (!warming.has(player.worldId)) warming.set(player.worldId, []);
+            warming.get(player.worldId).push(
+                objectWorld.ensureChunksForBounds(player.worldId, bounds)
+                    .catch((error) => console.error('[World chunks] collision prefetch failed:', error.message))
+            );
+        }
+        for (const requests of warming.values()) await Promise.all(requests);
+    } finally {
+        collisionWarmRunning = false;
+    }
+}, COLLISION_WARM_INTERVAL_MS);
+collisionWarmInterval.unref?.();
+
 const snapshotInterval = setInterval(() => {
     if (players.size === 0) return;
     const playersByWorld = new Map();
@@ -782,7 +824,45 @@ const snapshotInterval = setInterval(() => {
 
 io.on("connection", async (socket) => {
     socket.on("stats:ping", (acknowledge) => {
-        if (typeof acknowledge === "function") acknowledge();
+        if (typeof acknowledge === "function") {
+            acknowledge({
+                serverMetrics: objectWorld.getMetrics(),
+                activePlayerCount: players.size,
+            });
+        }
+    });
+
+    socket.on('world:objects:request', async (request = {}) => {
+        const p = players.get(socket.id);
+        if (!p || typeof request.requestId !== 'string' || request.requestId.length > 96) return;
+        const requestWorldId = p.worldId;
+        const values = [request.minX, request.maxX, request.minY, request.maxY, request.minZ, request.maxZ];
+        if (!values.every(Number.isFinite) || values.some((value) => Math.abs(value) > 1e7) ||
+            request.maxX < request.minX || request.maxY < request.minY || request.maxZ < request.minZ ||
+            request.maxX - request.minX > 180 || request.maxY - request.minY > 180 || request.maxZ - request.minZ > 180) {
+            socket.emit('world:objects:error', { requestId: request.requestId, worldId: requestWorldId, message: 'Invalid region bounds.' });
+            return;
+        }
+        try {
+            // Trim exact chunk-boundary max edges to half-open intervals and omit
+            // extra cell padding so adjacent visual regions do not overlap chunks.
+            const queryBounds = {
+                minX: request.minX,
+                maxX: Math.max(request.minX, request.maxX - 1e-4),
+                minY: request.minY,
+                maxY: Math.max(request.minY, request.maxY - 1e-4),
+                minZ: request.minZ,
+                maxZ: Math.max(request.minZ, request.maxZ - 1e-4),
+            };
+            const objects = await objectWorld.getVisualObjectsInBounds(requestWorldId, queryBounds, 0);
+            socket.emit('world:objects:result', {
+                objects, requestId: request.requestId, worldId: requestWorldId,
+                mutationRevision: request.mutationRevision,
+            });
+        } catch (error) {
+            console.error('[World chunks] visual request failed:', error.message);
+            socket.emit('world:objects:error', { requestId: request.requestId, worldId: requestWorldId, message: 'Region data is temporarily unavailable.' });
+        }
     });
 
     // The authenticated user is on socket.request.user (set by Passport).
@@ -826,7 +906,7 @@ io.on("connection", async (socket) => {
         data: { lastWorldId: activeWorld.id },
     });
     dbUser.lastWorldId = activeWorld.id;
-    await objectWorld.ensureWorldLoaded(activeWorld.id);
+    await objectWorld.initializeWorld(activeWorld.id);
     await objectWorld.ensureWorldAnchor(activeWorld);
 
     let savedPosition = await prisma.worldPosition.findUnique({
@@ -844,6 +924,8 @@ io.on("connection", async (socket) => {
     player.baseCanBuild = await canEditWorldBase(activeWorld, dbUser.id, player.isAdmin);
     player.canBuild = Boolean(player.baseCanBuild && (player.isAdmin ||
         isOutsideProtectedArea(activeWorld, player.position.x, player.position.z)));
+
+    await objectWorld.ensureChunksForBounds(activeWorld.id, playerNeighborhoodBounds(spawnPosition));
 
     players.set(socket.id, player);
     socket.join(worldRoom(activeWorld.id));
@@ -881,8 +963,9 @@ io.on("connection", async (socket) => {
         playerCount: activeWorldPlayerCount,
     });
 
-    // 2. Send the placed objects for this world.
-    socket.emit("world_state", { objects: objectWorld.getAllObjects(activeWorld.id) });
+    // 2. Signal that initial world setup is ready. Visual objects arrive via
+    // bounded regional requests from the browser as the camera moves.
+    socket.emit("world_state", { objects: [] });
 
     // 3. Send the list of other players currently connected.
     const otherPlayers = [];
@@ -900,12 +983,17 @@ io.on("connection", async (socket) => {
     // PLAYER RESPAWN (DEATH / VOID FALL)
     // --------------------------------------------------
 
-    socket.on("player:respawn", () => {
+    socket.on("player:respawn", async () => {
         const p = players.get(socket.id);
         if (!p) return;
 
         const currentWorld = worldsById.get(p.worldId);
         const spawnPosition = getWorldSpawnPosition(currentWorld);
+        try {
+            await objectWorld.ensureChunksForBounds(currentWorld.id, playerNeighborhoodBounds(spawnPosition));
+        } catch (error) {
+            console.error("[World chunks] respawn prefetch failed:", error.message);
+        }
         p.physics.position.x = spawnPosition.x;
         p.physics.position.y = spawnPosition.y;
         p.physics.position.z = spawnPosition.z;
@@ -928,12 +1016,17 @@ io.on("connection", async (socket) => {
         console.log(`${p.name} respawned in ${currentWorld.name} at (${spawnPosition.x}, ${spawnPosition.y}, ${spawnPosition.z})`);
     });
 
-    socket.on("player:center", () => {
+    socket.on("player:center", async () => {
         const p = players.get(socket.id);
         const currentWorld = p && worldsById.get(p.worldId);
         if (!p || !currentWorld) return;
 
         const spawnPosition = getWorldSpawnPosition(currentWorld);
+        try {
+            await objectWorld.ensureChunksForBounds(currentWorld.id, playerNeighborhoodBounds(spawnPosition));
+        } catch (error) {
+            console.error("[World chunks] center prefetch failed:", error.message);
+        }
         p.physics.position.x = spawnPosition.x;
         p.physics.position.y = spawnPosition.y;
         p.physics.position.z = spawnPosition.z;
@@ -1000,7 +1093,7 @@ io.on("connection", async (socket) => {
                 return;
             }
             worldsById.set(targetWorld.id, targetWorld);
-            await objectWorld.ensureWorldLoaded(targetWorld.id);
+            await objectWorld.initializeWorld(targetWorld.id);
             await objectWorld.ensureWorldAnchor(targetWorld);
             if (targetWorld.id === p.worldId) {
                 socket.emit("world:travel_result", { success: true, message: `You're already in ${targetWorld.name}.` });
@@ -1029,6 +1122,7 @@ io.on("connection", async (socket) => {
                 await saveWorldPosition(p.userId, targetWorld.id, savedPosition);
             }
             const destination = savedPosition || getWorldSpawnPosition(targetWorld);
+            await objectWorld.ensureChunksForBounds(targetWorld.id, playerNeighborhoodBounds(destination));
             p.worldId = targetWorld.id;
             p.physics.position.x = destination.x;
             p.physics.position.y = destination.y;
@@ -1067,7 +1161,7 @@ io.on("connection", async (socket) => {
                 playerCount: destinationPlayers.length,
                 position: destination,
             });
-            socket.emit("world_state", { objects: objectWorld.getAllObjects(targetWorld.id), replace: true });
+            socket.emit("world_state", { objects: [], replace: true });
             socket.emit("players_state", {
                 players: destinationPlayers.filter((other) => other.id !== p.id).map(getPublicPlayerState),
             });
@@ -1130,7 +1224,7 @@ io.on("connection", async (socket) => {
     socket.on("object:remove", async (data) => {
         if (!data || !objectWorld.isValidGridPosition(data.x, data.y, data.z)) return;
         const currentWorld = worldsById.get(player.worldId);
-        const object = objectWorld.getObjectAtCell(player.worldId, data.x, data.y, data.z);
+        const object = await objectWorld.getObjectAtCell(player.worldId, data.x, data.y, data.z);
         const reject = (reason) => socket.emit("request_rejected", { action: "object:remove", reason, requestId: data.requestId });
         if (!object) {
             reject("No object found there.");
@@ -1160,18 +1254,18 @@ io.on("connection", async (socket) => {
         }
     });
 
-    socket.on("object:interact", (data) => {
+    socket.on("object:interact", async (data) => {
         const p = players.get(socket.id);
         const objectId = typeof data?.objectId === 'string' ? data.objectId : '';
         if (!p || !objectId) return;
         const currentWorld = worldsById.get(p.worldId);
         if (!currentWorld) return;
-        const object = objectWorld.getObject(currentWorld.id, objectId);
+        const object = await objectWorld.getObject(currentWorld.id, objectId);
         if (!object || !isPlayerFacingInteractable(p, object)) return;
 
         // Type-specific actions plug into the shared proximity/facing system.
         const behavior = objectCatalog.getObject(object.type)?.interaction?.behavior;
-        INTERACTION_HANDLERS.get(behavior)?.(currentWorld.id, objectId);
+        await INTERACTION_HANDLERS.get(behavior)?.(currentWorld.id, objectId);
     });
 
     // --------------------------------------------------
@@ -1307,14 +1401,15 @@ io.on("connection", async (socket) => {
 // --------------------------------------------------
 
 async function start() {
-    // Prepare the shared world and load its persistent object grid.
+    // Initialize world metadata and anchors only. Spatial object data is loaded
+    // on demand around players and requested visual regions.
     await ensureDefaultWorld();
     // Keep every existing home-world anchor aligned with the current grid-unit
     // footprint before clients can join or travel there.
     const existingWorlds = await prisma.world.findMany();
     for (const worldRecord of existingWorlds) {
         worldsById.set(worldRecord.id, worldRecord);
-        await objectWorld.ensureWorldLoaded(worldRecord.id);
+        await objectWorld.initializeWorld(worldRecord.id);
         await objectWorld.ensureWorldAnchor(worldRecord);
     }
     await prisma.user.updateMany({ where: { hasSpawned: null }, data: { hasSpawned: true } });

@@ -751,15 +751,31 @@
             transform: translateX(-50%);
             z-index: 25;
             display: flex;
+            flex-direction: column;
             align-items: center;
-            gap: 12px;
+            gap: 4px;
+            padding: 6px 12px;
+            border-radius: 8px;
+            background: rgba(12, 16, 24, 0.56);
+            backdrop-filter: blur(6px);
             color: #f3f4f6;
             font-family: var(--hud-font-family);
-            font-size: 0.74rem;
-            line-height: 1.2;
+            font-size: 0.72rem;
+            line-height: 1.25;
             text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
             pointer-events: none;
             white-space: nowrap;
+        }
+
+        .stats-row {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        .stats-subrow {
+            font-size: 0.66rem;
+            color: #cbd5e1;
         }
 
         #game-stats[hidden] { display: none; }
@@ -1603,8 +1619,14 @@
         </div>
 
         <div id="game-stats" aria-live="off" hidden>
-            <span id="stats-fps">FPS: --</span>
-            <span id="stats-ping">Ping: -- ms</span>
+            <div class="stats-row">
+                <span id="stats-fps">FPS: --</span>
+                <span id="stats-ping">Ping: -- ms</span>
+                <span id="stats-frame">Frame: -- ms</span>
+                <span id="stats-draws">Draws: --</span>
+            </div>
+            <div class="stats-row stats-subrow" id="stats-client-stream">Objects: -- | Regions: -- | Mem: --</div>
+            <div class="stats-row stats-subrow" id="stats-server-stream">Server: --</div>
         </div>
 
         <!-- Chat hint -->
@@ -1639,6 +1661,12 @@
         import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
         import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
         import { CSM } from 'three/addons/csm/CSM.js';
+        import {
+            WorldStreamingManager,
+            distanceToBounds,
+            nearestPointOnBounds,
+            computeObjectFade,
+        } from './worldStreaming.mjs';
         import { CLOUDS_COMMON_GLSL, VOL_RES } from './vendor/fx-lab-clouds/atmosphere.js';
         import { bakeCloudNoiseVolume, CLOUDS_FRAGMENT_SHADER } from './vendor/fx-lab-clouds/clouds.js';
 
@@ -1657,6 +1685,23 @@
         const CAMERA_COLLISION_STEP = 0.08;   // Sweep spacing along the camera boom.
         const CAMERA_COLLISION_MARGIN = 0.12; // Extra pull-in after the first obstruction.
         const CAMERA_COLLISION_RECOVERY_SPEED = 5.0; // Smoothly extend the camera after an obstruction clears.
+        const FOG_CONFIG = window.FOG_CONFIG = {
+            enabled: true,
+            fogStart: 25,
+            fogEnd: 40,
+            fadeStart: 40,
+            cullDistance: 50,
+            fadeContourWithFog: true,
+        };
+        const STREAMING_CONFIG = window.STREAMING_CONFIG = {
+            regionSize: 32,
+            verticalSliceHeight: 32,
+            loadMargin: 8,     // 50 cullDistance + 8 loadMargin = 58 loadDistance
+            unloadMargin: 20,  // 58 loadDistance + 20 unloadMargin = 78 unloadDistance
+            evaluationMs: 300,
+            maxConcurrentRequests: 4,
+            retryDelayMs: 700,
+        };
         const CAMERA_AVOIDANCE = window.CAMERA_AVOIDANCE = {
             collisionRadius: CAMERA_COLLISION_RADIUS,
             minimumDistance: 0.15,
@@ -1929,11 +1974,12 @@
                 let isGameReady = false;
                 let receivedWelcome = false;
                 let receivedWorldState = false;
+                let receivedInitialStream = false;
                 let framesRendered = 0;
 
                 function checkGameReady() {
                     if (isGameReady) return;
-                    if (receivedWelcome && receivedWorldState) {
+                    if (receivedWelcome && receivedWorldState && receivedInitialStream) {
                         const onRenderFrame = () => {
                             framesRendered++;
                             if (framesRendered >= 2) {
@@ -1960,6 +2006,7 @@
 
             const canvas = document.getElementById('game-canvas');
             const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+            renderer.info.autoReset = false;
             renderer.setPixelRatio(window.devicePixelRatio);
             renderer.setSize(window.innerWidth, window.innerHeight);
             renderer.shadowMap.enabled = true;
@@ -1970,7 +2017,19 @@
             // Labels and chat render after the remove-mode outline.
             const textOverlayScene = new THREE.Scene();
             scene.background = null;
-            scene.fog = new THREE.Fog(0xffb4b1, 55, 105);
+            scene.fog = new THREE.Fog(
+                0xffb4b1,
+                FOG_CONFIG.enabled ? FOG_CONFIG.fogStart : 1e6,
+                FOG_CONFIG.enabled ? FOG_CONFIG.fogEnd : 1e6
+            );
+            const WORLD_FOG_UNIFORMS = {
+                uFogEnabled: { value: FOG_CONFIG.enabled ? 1.0 : 0.0 },
+                uFogColor: { value: new THREE.Color(0xffb4b1) },
+                uFogStart: { value: FOG_CONFIG.fogStart },
+                uFogEnd: { value: FOG_CONFIG.fogEnd },
+                uFadeStart: { value: FOG_CONFIG.fadeStart },
+                uCullDistance: { value: FOG_CONFIG.cullDistance },
+            };
             const moonSurfaceTexture = new THREE.TextureLoader().load('/assets/moon-lroc-2k.jpg');
             moonSurfaceTexture.colorSpace = THREE.SRGBColorSpace;
             const skyUniforms = {
@@ -2186,6 +2245,15 @@
                             uDepthThreshold: { value: new THREE.Vector2(...CONTOUR_SETTINGS.depthThreshold) },
                             uContourOpacity: { value: CONTOUR_SETTINGS.opacity },
                             uContourWidth: { value: CONTOUR_SETTINGS.width },
+                            uTanHalfFovAspect: {
+                                value: new THREE.Vector2(
+                                    Math.tan(THREE.MathUtils.degToRad(targetCamera.fov * 0.5)) * targetCamera.aspect,
+                                    Math.tan(THREE.MathUtils.degToRad(targetCamera.fov * 0.5))
+                                ),
+                            },
+                            uFogStart: { value: FOG_CONFIG.fogStart },
+                            uFogEnd: { value: FOG_CONFIG.fogEnd },
+                            uFadeContourWithFog: { value: (FOG_CONFIG.enabled && FOG_CONFIG.fadeContourWithFog) ? 1.0 : 0.0 },
                         },
                         vertexShader: `
                             varying vec2 vUv;
@@ -2204,6 +2272,10 @@
                             uniform vec2 uDepthThreshold;
                             uniform float uContourOpacity;
                             uniform float uContourWidth;
+                            uniform vec2 uTanHalfFovAspect;
+                            uniform float uFogStart;
+                            uniform float uFogEnd;
+                            uniform float uFadeContourWithFog;
                             varying vec2 vUv;
 
                             float linearDepth(float depth) {
@@ -2215,6 +2287,7 @@
                             void main() {
                                 vec3 centerNormal = normalize(texture2D(tNormal, vUv).xyz * 2.0 - 1.0);
                                 float centerDepth = linearDepth(texture2D(tDepth, vUv).x);
+                                float minDepth = centerDepth;
                                 float normalEdge = 0.0;
                                 float depthEdge = 0.0;
                                 vec2 texel = uContourWidth / uResolution;
@@ -2225,6 +2298,7 @@
                                         vec2 sampleUv = vUv + vec2(float(x), float(y)) * texel;
                                         vec3 sampleNormal = normalize(texture2D(tNormal, sampleUv).xyz * 2.0 - 1.0);
                                         float sampleDepth = linearDepth(texture2D(tDepth, sampleUv).x);
+                                        minDepth = min(minDepth, sampleDepth);
                                         normalEdge = max(normalEdge, 1.0 - dot(centerNormal, sampleNormal));
                                         float relativeDepth = abs(centerDepth - sampleDepth) / max(min(centerDepth, sampleDepth), 0.1);
                                         depthEdge = max(depthEdge, relativeDepth);
@@ -2235,8 +2309,11 @@
                                     smoothstep(uNormalThreshold.x, uNormalThreshold.y, normalEdge),
                                     smoothstep(uDepthThreshold.x, uDepthThreshold.y, depthEdge)
                                 );
+                                vec2 ndc = vUv * 2.0 - 1.0;
+                                float euclideanDistance = minDepth * length(vec3(ndc * uTanHalfFovAspect, -1.0));
+                                float fogFade = 1.0 - smoothstep(uFogStart, uFogEnd, euclideanDistance) * uFadeContourWithFog;
                                 vec4 color = texture2D(tDiffuse, vUv);
-                                color.rgb = mix(color.rgb, vec3(0.0), contour * uContourOpacity);
+                                color.rgb = mix(color.rgb, vec3(0.0), contour * uContourOpacity * fogFade);
                                 gl_FragColor = color;
                             }
                         `,
@@ -2247,6 +2324,9 @@
                 setSize(width, height) {
                     this.normalTarget.setSize(width, height);
                     this.contourMaterial.uniforms.uResolution.value.set(width, height);
+                    const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
+                    const aspect = height > 0 ? width / height : 1;
+                    this.contourMaterial.uniforms.uTanHalfFovAspect.value.set(tanHalfFov * aspect, tanHalfFov);
                 }
 
                 render(renderingRenderer, writeBuffer, readBuffer) {
@@ -2268,7 +2348,7 @@
                             material && (material.visible === false || material.colorWrite === false ||
                                 material.opacity <= 0.02 || (material.transparent && material.opacity < 0.98))
                         );
-                        if (object.visible && (object.isSprite || hasOnlyNonSolidMaterials)) {
+                        if (object.visible && (object.isSprite || hasOnlyNonSolidMaterials || object.userData.isFadingOut)) {
                             hiddenContourHelpers.push(object);
                             object.visible = false;
                         }
@@ -3070,17 +3150,49 @@
                     .lerp(new THREE.Color('#202b43'), night);
                 const fogColor = horizonColor.lerp(new THREE.Color(tint), 0.16 * twilight);
                 if (scene.fog) scene.fog.color.copy(fogColor);
+                WORLD_FOG_UNIFORMS.uFogColor.value.copy(fogColor);
                 cloudPass.cloudMaterial.uniforms.uCoverage.value = skyCloudCoverage;
                 cloudPass.cloudMaterial.uniforms.uCloudThickness.value = skyCloudThickness;
                 cloudPass.compositeMaterial.uniforms.uCloudCoverage.value = skyCloudCoverage;
             }
             window.applySkyAppearance = applySkyAppearance;
 
-            function setupCsmShadowMaterial(material) {
+            function applyFogConfig(settings = {}) {
+                Object.assign(FOG_CONFIG, settings);
+                const enabled = Boolean(FOG_CONFIG.enabled);
+                WORLD_FOG_UNIFORMS.uFogEnabled.value = enabled ? 1.0 : 0.0;
+                WORLD_FOG_UNIFORMS.uFogStart.value = FOG_CONFIG.fogStart;
+                WORLD_FOG_UNIFORMS.uFogEnd.value = FOG_CONFIG.fogEnd;
+                WORLD_FOG_UNIFORMS.uFadeStart.value = FOG_CONFIG.fadeStart;
+                WORLD_FOG_UNIFORMS.uCullDistance.value = FOG_CONFIG.cullDistance;
+                if (scene.fog) {
+                    scene.fog.near = enabled ? FOG_CONFIG.fogStart : 1e6;
+                    scene.fog.far = enabled ? FOG_CONFIG.fogEnd : 1e6;
+                }
+                if (sceneContourPass?.contourMaterial?.uniforms) {
+                    sceneContourPass.contourMaterial.uniforms.uFogStart.value = FOG_CONFIG.fogStart;
+                    sceneContourPass.contourMaterial.uniforms.uFogEnd.value = FOG_CONFIG.fogEnd;
+                    sceneContourPass.contourMaterial.uniforms.uFadeContourWithFog.value =
+                        (enabled && FOG_CONFIG.fadeContourWithFog) ? 1.0 : 0.0;
+                }
+                return { ...FOG_CONFIG };
+            }
+            window.applyFogConfig = applyFogConfig;
+
+            function setupCsmShadowMaterial(material, fadeUniform = null) {
+                if (!material.userData.uObjectFade) {
+                    material.userData.uObjectFade = fadeUniform || { value: 1.0 };
+                }
+                if (material.userData.baseTransparent === undefined) {
+                    material.userData.baseTransparent = Boolean(material.transparent);
+                }
+                if (material.userData.baseDepthWrite === undefined) {
+                    material.userData.baseDepthWrite = material.depthWrite !== false;
+                }
                 csm.setupMaterial(material);
                 const csmCompile = material.onBeforeCompile;
                 material.onBeforeCompile = (shader, renderer) => {
-                    csmCompile(shader, renderer);
+                    if (typeof csmCompile === 'function') csmCompile(shader, renderer);
                     shader.uniforms.uShadowFadeStart = {
                         value: THREE.MathUtils.clamp(
                             Number(SHADOW_SETTINGS.fadeStartDistance) / Math.max(1, Number(SHADOW_SETTINGS.maxDistance)),
@@ -3088,10 +3200,36 @@
                             1
                         ),
                     };
+                    shader.uniforms.uWorldFogEnabled = WORLD_FOG_UNIFORMS.uFogEnabled;
+                    shader.uniforms.uObjectFade = material.userData.uObjectFade;
+                    shader.vertexShader = shader.vertexShader.replace(
+                        '#include <fog_vertex>',
+                        `#ifdef USE_FOG
+                            vFogDepth = length( mvPosition.xyz );
+                        #endif`
+                    );
+                    shader.fragmentShader = shader.fragmentShader
+                        .replace(
+                            '#include <fog_pars_fragment>',
+                            `#include <fog_pars_fragment>
+                            uniform float uWorldFogEnabled;
+                            uniform float uObjectFade;`
+                        )
+                        .replace(
+                            '#include <fog_fragment>',
+                            `#ifdef USE_FOG
+                                float worldFogFactor = smoothstep( fogNear, fogFar, vFogDepth ) * uWorldFogEnabled;
+                                gl_FragColor.rgb = mix( gl_FragColor.rgb, fogColor, worldFogFactor );
+                            #endif
+                            if ( uObjectFade < 0.999 ) {
+                                gl_FragColor.a *= uObjectFade;
+                                if ( gl_FragColor.a <= 0.002 ) discard;
+                            }`
+                        );
                 };
                 // Cascades overlap and cross-fade in the CSM shader. A second
                 // fade at each map edge creates unshadowed seams between them.
-                material.customProgramCacheKey = () => 'csm-distance-fade-v3';
+                material.customProgramCacheKey = () => 'csm-distance-fade-v4-perpixel-fog';
             }
 
             // Shared stepped lighting ramp for the game's cel-shaded materials.
@@ -3110,10 +3248,12 @@
             const cartoonMaterialPairs = new Map();
 
             function makeToonMaterial(options = {}) {
-                const toonMaterial = new THREE.MeshToonMaterial({ ...options, gradientMap: toonGradient });
-                const smoothMaterial = new THREE.MeshLambertMaterial(options);
-                setupCsmShadowMaterial(toonMaterial);
-                setupCsmShadowMaterial(smoothMaterial);
+                const { fadeUniform = null, ...materialOptions } = options;
+                const sharedFade = fadeUniform || { value: 1.0 };
+                const toonMaterial = new THREE.MeshToonMaterial({ ...materialOptions, gradientMap: toonGradient });
+                const smoothMaterial = new THREE.MeshLambertMaterial(materialOptions);
+                setupCsmShadowMaterial(toonMaterial, sharedFade);
+                setupCsmShadowMaterial(smoothMaterial, sharedFade);
                 cartoonMaterialPairs.set(toonMaterial, smoothMaterial);
                 cartoonMaterialPairs.set(smoothMaterial, toonMaterial);
                 return cartoonStyleEnabled ? toonMaterial : smoothMaterial;
@@ -3487,6 +3627,39 @@
             const occupiedCellToObject = new Map();
             const occupiedCellMeshes = new Map();
             const objectVisualMeshes = new Map();
+            const worldStreaming = new WorldStreamingManager({
+                regionSize: STREAMING_CONFIG.regionSize,
+                verticalSliceHeight: STREAMING_CONFIG.verticalSliceHeight,
+                loadDistance: FOG_CONFIG.cullDistance + STREAMING_CONFIG.loadMargin,
+                unloadDistance: FOG_CONFIG.cullDistance + STREAMING_CONFIG.loadMargin + STREAMING_CONFIG.unloadMargin,
+                evaluationMs: STREAMING_CONFIG.evaluationMs,
+                maxConcurrentRequests: STREAMING_CONFIG.maxConcurrentRequests,
+                retryDelayMs: STREAMING_CONFIG.retryDelayMs,
+            });
+            window.worldStreaming = worldStreaming;
+            window.applyStreamingConfig = (settings = {}) => {
+                Object.assign(STREAMING_CONFIG, settings);
+                const loadDistance = FOG_CONFIG.cullDistance + STREAMING_CONFIG.loadMargin;
+                const unloadDistance = loadDistance + STREAMING_CONFIG.unloadMargin;
+                worldStreaming.configure({
+                    loadDistance,
+                    unloadDistance,
+                    evaluationMs: STREAMING_CONFIG.evaluationMs,
+                    maxConcurrentRequests: STREAMING_CONFIG.maxConcurrentRequests,
+                    retryDelayMs: STREAMING_CONFIG.retryDelayMs,
+                });
+                return { ...STREAMING_CONFIG, loadDistance, unloadDistance };
+            };
+            const streamingRuntimeStats = {
+                visibleObjectCount: 0,
+                fadingObjectCount: 0,
+                culledObjectCount: 0,
+                lastVisibilityUpdateMs: 0,
+                lastServerMetrics: null,
+                lastFrameMs: 0,
+                lastRenderCalls: 0,
+                lastRenderTriangles: 0,
+            };
             // Interactions are registered by object type so new interactable
             // objects can join this system without changing target selection.
             const INTERACTABLES = new Map([
@@ -3612,7 +3785,8 @@
                                 });
                             }
                             const material = sourceMaterial.clone();
-                            setupCsmShadowMaterial(material);
+                            material.fog = true;
+                            setupCsmShadowMaterial(material, group.userData.uObjectFade);
                             return material;
                         });
                         if (ghost) {
@@ -3637,6 +3811,11 @@
                         });
                     }
                     group.add(model);
+                    if (!ghost) {
+                        group.userData.boundsDirty = true;
+                        updateObjectWorldBounds(group);
+                        applyObjectDistanceVisibility(group.userData.objectId, group, camera.position);
+                    }
                     if (gltf.animations?.length) {
                         const mixer = new THREE.AnimationMixer(model);
                         const openClip = gltf.animations.find((clip) => clip.name.toLowerCase().includes('open'));
@@ -3668,9 +3847,155 @@
                 });
             }
 
-            function makePlaceholderObject(definition) {
+            function computeObjectCatalogWorldBounds(object, definition, targetBox = new THREE.Box3()) {
+                targetBox.makeEmpty();
+                const rotation = Number.isInteger(object?.rotation) ? ((object.rotation % 8) + 8) % 8 : 0;
+                const cells = definition ? getRotatedObjectCells(definition, rotation) : [];
+                const half = GRID_CELL_SIZE * 0.5;
+                if (cells.length) {
+                    let minX = Infinity, minY = Infinity, minZ = Infinity;
+                    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+                    for (const [dx, dy, dz] of cells) {
+                        const wx = (object.gridX + dx) * GRID_CELL_SIZE;
+                        const wy = (object.gridY + dy) * GRID_CELL_SIZE;
+                        const wz = (object.gridZ + dz) * GRID_CELL_SIZE;
+                        if (wx - half < minX) minX = wx - half;
+                        if (wy - half < minY) minY = wy - half;
+                        if (wz - half < minZ) minZ = wz - half;
+                        if (wx + half > maxX) maxX = wx + half;
+                        if (wy + half > maxY) maxY = wy + half;
+                        if (wz + half > maxZ) maxZ = wz + half;
+                    }
+                    targetBox.min.set(minX, minY, minZ);
+                    targetBox.max.set(maxX, maxY, maxZ);
+                } else {
+                    const ox = (object?.gridX || 0) * GRID_CELL_SIZE;
+                    const oy = (object?.gridY || 0) * GRID_CELL_SIZE;
+                    const oz = (object?.gridZ || 0) * GRID_CELL_SIZE;
+                    targetBox.min.set(ox - half, oy - half, oz - half);
+                    targetBox.max.set(ox + half, oy + half, oz + half);
+                }
+                return targetBox;
+            }
+
+            const _tempMeshBox = new THREE.Box3();
+            function updateObjectWorldBounds(group) {
+                if (!group) return null;
+                group.updateMatrixWorld(true);
+                const box = group.userData.worldBounds || (group.userData.worldBounds = new THREE.Box3());
+                box.makeEmpty();
+                group.traverse((node) => {
+                    if (!node.isMesh || !node.geometry) return;
+                    if (!node.geometry.boundingBox) node.geometry.computeBoundingBox();
+                    if (!node.geometry.boundingBox || node.geometry.boundingBox.isEmpty()) return;
+                    _tempMeshBox.copy(node.geometry.boundingBox).applyMatrix4(node.matrixWorld);
+                    box.union(_tempMeshBox);
+                });
+                if (box.isEmpty()) {
+                    const obj = objectsById.get(group.userData.objectId);
+                    const def = obj && objectDefinitions.get(obj.type);
+                    if (obj && def) computeObjectCatalogWorldBounds(obj, def, box);
+                }
+                group.userData.boundsDirty = false;
+                if (!box.isEmpty()) {
+                    group.userData.plainBounds = {
+                        minX: box.min.x, maxX: box.max.x,
+                        minY: box.min.y, maxY: box.max.y,
+                        minZ: box.min.z, maxZ: box.max.z,
+                    };
+                }
+                return box;
+            }
+
+            const _tempNearestVec = { x: 0, y: 0, z: 0 };
+            function applyObjectDistanceVisibility(objectId, group, cameraPos) {
+                if (!group) return { visible: false, fading: false, distance: Infinity, fade: 0 };
+                const worldBounds = (!group.userData.worldBounds || group.userData.worldBounds.isEmpty() || group.userData.boundsDirty)
+                    ? updateObjectWorldBounds(group)
+                    : group.userData.worldBounds;
+                const plainBounds = group.userData.plainBounds || {
+                    minX: worldBounds.min.x, maxX: worldBounds.max.x,
+                    minY: worldBounds.min.y, maxY: worldBounds.max.y,
+                    minZ: worldBounds.min.z, maxZ: worldBounds.max.z,
+                };
+                nearestPointOnBounds(cameraPos, plainBounds, _tempNearestVec);
+                if (!group.userData.nearestPoint) group.userData.nearestPoint = new THREE.Vector3();
+                group.userData.nearestPoint.set(_tempNearestVec.x, _tempNearestVec.y, _tempNearestVec.z);
+
+                const distance = distanceToBounds(cameraPos, plainBounds);
+                group.userData.boundsDistance = distance;
+
+                const fade = FOG_CONFIG.enabled
+                    ? computeObjectFade(distance, FOG_CONFIG.fadeStart, FOG_CONFIG.cullDistance)
+                    : 1.0;
+                group.userData.fade = fade;
+                if (group.userData.uObjectFade) {
+                    group.userData.uObjectFade.value = fade;
+                }
+
+                const isFading = fade > 0.002 && fade < 0.999;
+                const isCulled = fade <= 0.002;
+                const isPendingRemoval = pendingRemovalByObjectId.has(objectId);
+                const shouldBeVisible = !isPendingRemoval && !isCulled;
+
+                if (group.visible !== shouldBeVisible) {
+                    group.visible = shouldBeVisible;
+                }
+                if (fade < 0.99 && highlightedObjectId === objectId) {
+                    updateObjectHighlight(null);
+                }
+
+                const prevFadeState = group.userData.lastTransparentFadeState;
+                const nextFadeState = isFading ? 'fading' : 'solid';
+                if (prevFadeState !== nextFadeState) {
+                    group.userData.lastTransparentFadeState = nextFadeState;
+                    group.traverse((node) => {
+                        if (!node.isMesh || !node.material) return;
+                        node.userData.isFadingOut = isFading;
+                        const materials = Array.isArray(node.material) ? node.material : [node.material];
+                        for (const material of materials) {
+                            const paired = cartoonMaterialPairs.get(material);
+                            for (const candidate of (paired ? [material, paired] : [material])) {
+                                const targetTransparent = isFading || Boolean(candidate.userData.baseTransparent);
+                                if (candidate.transparent !== targetTransparent) {
+                                    candidate.transparent = targetTransparent;
+                                }
+                            }
+                        }
+                    });
+                } else if (isFading) {
+                    group.traverse((node) => {
+                        if (node.isMesh) node.userData.isFadingOut = true;
+                    });
+                }
+
+                return { visible: shouldBeVisible, fading: isFading, culled: isCulled, distance, fade };
+            }
+
+            function updateStreamedObjectVisibility() {
+                const started = performance.now();
+                let visibleCount = 0;
+                let fadingCount = 0;
+                let culledCount = 0;
+                for (const [objectId, group] of objectVisualMeshes) {
+                    if (group.userData.animationMixer && group.userData.doorActiveAction && !group.userData.doorActiveAction.paused) {
+                        group.userData.boundsDirty = true;
+                    }
+                    const status = applyObjectDistanceVisibility(objectId, group, camera.position);
+                    if (status.culled) culledCount++;
+                    else if (status.visible) visibleCount++;
+                    if (status.fading) fadingCount++;
+                }
+                streamingRuntimeStats.visibleObjectCount = visibleCount;
+                streamingRuntimeStats.fadingObjectCount = fadingCount;
+                streamingRuntimeStats.culledObjectCount = culledCount;
+                streamingRuntimeStats.lastVisibilityUpdateMs = Math.max(0, performance.now() - started);
+            }
+
+            function makePlaceholderObject(definition, fadeUniform = { value: 1.0 }) {
                 const group = new THREE.Group();
-                const mat = (color) => makeToonMaterial({ color });
+                group.userData.uObjectFade = fadeUniform;
+                const mat = (color) => makeToonMaterial({ color, fadeUniform });
                 const addBox = (size, position, color) => {
                     const mesh = new THREE.Mesh(new THREE.BoxGeometry(...size), mat(color));
                     mesh.position.set(...position);
@@ -3686,13 +4011,21 @@
                 const definition = objectDefinitions.get(object.type);
                 if (!definition || objectsById.has(object.id)) return;
                 const rotation = Number.isInteger(object.rotation) ? ((object.rotation % 8) + 8) % 8 : 0;
-                const group = makePlaceholderObject(definition);
+                const fadeUniform = { value: 1.0 };
+                const group = makePlaceholderObject(definition, fadeUniform);
                 const origin = new THREE.Vector3(object.gridX * GRID_CELL_SIZE, object.gridY * GRID_CELL_SIZE, object.gridZ * GRID_CELL_SIZE);
                 group.position.copy(origin).add(new THREE.Vector3(...rotateHorizontalOffset(getObjectVisualOffset(definition), rotation)));
                 group.rotation.y = -(rotation % 4) * Math.PI / 2;
                 group.scale.x = rotation >= 4 ? -1 : 1;
                 group.userData.objectId = object.id;
                 group.userData.isAnchorObject = Boolean(definition.isAnchor);
+                group.userData.worldBounds = computeObjectCatalogWorldBounds(object, definition);
+                group.userData.plainBounds = {
+                    minX: group.userData.worldBounds.min.x, maxX: group.userData.worldBounds.max.x,
+                    minY: group.userData.worldBounds.min.y, maxY: group.userData.worldBounds.max.y,
+                    minZ: group.userData.worldBounds.min.z, maxZ: group.userData.worldBounds.max.z,
+                };
+                group.userData.boundsDirty = false;
                 scene.add(group);
                 if (definition.interaction) {
                     group.updateWorldMatrix(true, false);
@@ -3701,9 +4034,14 @@
                     group.userData.interactionTargetPoint = group.localToWorld(new THREE.Vector3(...targetOffset));
                     group.userData.interactionPromptPosition = group.localToWorld(new THREE.Vector3(...promptOffset));
                 }
-                if (definition.visual.kind === 'gltf') attachCustomObjectModel(group, definition);
                 objectVisualMeshes.set(object.id, group);
                 objectsById.set(object.id, { ...object, rotation, doorOpen: Boolean(object.doorOpen) });
+                if (definition.visual.kind === 'gltf') attachCustomObjectModel(group, definition);
+                else updateObjectWorldBounds(group);
+                applyObjectDistanceVisibility(object.id, group, camera.position);
+                if (!optimistic) {
+                    worldStreaming.trackObject(object.id, group.userData.plainBounds, { force: true, focus: camera.position });
+                }
                 if (definition.isAnchor && !optimistic) {
                     const rayProxy = new THREE.Mesh(
                         new THREE.BoxGeometry(...definition.visual.size),
@@ -3942,6 +4280,14 @@
             const dustParticleGeometry = new THREE.SphereGeometry(1, 10, 8);
             const dustParticleMaterial = new THREE.ShaderMaterial({
                 glslVersion: THREE.GLSL3,
+                uniforms: {
+                    uFogColor: WORLD_FOG_UNIFORMS.uFogColor,
+                    uFogStart: WORLD_FOG_UNIFORMS.uFogStart,
+                    uFogEnd: WORLD_FOG_UNIFORMS.uFogEnd,
+                    uFadeStart: WORLD_FOG_UNIFORMS.uFadeStart,
+                    uCullDistance: WORLD_FOG_UNIFORMS.uCullDistance,
+                    uFogEnabled: WORLD_FOG_UNIFORMS.uFogEnabled,
+                },
                 vertexShader: `
                     in float aParticleOpacity;
                     in float aParticleSeed;
@@ -3965,6 +4311,12 @@
                     }
                 `,
                 fragmentShader: `
+                    uniform vec3 uFogColor;
+                    uniform float uFogStart;
+                    uniform float uFogEnd;
+                    uniform float uFadeStart;
+                    uniform float uCullDistance;
+                    uniform float uFogEnabled;
                     in vec3 vViewNormal;
                     in vec3 vViewPosition;
                     in vec3 vLocalPosition;
@@ -3979,16 +4331,20 @@
                     }
                     void main() {
                         vec3 normal = normalize(vViewNormal);
-                        vec3 viewDirection = normalize(vViewPosition);
+                        float dist = length(vViewPosition);
+                        vec3 viewDirection = vViewPosition / max(dist, 0.0001);
                         float facing = max(dot(normal, viewDirection), 0.0);
                         float softEdge = smoothstep(0.0, 0.72, facing);
                         float broadNoise = sin(dot(vLocalPosition, vec3(17.1, 23.7, 19.3)) + vParticleSeed * 6.283);
                         float fineNoise = hash31(floor((vLocalPosition + 1.0) * 9.0 + vParticleSeed * 31.0));
                         float density = clamp(0.82 + broadNoise * 0.10 + (fineNoise - 0.5) * 0.16, 0.48, 1.0);
-                        float alpha = vParticleOpacity * softEdge * density;
+                        float distanceFade = 1.0 - smoothstep(uFadeStart, uCullDistance, dist) * uFogEnabled;
+                        float alpha = vParticleOpacity * softEdge * density * distanceFade;
                         if (alpha < 0.008) discard;
                         vec3 lightTint = mix(vec3(0.72), vec3(1.04), facing);
-                        outColor = vec4(vParticleColor * lightTint, alpha);
+                        vec3 litColor = vParticleColor * lightTint;
+                        float fogFactor = smoothstep(uFogStart, uFogEnd, dist) * uFogEnabled;
+                        outColor = vec4(mix(litColor, uFogColor, fogFactor), alpha);
                     }
                 `,
                 transparent: true,
@@ -4208,7 +4564,12 @@
 
             const clientCollisionSource = {
                 getColliders(bounds) {
-                    const found = [];
+                    const center = {
+                        x: (bounds.minX + bounds.maxX) * 0.5,
+                        y: (bounds.minY + bounds.maxY) * 0.5,
+                        z: (bounds.minZ + bounds.maxZ) * 0.5,
+                    };
+                    const found = worldStreaming.getUnloadedRegionBarriers(bounds, center);
                     for (const object of objectsById.values()) {
                         const def = objectDefinitions.get(object.type);
                         const origin = [object.gridX * GRID_CELL_SIZE, object.gridY * GRID_CELL_SIZE, object.gridZ * GRID_CELL_SIZE];
@@ -4224,6 +4585,114 @@
                     return found;
                 },
             };
+
+            const streamingDebugGroup = new THREE.Group();
+            const streamingDebugRingGeom = new THREE.BufferGeometry();
+            {
+                const segs = 64;
+                const pts = [];
+                for (let i = 0; i <= segs; i++) {
+                    const a = (i / segs) * Math.PI * 2;
+                    pts.push(new THREE.Vector3(Math.cos(a), 0, Math.sin(a)));
+                }
+                streamingDebugRingGeom.setFromPoints(pts);
+            }
+            const streamingDebugPointGeom = new THREE.SphereGeometry(0.18, 8, 6);
+            const streamingDebugMats = {
+                regionLoaded: new THREE.LineBasicMaterial({ color: 0x22c55e, transparent: true, opacity: 0.55, depthTest: false }),
+                regionLoading: new THREE.LineBasicMaterial({ color: 0xfacc15, transparent: true, opacity: 0.85, depthTest: false }),
+                regionIdle: new THREE.LineBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.35, depthTest: false }),
+                boundsVisible: new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.65, depthTest: false }),
+                boundsFading: new THREE.LineBasicMaterial({ color: 0xe879f9, transparent: true, opacity: 0.9, depthTest: false }),
+                boundsCulled: new THREE.LineBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.35, depthTest: false }),
+                ringFogStart: new THREE.LineBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.65, depthTest: false }),
+                ringFadeStart: new THREE.LineBasicMaterial({ color: 0xfb923c, transparent: true, opacity: 0.75, depthTest: false }),
+                ringCull: new THREE.LineBasicMaterial({ color: 0xf43f5e, transparent: true, opacity: 0.85, depthTest: false }),
+                ringLoad: new THREE.LineBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.55, depthTest: false }),
+                nearestPoint: new THREE.MeshBasicMaterial({ color: 0xe879f9, depthTest: false, toneMapped: false }),
+                cameraPoint: new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false, toneMapped: false }),
+            };
+            let streamingDebugEnabled = false;
+            let streamingDebugLastUpdate = -Infinity;
+            function updateStreamingDebugVisuals(force = false) {
+                if (!streamingDebugEnabled) return;
+                const now = performance.now();
+                if (!force && now - streamingDebugLastUpdate < 120) return;
+                streamingDebugLastUpdate = now;
+
+                streamingDebugGroup.clear();
+                const groundY = Math.max(-5, localPos.y - 0.85);
+                const addRing = (radius, material) => {
+                    const ring = new THREE.Line(streamingDebugRingGeom, material);
+                    ring.position.set(camera.position.x, groundY, camera.position.z);
+                    ring.scale.set(radius, 1, radius);
+                    ring.userData.excludeFromContours = true;
+                    ring.renderOrder = 19;
+                    streamingDebugGroup.add(ring);
+                };
+                addRing(FOG_CONFIG.fogStart, streamingDebugMats.ringFogStart);
+                addRing(FOG_CONFIG.fadeStart, streamingDebugMats.ringFadeStart);
+                addRing(FOG_CONFIG.cullDistance, streamingDebugMats.ringCull);
+                addRing(worldStreaming.loadDistance, streamingDebugMats.ringLoad);
+
+                const camMarker = new THREE.Mesh(streamingDebugPointGeom, streamingDebugMats.cameraPoint);
+                camMarker.position.copy(camera.position);
+                camMarker.userData.excludeFromContours = true;
+                camMarker.renderOrder = 21;
+                streamingDebugGroup.add(camMarker);
+
+                for (const region of worldStreaming.getDebugRegions()) {
+                    const b = region.bounds;
+                    const box = new THREE.LineSegments(collisionDebugGeometry,
+                        region.status === 'loaded' ? streamingDebugMats.regionLoaded
+                        : region.status === 'loading' ? streamingDebugMats.regionLoading
+                        : streamingDebugMats.regionIdle
+                    );
+                    box.position.set((b.minX + b.maxX) / 2, (b.minY + b.maxY) / 2, (b.minZ + b.maxZ) / 2);
+                    box.scale.set(b.maxX - b.minX, b.maxY - b.minY, b.maxZ - b.minZ);
+                    box.userData.excludeFromContours = true;
+                    box.renderOrder = 18;
+                    streamingDebugGroup.add(box);
+                }
+
+                for (const [, group] of objectVisualMeshes) {
+                    const b = group.userData.worldBounds;
+                    if (!b || b.isEmpty()) continue;
+                    const fade = group.userData.fade ?? 1;
+                    const mat = fade <= 0.002 ? streamingDebugMats.boundsCulled
+                        : fade < 0.999 ? streamingDebugMats.boundsFading
+                        : streamingDebugMats.boundsVisible;
+                    const box = new THREE.LineSegments(collisionDebugGeometry, mat);
+                    box.position.set((b.min.x + b.max.x) / 2, (b.min.y + b.max.y) / 2, (b.min.z + b.max.z) / 2);
+                    box.scale.set(Math.max(0.05, b.max.x - b.min.x), Math.max(0.05, b.max.y - b.min.y), Math.max(0.05, b.max.z - b.min.z));
+                    box.userData.excludeFromContours = true;
+                    box.renderOrder = 19;
+                    streamingDebugGroup.add(box);
+
+                    if (fade < 0.999 && group.userData.nearestPoint) {
+                        const marker = new THREE.Mesh(streamingDebugPointGeom, streamingDebugMats.nearestPoint);
+                        marker.position.copy(group.userData.nearestPoint);
+                        marker.userData.excludeFromContours = true;
+                        marker.renderOrder = 21;
+                        streamingDebugGroup.add(marker);
+                    }
+                }
+            }
+
+            function setStreamingDebugEnabled(enabled) {
+                streamingDebugEnabled = Boolean(enabled);
+                if (streamingDebugEnabled) {
+                    if (!streamingDebugGroup.parent) scene.add(streamingDebugGroup);
+                    streamingDebugGroup.visible = true;
+                    updateStreamingDebugVisuals(true);
+                    showToast('Showing world streaming & fog debug visuals.');
+                } else {
+                    streamingDebugGroup.clear();
+                    streamingDebugGroup.visible = false;
+                    showToast('Hid streaming & fog debug visuals.');
+                }
+            }
+            window.setStreamingDebugEnabled = setStreamingDebugEnabled;
 
             const collisionDebugGroup = new THREE.Group();
             const collisionDebugBoxGeometry = new THREE.BoxGeometry(1, 1, 1);
@@ -4361,7 +4830,6 @@
             const remotePlayers = new Map();
 
             const remoteGeometry = new THREE.BoxGeometry(0.6, 1.8, 0.6);
-            const remoteMaterial = makeToonMaterial({ color: 0xff6b35 });
             const PLAYER_NAME_TAG_OFFSET = window.PLAYER_NAME_TAG_OFFSET = { x: 0, y: -1.2, z: 0 };
 
             function createRemoteNameTag(name) {
@@ -4421,7 +4889,9 @@
 
             function addRemotePlayer(playerData) {
                 if (remotePlayers.has(playerData.id)) return;
-                const mesh = new THREE.Mesh(remoteGeometry, remoteMaterial);
+                const fadeUniform = { value: 1.0 };
+                const material = makeToonMaterial({ color: 0xff6b35, fadeUniform });
+                const mesh = new THREE.Mesh(remoteGeometry, material);
                 // Position is capsule center, matching the centered BoxGeometry.
                 mesh.position.set(
                     playerData.position.x,
@@ -4430,9 +4900,12 @@
                 );
                 mesh.castShadow = true;
                 mesh.userData.socketId = playerData.id;
+                mesh.userData.uObjectFade = fadeUniform;
                 scene.add(mesh);
                 const remote = {
                     mesh,
+                    material,
+                    fadeUniform,
                     targetPos: { ...playerData.position },
                     snapshots: [{
                         receivedAt: performance.now(),
@@ -4454,6 +4927,11 @@
                 const data = remotePlayers.get(socketId);
                 if (data) {
                     scene.remove(data.mesh);
+                    const paired = cartoonMaterialPairs.get(data.material);
+                    cartoonMaterialPairs.delete(data.material);
+                    if (paired) cartoonMaterialPairs.delete(paired);
+                    data.material?.dispose();
+                    paired?.dispose();
                     if (data.nameTag) {
                         textOverlayScene.remove(data.nameTag);
                         data.nameTag.material.map.dispose();
@@ -5166,6 +5644,85 @@
             let sessionWasReplaced = false;
             let pendingWorldTravelResolver = null;
             let worldTravelTransitionActive = false;
+            const streamReadyWaiters = [];
+
+            function notifyStreamReadyWaiters() {
+                for (let i = streamReadyWaiters.length - 1; i >= 0; i--) {
+                    const waiter = streamReadyWaiters[i];
+                    if (worldStreaming.isRegionLoadedForPoint(waiter.position) || worldStreaming.pending.size === 0) {
+                        clearTimeout(waiter.timerId);
+                        streamReadyWaiters.splice(i, 1);
+                        waiter.resolve();
+                    }
+                }
+            }
+
+            function waitForInitialStreamingAt(position, timeoutMs = 4500) {
+                if (!worldStreaming.worldId || !socket.connected ||
+                    worldStreaming.isRegionLoadedForPoint(position) || worldStreaming.pending.size === 0) {
+                    return Promise.resolve();
+                }
+                return new Promise((resolve) => {
+                    const waiter = {
+                        position: { x: position.x, y: position.y, z: position.z },
+                        resolve,
+                        timerId: null,
+                    };
+                    waiter.timerId = setTimeout(() => {
+                        const idx = streamReadyWaiters.indexOf(waiter);
+                        if (idx >= 0) streamReadyWaiters.splice(idx, 1);
+                        resolve();
+                    }, timeoutMs);
+                    streamReadyWaiters.push(waiter);
+                });
+            }
+
+            function isObjectOutsideCullDistance(objectId) {
+                const group = objectVisualMeshes.get(objectId);
+                if (!group) return true;
+                const dist = group.userData.boundsDistance;
+                return !Number.isFinite(dist) || dist >= FOG_CONFIG.cullDistance;
+            }
+
+            function runStreamingTick(force = false, focusOverride = null) {
+                if (!socket.connected || !worldStreaming.worldId) return;
+                const focus = focusOverride || (currentPivotX !== null ? camera.position : localPos);
+                const velocity = predictedState?.velocity || { x: 0, y: 0, z: 0 };
+                const { removedObjectIds } = worldStreaming.tick({
+                    focus,
+                    velocity,
+                    now: performance.now(),
+                    force,
+                    canUnloadObject: isObjectOutsideCullDistance,
+                    emit: (regionRequest) => socket.emit('world:objects:request', regionRequest),
+                });
+                for (const objectId of removedObjectIds) {
+                    if (pendingPlacementByObjectId.has(objectId)) continue;
+                    deleteObject(objectId);
+                }
+            }
+
+            socket.on('connect', () => {
+                if (worldStreaming.worldId) {
+                    worldStreaming.reconnect();
+                    runStreamingTick(true);
+                }
+            });
+
+            socket.on('world:objects:result', (payload) => {
+                const accepted = worldStreaming.acceptResponse(payload);
+                if (accepted) {
+                    for (const object of accepted.objectsToAdd) {
+                        addObject(object);
+                    }
+                }
+                notifyStreamReadyWaiters();
+            });
+
+            socket.on('world:objects:error', (payload) => {
+                worldStreaming.acceptError(payload);
+                notifyStreamReadyWaiters();
+            });
 
             function resolvePendingWorldTravel(result) {
                 if (!pendingWorldTravelResolver) return false;
@@ -5205,11 +5762,11 @@
                             socket.emit('world:travel', target);
                         });
 
-                        // world:travel_result follows world:entered, the full
-                        // block snapshot, and the destination player snapshot.
-                        // Give the renderer two frames to present that state
-                        // before the manager fades the screen back in.
+                        // world:travel_result follows world:entered, the world anchor,
+                        // and the destination player snapshot. Ensure destination
+                        // nearby regions load before fading back in.
                         if (result.success) {
+                            await waitForInitialStreamingAt(localPos, 4500);
                             await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
                         }
                     }, { fadeInDuration: 400, fadeOutDuration: 400 });
@@ -5493,6 +6050,15 @@
                     updateHudPlayers();
                 }
 
+                // Start regional streaming for the destination spawn area immediately
+                const activeWorldId = data.worldInfo?.id || currentWorldInfo?.id || 'default';
+                worldStreaming.setWorld(activeWorldId);
+                runStreamingTick(true, data.player.position);
+                waitForInitialStreamingAt(data.player.position, 4500).then(() => {
+                    receivedInitialStream = true;
+                    checkGameReady();
+                });
+
                 // Authoritative welcome signal received
                 receivedWelcome = true;
                 checkGameReady();
@@ -5500,9 +6066,12 @@
 
             // --- Initial world objects ---
             socket.on('world_state', (data) => {
-                if (data.replace) clearObjects();
+                if (data.replace) {
+                    clearObjects();
+                    worldStreaming.reset();
+                }
                 for (const object of (data.objects || [])) addObject(object);
-                console.log(`Loaded ${(data.objects || []).length} objects.`);
+                console.log(`Loaded ${(data.objects || []).length} initial objects.`);
 
                 // World geometry built and loaded into scene
                 receivedWorldState = true;
@@ -5538,6 +6107,9 @@
                     currentPivotY = null;
                     currentPivotZ = null;
                 }
+                const enteredWorldId = data.worldInfo?.id || currentWorldInfo?.id || null;
+                worldStreaming.setWorld(enteredWorldId);
+                runStreamingTick(true, data.position || localPos);
             });
 
             socket.on('world:settings_updated', (data) => {
@@ -5701,6 +6273,7 @@
 
             // --- Authoritative object events ---
             socket.on('object:placed', (object) => {
+                if (object.id) worldStreaming.noteMutation(object.id);
                 if (object.requestId) {
                     const pendingPlacement = pendingObjectPlacements.get(object.requestId);
                     if (pendingPlacement) {
@@ -5730,6 +6303,7 @@
                 if (object.requestId) settleBuildCommandPlacement(object.requestId);
             });
             socket.on('object:removed', ({ objectId, requestId }) => {
+                worldStreaming.removeObject(objectId);
                 const localRequestId = pendingRemovalByObjectId.get(objectId);
                 const predictedDustRequestId = localRequestId || requestId;
                 const hadPredictedDust = predictedDustRequestId && predictedObjectDustRequests.has(predictedDustRequestId);
@@ -5741,6 +6315,7 @@
                 if (localRequestId) flushPlacementsAfterRemoval(localRequestId);
             });
             socket.on('object:door-state', ({ objectId, isOpen }) => {
+                worldStreaming.noteMutation(objectId);
                 const object = objectsById.get(objectId);
                 if (!hasDoorBehavior(object)) return;
                 object.doorOpen = Boolean(isOpen);
@@ -5841,6 +6416,10 @@
             const gameStats = document.getElementById('game-stats');
             const statsFps = document.getElementById('stats-fps');
             const statsPing = document.getElementById('stats-ping');
+            const statsFrame = document.getElementById('stats-frame');
+            const statsDraws = document.getElementById('stats-draws');
+            const statsClientStream = document.getElementById('stats-client-stream');
+            const statsServerStream = document.getElementById('stats-server-stream');
             let statsVisible = false;
             let statsFrameCount = 0;
             let statsLastSampleAt = performance.now();
@@ -5889,17 +6468,77 @@
                 publicTypingVisible = false;
             }
 
+            function getPerformanceMetrics() {
+                const streamMetrics = worldStreaming.getMetrics();
+                const renderInfo = renderer.info?.render || {};
+                const memoryInfo = renderer.info?.memory || {};
+                const jsHeapMb = performance?.memory?.usedJSHeapSize
+                    ? Math.round((performance.memory.usedJSHeapSize / (1024 * 1024)) * 10) / 10
+                    : null;
+                return {
+                    client: {
+                        fps: statsFpsValue,
+                        pingMs: statsPingValue,
+                        frameTimeMs: Math.round(streamingRuntimeStats.lastFrameMs * 100) / 100,
+                        loadedObjectCount: objectsById.size,
+                        visibleObjectCount: streamingRuntimeStats.visibleObjectCount,
+                        fadingObjectCount: streamingRuntimeStats.fadingObjectCount,
+                        culledObjectCount: streamingRuntimeStats.culledObjectCount,
+                        loadedRegionCount: streamMetrics.loadedRegionCount,
+                        loadingRegionCount: streamMetrics.loadingRegionCount,
+                        pendingRequestCount: streamMetrics.pendingRequestCount,
+                        avgRegionLoadMs: Math.round(streamMetrics.avgLoadMs * 10) / 10,
+                        streamTickCpuMs: Math.round(streamMetrics.lastTickCpuMs * 100) / 100,
+                        visibilityCpuMs: Math.round(streamingRuntimeStats.lastVisibilityUpdateMs * 100) / 100,
+                        drawCalls: streamingRuntimeStats.lastRenderCalls || renderInfo.calls || 0,
+                        triangles: streamingRuntimeStats.lastRenderTriangles || renderInfo.triangles || 0,
+                        geometries: memoryInfo.geometries ?? 0,
+                        textures: memoryInfo.textures ?? 0,
+                        jsHeapMb,
+                    },
+                    server: streamingRuntimeStats.lastServerMetrics,
+                    fogConfig: { ...FOG_CONFIG },
+                    streamingConfig: { ...STREAMING_CONFIG },
+                };
+            }
+            window.getPerformanceMetrics = getPerformanceMetrics;
+
             function updateStatsText() {
-                statsFps.textContent = `FPS: ${statsFpsValue || '--'}`;
-                statsPing.textContent = `Ping: ${statsPingValue == null ? '--' : `${statsPingValue} ms`}`;
+                const metrics = getPerformanceMetrics();
+                const c = metrics.client;
+                const s = metrics.server;
+                statsFps.textContent = `FPS: ${c.fps || '--'}`;
+                statsPing.textContent = `Ping: ${c.pingMs == null ? '--' : `${c.pingMs} ms`}`;
+                if (statsFrame) statsFrame.textContent = `Frame: ${c.frameTimeMs.toFixed(1)} ms`;
+                if (statsDraws) statsDraws.textContent = `Draws: ${c.drawCalls} (${c.triangles} tris)`;
+                if (statsClientStream) {
+                    const memLabel = c.jsHeapMb != null ? `${c.jsHeapMb} MB` : `${c.geometries}G/${c.textures}T`;
+                    statsClientStream.textContent =
+                        `Objs: ${c.visibleObjectCount}/${c.loadedObjectCount} (Fade:${c.fadingObjectCount}) | ` +
+                        `Regions: ${c.loadedRegionCount} (+${c.pendingRequestCount}) | Mem: ${memLabel}`;
+                }
+                if (statsServerStream) {
+                    if (s) {
+                        const hitPct = Math.round((s.hitRate || 0) * 100);
+                        statsServerStream.textContent =
+                            `Srv Chunks: ${s.cachedChunkCount}/${s.maxChunks} (${hitPct}% hit) | ` +
+                            `Objs: ${s.cachedObjectCount} | Barriers: ${s.temporaryBarrierCount} | ` +
+                            `DB: ${s.avgDbQueryMs.toFixed(1)}ms | Mem: ${s.memoryUsage?.heapUsedMb ?? '--'}MB`;
+                    } else {
+                        statsServerStream.textContent = 'Server: awaiting sample...';
+                    }
+                }
             }
 
             function sampleStatsPing() {
                 if (!statsVisible || !socket.connected) return;
                 const startedAt = performance.now();
-                socket.emit('stats:ping', () => {
+                socket.emit('stats:ping', (payload) => {
                     if (!statsVisible) return;
                     statsPingValue = Math.round(performance.now() - startedAt);
+                    if (payload?.serverMetrics) {
+                        streamingRuntimeStats.lastServerMetrics = payload.serverMetrics;
+                    }
                     updateStatsText();
                 });
             }
@@ -6680,6 +7319,8 @@
                     const commandText = isPrivate ? message.slice(1).trim() : message;
                     const showStatsCommand = explicitSubmit && /^show\s+stats$/i.test(commandText);
                     const hideStatsCommand = explicitSubmit && /^hide\s+stats$/i.test(commandText);
+                    const showDebugCommand = explicitSubmit && /^show\s+debug(?:\s+.*)?$/i.test(commandText);
+                    const hideDebugCommand = explicitSubmit && /^hide\s+debug$/i.test(commandText);
                     const showCollisionMatch = explicitSubmit && commandText.match(/^show\s+collision(?:\s+(\d+(?:\.\d+)?))?$/i);
                     const hideCollisionCommand = explicitSubmit && /^hide\s+collision$/i.test(commandText);
                     const centerCommand = explicitSubmit && /^to\s+center$/i.test(commandText);
@@ -6693,6 +7334,9 @@
                     } else if (hideStatsCommand) {
                         clearPublicTyping();
                         setStatsVisible(false);
+                    } else if (showDebugCommand || hideDebugCommand) {
+                        clearPublicTyping();
+                        setStreamingDebugEnabled(Boolean(showDebugCommand));
                     } else if (showCollisionMatch || hideCollisionCommand) {
                         clearPublicTyping();
                         const range = showCollisionMatch?.[1] === undefined ? 25 : Number(showCollisionMatch[1]);
@@ -7770,6 +8414,7 @@
                 swayOffsetX = 0;
                 currentCameraArmDistance = Math.hypot(CAMERA_ARM_LENGTH, CAMERA_SHOULDER_OFFSET);
                 if (localPlayerMesh) localPlayerMesh.position.set(position.x, position.y, position.z);
+                runStreamingTick(true, position);
                 showToast('Returned to this world’s spawn point.');
             });
 
@@ -7861,6 +8506,10 @@
                         currentCameraArmDistance = Math.hypot(CAMERA_ARM_LENGTH, CAMERA_SHOULDER_OFFSET);
                         respawnCameraFrozen = false;
 
+                        // Refresh streamed objects around spawn before revealing.
+                        runStreamingTick(true, spawnPosition);
+                        await waitForInitialStreamingAt(spawnPosition, 2000);
+
                         // Keep the overlay fully black while the render loop
                         // positions the camera at spawn and presents the ready scene.
                         await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -7881,17 +8530,16 @@
 
             function animate() {
                 requestAnimationFrame(animate);
+                const frameStartedAt = performance.now();
 
-                if (statsVisible) {
-                    statsFrameCount++;
-                    const statsNow = performance.now();
-                    const statsElapsed = statsNow - statsLastSampleAt;
-                    if (statsElapsed >= 500) {
-                        statsFpsValue = Math.round(statsFrameCount * 1000 / statsElapsed);
-                        statsFrameCount = 0;
-                        statsLastSampleAt = statsNow;
-                        updateStatsText();
-                    }
+                statsFrameCount++;
+                const statsNow = performance.now();
+                const statsElapsed = statsNow - statsLastSampleAt;
+                if (statsElapsed >= 500) {
+                    statsFpsValue = Math.round(statsFrameCount * 1000 / statsElapsed);
+                    statsFrameCount = 0;
+                    statsLastSampleAt = statsNow;
+                    if (statsVisible) updateStatsText();
                 }
 
                 const dt = clock.getDelta();
@@ -7925,15 +8573,21 @@
                     // same per-step inputs instead of a separate timer sample.
                     const inputForStep = sendMovementInput(currentInput) || currentInput;
 
+                    const preStepY = predictedState.position.y;
                     physicsStep(predictedState, inputForStep, clientCollisionSource,
                         PC, PHYSICS_DT, clientSimTime);
+                    if (Number.isFinite(PC.boundYMin) && preStepY < PC.boundYMin + 5 && predictedState.position.y >= PC.boundYMax - 1 && !isRespawning) {
+                        predictedState.position.y = preStepY;
+                        handlePlayerDeath();
+                    }
                 }
 
                 // --- DEATH / TERMINAL FALL DETECTION ---
-                // A fall becomes fatal when gravity reaches the physics
-                // terminal-speed clamp, independent of world height.
+                // Trigger death on either terminal velocity fall or crossing the
+                // kill-plane boundary so respawn fades smoothly instead of flashing y=boundYMax.
                 if (predictedState
-                    && predictedState.velocity.y <= -PC.terminalVelocity
+                    && (predictedState.velocity.y <= -PC.terminalVelocity
+                        || (Number.isFinite(PC.boundYMin) && predictedState.position.y <= PC.boundYMin))
                     && !isRespawning) {
                     handlePlayerDeath();
                 }
@@ -7959,6 +8613,9 @@
 
                 // --- UPDATE THIRD-PERSON CAMERA ---
                 updateCamera(dt);
+                runStreamingTick(false);
+                updateStreamedObjectVisibility();
+                updateStreamingDebugVisuals();
                 updateDustEffects(dt);
 
                 // --- POSITION LOCAL CHAT SPRITE (follows player each frame) ---
@@ -8027,7 +8684,25 @@
                     remote.mesh.position.set(x, y - PLAYER_VISUAL_GROUNDING_OFFSET, z);
                     remote.mesh.rotation.y = yaw;
 
+                    const remoteDist = camera.position.distanceTo(remote.mesh.position);
+                    const remoteFade = FOG_CONFIG.enabled
+                        ? computeObjectFade(remoteDist, FOG_CONFIG.fadeStart, FOG_CONFIG.cullDistance)
+                        : 1.0;
+                    if (remote.fadeUniform) remote.fadeUniform.value = remoteFade;
+                    const remoteVisible = remoteFade > 0.002;
+                    remote.mesh.visible = remoteVisible;
+                    const remoteFading = remoteVisible && remoteFade < 0.999;
+                    if (remote.mesh.userData.isFadingOut !== remoteFading) {
+                        remote.mesh.userData.isFadingOut = remoteFading;
+                        const activeRemoteMats = [remote.material, cartoonMaterialPairs.get(remote.material)].filter(Boolean);
+                        for (const mat of activeRemoteMats) {
+                            mat.transparent = remoteFading;
+                        }
+                    }
+
                     if (remote.nameTag) {
+                        remote.nameTag.visible = remoteVisible;
+                        remote.nameTag.material.opacity = remoteFade;
                         remote.nameTag.position.set(
                             remote.mesh.position.x + PLAYER_NAME_TAG_OFFSET.x,
                             remote.mesh.position.y + PLAYER_NAME_TAG_OFFSET.y,
@@ -8037,6 +8712,8 @@
 
                     // Update remote chat sprite position (follows the remote player).
                     if (remote.chatSprite) {
+                        remote.chatSprite.visible = remoteVisible;
+                        remote.chatSprite.material.opacity = remoteFade;
                         const position = getRemoteChatPosition(remote);
                         remote.chatSprite.position.set(position.x, position.y, position.z);
                     }
@@ -8072,12 +8749,16 @@
                 skyUniforms.uCameraWorldMatrix.value.copy(camera.matrixWorld);
                 cloudPass.update(dt);
 
+                renderer.info.reset();
                 composer.render();
                 const previousAutoClear = renderer.autoClear;
                 renderer.autoClear = false;
                 renderer.clearDepth();
                 renderer.render(textOverlayScene, camera);
                 renderer.autoClear = previousAutoClear;
+                streamingRuntimeStats.lastRenderCalls = renderer.info.render.calls;
+                streamingRuntimeStats.lastRenderTriangles = renderer.info.render.triangles;
+                streamingRuntimeStats.lastFrameMs = Math.max(0, performance.now() - frameStartedAt);
             }
 
             animate();

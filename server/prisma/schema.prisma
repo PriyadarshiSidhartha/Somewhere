@@ -77,9 +77,10 @@ model WorldObject {
   gridY     Int
   gridZ     Int
   rotation  Int      @default(0)
+  doorOpen  Boolean  @default(false)
   createdAt DateTime @default(now())
 
-  @@index([worldId])
+  @@index([worldId, gridX, gridY, gridZ])
 }
 
 // One row per occupied cell. The compound unique index prevents overlapping

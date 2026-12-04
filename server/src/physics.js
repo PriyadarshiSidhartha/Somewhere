@@ -43,7 +43,8 @@ const PHYSICS_CONFIG = {
 
     // --- World Bounds ---
     boundXZ: 1000,     // World XZ boundary (from -bound to +bound)
-    boundYMax: 100,     // Maximum Y
+    boundYMin: -10,    // Kill plane (fall below this = reset/respawn)
+    boundYMax: 100,    // Maximum Y
 };
 
 // Derived constants (computed once)
@@ -592,6 +593,7 @@ function physicsStep(playerState, input, isSolidAt, config, dt, time) {
     if (cx > b) { cx = b; vel.x = 0; }
     if (cz < -b) { cz = -b; vel.z = 0; }
     if (cz > b) { cz = b; vel.z = 0; }
+    if (cy < config.boundYMin) { cy = config.boundYMax; vel.y = 0; }
     if (cy > config.boundYMax) { cy = config.boundYMax; vel.y = 0; }
 
     // --- Update position ---

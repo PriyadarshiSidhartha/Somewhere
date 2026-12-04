@@ -261,6 +261,23 @@
         { "shape": "box", "center": [-2.05, 0.15, 0.15], "halfExtents": [0.18, 0.4, 0.6] },
         { "shape": "box", "center": [1.55, 0.15, 0.15], "halfExtents": [0.18, 0.4, 0.6] }
       ]
+    },
+    {
+      "id": "sofa-small",
+      "name": "Small sofa",
+      "category": "Home",
+      "asset": "SofaSmall.glb",
+      "image": "SofaSmall.png",
+      "modelScale": 0.5,
+      "centerModel": false,
+      "size": [6, 2, 3],
+      "hex": "#755b44",
+      "colliders": [
+        { "shape": "box", "center": [-0.25, 0, 0], "halfExtents": [1.15, 0.18, 0.75] },
+        { "shape": "box", "center": [-0.25, 0.3, -0.6], "halfExtents": [1.5, 0.58, 0.16] },
+        { "shape": "box", "center": [-1.55, 0.15, 0.15], "halfExtents": [0.18, 0.4, 0.6] },
+        { "shape": "box", "center": [1.05, 0.15, 0.15], "halfExtents": [0.18, 0.4, 0.6] }
+      ]
     }
   ]
 }

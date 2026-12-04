@@ -1,44 +1,167 @@
-// Persistent placed objects and their authoritative 0.5-unit occupancy grid.
+// Persistent world objects with bounded, on-demand spatial chunk residency.
+// MongoDB remains authoritative; cached chunks are read-through/write-through.
 const prisma = require('./db');
 const objectCatalog = require('./objectCatalog');
+const { SpatialChunkCache } = require('./spatialChunkCache');
 
 const CELL_SIZE = objectCatalog.GRID_CELL_SIZE;
+const CHUNK_CELLS = Number(process.env.WORLD_OBJECT_CHUNK_CELLS) || 32;
+const CACHE_CHUNKS = Number(process.env.WORLD_OBJECT_CACHE_CHUNKS) || 256;
+const MAX_QUERY_CHUNKS = Number(process.env.WORLD_OBJECT_MAX_QUERY_CHUNKS) || 768;
+const COLLISION_DISCOVERY_PADDING_CELLS = Number(process.env.WORLD_COLLISION_DISCOVERY_PADDING_CELLS) || 20;
+const CELL_CACHE = new SpatialChunkCache({ chunkCells: CHUNK_CELLS, maxChunks: CACHE_CHUNKS });
 const ANCHOR_TYPE = 'world_anchor';
 const ANCHOR_GRID_Y = 0;
 const anchorVisual = objectCatalog.getObject(ANCHOR_TYPE).visual;
-const ANCHOR_TOP_Y = ANCHOR_GRID_Y * CELL_SIZE + anchorVisual.center[1] + anchorVisual.size[1] / 2;
-
-const worlds = new Map();
-const loadedWorlds = new Set();
+const ANCHOR_TOP_Y = anchorVisual.center[1] + anchorVisual.size[1] / 2;
 const pendingCells = new Set();
-
-function cellKey(x, y, z) {
-    return `${x},${y},${z}`;
-}
-
-function worldKey(worldId, x, y, z) {
-    return `${worldId}:${cellKey(x, y, z)}`;
-}
-
-function makeWorldState() {
-    return { objects: new Map(), occupied: new Map(), doorOpen: new Map() };
-}
-
-function getState(worldId) {
-    const id = String(worldId || '');
-    if (!id) throw new Error('A world ID is required.');
-    if (!worlds.has(id)) worlds.set(id, makeWorldState());
-    return worlds.get(id);
+const chunkLoads = new Map();
+const chunkLoadFailures = new Map();
+const doorStates = new Map();
+const worldMutationVersions = new Map();
+const recentTemporaryBarriers = new Map();
+const BARRIER_METRIC_TTL_MS = 1000;
+const streamingMetrics = {
+    dbQueryCount: 0,
+    dbQueryTotalMs: 0,
+    dbQueryLastMs: 0,
+    persistenceCount: 0,
+    persistenceTotalMs: 0,
+    persistenceLastMs: 0,
+    collisionCacheHits: 0,
+    collisionCacheMisses: 0,
+};
+const recordDbQuery = (startedAt) => {
+    const elapsed = Math.max(0, performance.now() - startedAt);
+    streamingMetrics.dbQueryCount++;
+    streamingMetrics.dbQueryTotalMs += elapsed;
+    streamingMetrics.dbQueryLastMs = elapsed;
+};
+const recordPersistence = (startedAt) => {
+    const elapsed = Math.max(0, performance.now() - startedAt);
+    streamingMetrics.persistenceCount++;
+    streamingMetrics.persistenceTotalMs += elapsed;
+    streamingMetrics.persistenceLastMs = elapsed;
+};
+const doorStateKey = (worldId, id) => `${worldId}:${id}`;
+const cellKey = (x, y, z) => `${x},${y},${z}`;
+function bumpWorldVersion(worldId) {
+    worldMutationVersions.set(worldId, (worldMutationVersions.get(worldId) || 0) + 1);
 }
 
 function isValidGridPosition(x, y, z) {
     return Number.isSafeInteger(x) && Number.isSafeInteger(y) && Number.isSafeInteger(z);
 }
 
-function getAbsoluteCells(type, gridX, gridY, gridZ) {
-    const definition = objectCatalog.getObject(type);
-    if (!definition) return null;
-    return definition.occupiedCells.map(([x, y, z]) => [gridX + x, gridY + y, gridZ + z]);
+function objectRecord(row) {
+    if (!row) return null;
+    const definition = objectCatalog.getObject(row.type);
+    return {
+        id: row.id, worldId: row.worldId, type: row.type,
+        gridX: row.gridX, gridY: row.gridY, gridZ: row.gridZ,
+        rotation: objectCatalog.normalizeRotation(row.rotation ?? 0) ?? 0,
+        ...(definition?.interaction?.behavior === 'door'
+            ? { doorOpen: Boolean(row.doorOpen ?? doorStates.get(doorStateKey(row.worldId, row.id))) }
+            : {}),
+    };
+}
+
+function cellChunksForBounds(worldId, bounds, padding = 0) {
+    const min = [bounds.minX, bounds.minY, bounds.minZ].map((v) => Math.floor(v / CELL_SIZE) - padding);
+    const max = [bounds.maxX, bounds.maxY, bounds.maxZ].map((v) => Math.floor(v / CELL_SIZE) + padding);
+    const chunkMin = min.map((v) => Math.floor(v / CHUNK_CELLS));
+    const chunkMax = max.map((v) => Math.floor(v / CHUNK_CELLS));
+    const chunkCount = chunkMax.reduce((count, value, axis) => count * (value - chunkMin[axis] + 1), 1);
+    if (chunkCount > MAX_QUERY_CHUNKS) throw new RangeError(`Spatial query spans ${chunkCount} chunks; maximum is ${MAX_QUERY_CHUNKS}.`);
+    const coordinates = [];
+    for (let x = chunkMin[0]; x <= chunkMax[0]; x++)
+        for (let y = chunkMin[1]; y <= chunkMax[1]; y++)
+            for (let z = chunkMin[2]; z <= chunkMax[2]; z++) coordinates.push([worldId, x, y, z]);
+    return coordinates;
+}
+
+function chunkCellBounds(x, y, z) {
+    const minX = x * CHUNK_CELLS, minY = y * CHUNK_CELLS, minZ = z * CHUNK_CELLS;
+    return { minX, maxX: minX + CHUNK_CELLS - 1, minY, maxY: minY + CHUNK_CELLS - 1, minZ, maxZ: minZ + CHUNK_CELLS - 1 };
+}
+
+async function loadChunk(worldId, x, y, z) {
+    const cached = CELL_CACHE.get(worldId, x, y, z);
+    if (cached) return cached;
+    const key = `${worldId}:${x},${y},${z}`;
+    const failure = chunkLoadFailures.get(key);
+    if (failure && failure.retryAt > Date.now()) {
+        throw new Error(`World chunk ${key} is temporarily unavailable; retry in ${failure.retryAt - Date.now()} ms.`);
+    }
+    if (chunkLoads.has(key)) return chunkLoads.get(key);
+    const load = (async () => {
+        const started = performance.now();
+        const b = chunkCellBounds(x, y, z);
+        // Retry if a write commits during the read, so an older in-flight
+        // snapshot cannot replace a newer cache update.
+        for (;;) {
+            const version = worldMutationVersions.get(worldId) || 0;
+            // Compound WorldObjectCell index bounds the query to this chunk.
+            // Spanning objects are discoverable in each occupied chunk.
+            const queryStarted = performance.now();
+            const cells = await prisma.worldObjectCell.findMany({
+                where: { worldId, x: { gte: b.minX, lte: b.maxX }, y: { gte: b.minY, lte: b.maxY }, z: { gte: b.minZ, lte: b.maxZ } },
+                select: { x: true, y: true, z: true, objectId: true },
+            });
+            const ids = [...new Set(cells.map((cell) => cell.objectId))];
+            const rows = ids.length ? await prisma.worldObject.findMany({ where: { worldId, id: { in: ids } } }) : [];
+            recordDbQuery(queryStarted);
+            if (version !== (worldMutationVersions.get(worldId) || 0)) continue;
+            // Clean stale catalog entries and orphaned occupancy rows lazily,
+            // within the chunk being requested. Startup never scans a world.
+            const rowsById = new Map(rows.map((row) => [row.id, row]));
+            const invalidIds = rows.filter((row) => !objectCatalog.getObject(row.type) ||
+                !isValidGridPosition(row.gridX, row.gridY, row.gridZ)).map((row) => row.id);
+            const orphanIds = ids.filter((id) => !rowsById.has(id));
+            if (invalidIds.length || orphanIds.length) {
+                await prisma.$transaction(async (tx) => {
+                    const discardIds = [...invalidIds, ...orphanIds];
+                    if (discardIds.length) await tx.worldObjectCell.deleteMany({ where: { worldId, objectId: { in: discardIds } } });
+                    if (invalidIds.length) await tx.worldObject.deleteMany({ where: { worldId, id: { in: invalidIds } } });
+                });
+                bumpWorldVersion(worldId);
+                continue;
+            }
+            const objects = new Map(rows.map((row) => [row.id, objectRecord(row)]));
+            const occupied = new Map(cells.map((cell) => [cellKey(cell.x, cell.y, cell.z), cell.objectId]));
+            const chunk = CELL_CACHE.set(worldId, x, y, z, { objects, occupied, cellCount: cells.length });
+            CELL_CACHE.metrics.loads++;
+            CELL_CACHE.metrics.loadMs += performance.now() - started;
+            chunkLoadFailures.delete(key);
+            recentTemporaryBarriers.delete(key);
+            return chunk;
+        }
+    })().catch((error) => {
+        const previous = chunkLoadFailures.get(key);
+        const retryDelay = Math.min(5000, previous ? previous.retryDelay * 2 : 250);
+        chunkLoadFailures.set(key, { retryDelay, retryAt: Date.now() + retryDelay });
+        throw error;
+    }).finally(() => chunkLoads.delete(key));
+    chunkLoads.set(key, load);
+    return load;
+}
+
+async function ensureChunksForBounds(worldId, bounds, padding = 0) {
+    const coords = cellChunksForBounds(worldId, bounds, padding);
+    if (coords.length > MAX_QUERY_CHUNKS) throw new RangeError(`Spatial query spans ${coords.length} chunks; maximum is ${MAX_QUERY_CHUNKS}.`);
+    const failures = [];
+    for (let start = 0; start < coords.length; start += 8) {
+        const results = await Promise.allSettled(coords.slice(start, start + 8).map(([id, x, y, z]) => loadChunk(id, x, y, z)));
+        for (const result of results) if (result.status === 'rejected') failures.push(result.reason);
+    }
+    if (failures.length) throw new AggregateError(failures, `Could not load ${failures.length} of ${coords.length} world chunks.`);
+    return coords;
+}
+
+// World initialization is intentionally metadata-only. No world-object scan.
+async function initializeWorld(worldId) {
+    if (!worldId) throw new Error('A world ID is required.');
+    return { worldId: String(worldId), initialized: true, objectDataLoaded: false };
 }
 
 function getAbsoluteRotatedCells(type, gridX, gridY, gridZ, rotation = 0) {
@@ -48,287 +171,318 @@ function getAbsoluteRotatedCells(type, gridX, gridY, gridZ, rotation = 0) {
         .map(([x, y, z]) => [gridX + x, gridY + y, gridZ + z]);
 }
 
-async function loadWorld(worldId) {
-    const id = String(worldId || '');
-    if (!id) throw new Error('A world ID is required.');
-    const state = getState(id);
-    state.objects.clear();
-    state.occupied.clear();
-    state.doorOpen.clear();
-
-    const rows = await prisma.worldObject.findMany({ where: { worldId: id } });
-    const invalidRows = rows.filter((row) =>
-        !objectCatalog.getObject(row.type) || !isValidGridPosition(row.gridX, row.gridY, row.gridZ)
-    );
-    const invalidObjectIds = new Set(invalidRows.map((row) => row.id));
-    if (invalidObjectIds.size) {
-        const objectIds = [...invalidObjectIds];
-        // MongoDB does not cascade these records, so clear the occupied cells
-        // explicitly before deleting objects whose catalog definitions vanished.
-        await prisma.worldObjectCell.deleteMany({
-            where: { worldId: id, objectId: { in: objectIds } },
-        });
-        await prisma.worldObject.deleteMany({
-            where: { worldId: id, id: { in: objectIds } },
-        });
-    }
-
-    // Clean cells left behind by older deletes or migrations even when their
-    // WorldObject row is already gone.
-    const validObjectIds = new Set(rows.filter((row) => !invalidObjectIds.has(row.id)).map((row) => row.id));
-    const storedCells = await prisma.worldObjectCell.findMany({
-        where: { worldId: id },
-        select: { id: true, objectId: true },
-    });
-    const orphanCellIds = storedCells.filter((cell) => !validObjectIds.has(cell.objectId)).map((cell) => cell.id);
-    if (orphanCellIds.length) {
-        await prisma.worldObjectCell.deleteMany({ where: { id: { in: orphanCellIds } } });
-    }
-
-    for (const row of rows) {
-        const definition = objectCatalog.getObject(row.type);
-        if (invalidObjectIds.has(row.id) || !definition) continue;
-        const object = {
-            id: row.id,
-            worldId: id,
-            type: row.type,
-            gridX: row.gridX,
-            gridY: row.gridY,
-            gridZ: row.gridZ,
-            rotation: objectCatalog.normalizeRotation(row.rotation ?? 0) ?? 0,
-        };
-        const cells = getAbsoluteRotatedCells(row.type, row.gridX, row.gridY, row.gridZ, object.rotation);
-        if (cells.some(([x, y, z]) => state.occupied.has(cellKey(x, y, z)))) continue;
-        state.objects.set(object.id, object);
-        for (const [x, y, z] of cells) state.occupied.set(cellKey(x, y, z), object.id);
-    }
-    loadedWorlds.add(id);
-    return state;
-}
-
-async function ensureWorldLoaded(worldId) {
-    const id = String(worldId || '');
-    if (!loadedWorlds.has(id)) await loadWorld(id);
-    return getState(id);
-}
-
 async function ensureWorldAnchor(worldRecord) {
-    if (!worldRecord?.id) throw new Error('A world record is required to create its anchor.');
-    const id = String(worldRecord.id);
-    const state = await ensureWorldLoaded(id);
-    const existing = [...state.objects.values()].find((object) => object.type === ANCHOR_TYPE);
+    const id = String(worldRecord?.id || '');
+    if (!id) throw new Error('A world record is required to create its anchor.');
     const gridX = Math.round((worldRecord.centerX || 0) / CELL_SIZE);
     const gridZ = Math.round((worldRecord.centerZ || 0) / CELL_SIZE);
+    const existing = await prisma.worldObject.findFirst({ where: { worldId: id, type: ANCHOR_TYPE } });
     if (existing) {
-        const positionChanged = existing.gridX !== gridX || existing.gridY !== ANCHOR_GRID_Y || existing.gridZ !== gridZ;
-        const newCells = getAbsoluteCells(ANCHOR_TYPE, gridX, ANCHOR_GRID_Y, gridZ);
-        if (newCells.some(([x, y, z]) => {
-            const occupyingId = state.occupied.get(cellKey(x, y, z));
-            return occupyingId && occupyingId !== existing.id;
-        })) throw new Error(`The new anchor position overlaps an object in world ${id}.`);
-
-        // Keep persisted occupancy in sync when anchor dimensions change across
-        // server versions, even if the anchor stayed at the same grid origin.
-        const storedCells = await prisma.worldObjectCell.findMany({
-            where: { worldId: id, objectId: existing.id },
-            select: { x: true, y: true, z: true },
-        });
-        const expectedKeys = new Set(newCells.map(([x, y, z]) => cellKey(x, y, z)));
-        const storedMatches = storedCells.length === expectedKeys.size && storedCells.every(({ x, y, z }) => expectedKeys.has(cellKey(x, y, z)));
-        if (!positionChanged && storedMatches) return existing;
-
-        const record = await prisma.$transaction(async (tx) => {
-            await tx.worldObjectCell.deleteMany({ where: { worldId: id, objectId: existing.id } });
-            const updatedRecord = positionChanged ? await tx.worldObject.update({
-                where: { id: existing.id },
-                data: { gridX, gridY: ANCHOR_GRID_Y, gridZ },
-            }) : await tx.worldObject.findUnique({ where: { id: existing.id } });
-            await tx.worldObjectCell.createMany({
-                data: newCells.map(([x, y, z]) => ({ worldId: id, objectId: existing.id, x, y, z })),
+        if (existing.gridX !== gridX || existing.gridY !== ANCHOR_GRID_Y || existing.gridZ !== gridZ) {
+            const oldCells = getAbsoluteRotatedCells(ANCHOR_TYPE, existing.gridX, existing.gridY, existing.gridZ, existing.rotation ?? 0);
+            const cells = getAbsoluteRotatedCells(ANCHOR_TYPE, gridX, ANCHOR_GRID_Y, gridZ, 0);
+            const conflict = await findOccupiedCells(id, cells, existing.id);
+            if (conflict.length) throw new Error(`The new anchor position overlaps an object in world ${id}.`);
+            await prisma.$transaction(async (tx) => {
+                await tx.worldObjectCell.deleteMany({ where: { worldId: id, objectId: existing.id } });
+                await tx.worldObject.update({ where: { id: existing.id }, data: { gridX, gridY: ANCHOR_GRID_Y, gridZ } });
+                await tx.worldObjectCell.createMany({ data: cells.map(([x, y, z]) => ({ worldId: id, objectId: existing.id, x, y, z })) });
             });
-            return updatedRecord;
-        });
-        if (positionChanged) {
-            for (const [x, y, z] of getAbsoluteCells(existing.type, existing.gridX, existing.gridY, existing.gridZ)) {
-                if (state.occupied.get(cellKey(x, y, z)) === existing.id) state.occupied.delete(cellKey(x, y, z));
-            }
+            bumpWorldVersion(id);
+            updateCachedCells(id, oldCells, null, existing);
+            updateCachedCells(id, cells, existing.id, objectRecord({ ...existing, gridX, gridY: ANCHOR_GRID_Y, gridZ }));
         }
-        const updated = { id: record.id, worldId: id, type: ANCHOR_TYPE, gridX, gridY: ANCHOR_GRID_Y, gridZ };
-        state.objects.set(updated.id, updated);
-        for (const [x, y, z] of newCells) state.occupied.set(cellKey(x, y, z), updated.id);
-        return updated;
+        return objectRecord({ ...existing, gridX, gridY: ANCHOR_GRID_Y, gridZ });
     }
-
     const anchor = await placeObject(id, ANCHOR_TYPE, gridX, ANCHOR_GRID_Y, gridZ);
     if (!anchor) throw new Error(`Couldn't place the permanent anchor for world ${id}.`);
     return anchor;
 }
 
-function getAllObjects(worldId) {
-    const state = getState(worldId);
-    return [...state.objects.values()].map(({ id, type, gridX, gridY, gridZ, rotation = 0 }) => {
-        const definition = objectCatalog.getObject(type);
-        return {
-            id, type, gridX, gridY, gridZ, rotation,
-            ...(definition?.interaction?.behavior === 'door' ? { doorOpen: Boolean(state.doorOpen.get(id)) } : {}),
-        };
+async function findOccupiedCells(worldId, cells, ignoreObjectId = null) {
+    if (!cells.length) return [];
+    // One indexed batch query (not one query per voxel); unique cell index is
+    // used for exact occupancy arbitration across concurrent server workers.
+    const where = { worldId, ...(ignoreObjectId ? { objectId: { not: ignoreObjectId } } : {}), OR: cells.map(([x, y, z]) => ({ x, y, z })) };
+    const rows = await prisma.worldObjectCell.findMany({
+        where,
+        select: { x: true, y: true, z: true, objectId: true },
     });
-}
+    if (!rows.length) return rows;
 
-function getObjectAtCell(worldId, x, y, z) {
-    const state = worlds.get(String(worldId || ''));
-    if (!state) return null;
-    const objectId = state.occupied.get(cellKey(x, y, z));
-    return objectId ? state.objects.get(objectId) || null : null;
-}
-
-function getObject(worldId, objectId) {
-    return worlds.get(String(worldId || ''))?.objects.get(String(objectId || '')) || null;
-}
-
-async function placeObject(worldId, type, gridX, gridY, gridZ, rotation = 0) {
-    const id = String(worldId || '');
-    const definition = objectCatalog.getObject(type);
-    rotation = objectCatalog.normalizeRotation(rotation);
-    if (!definition || rotation === null || !isValidGridPosition(gridX, gridY, gridZ)) return null;
-    const state = await ensureWorldLoaded(id);
-    const cells = getAbsoluteRotatedCells(type, gridX, gridY, gridZ, rotation);
-    if (cells.some(([x, y, z]) => !isValidGridPosition(x, y, z))) return null;
-    const reservations = cells.map(([x, y, z]) => worldKey(id, x, y, z));
-    if (cells.some(([x, y, z], index) => state.occupied.has(cellKey(x, y, z)) || pendingCells.has(reservations[index]))) {
-        return null;
+    // The catalog can change while a dimension is dormant. Clean only stale
+    // records touching this placement's cells, so removed assets never block
+    // placement without requiring a full-world catalog sweep.
+    const ids = [...new Set(rows.map((row) => row.objectId))];
+    const objects = await prisma.worldObject.findMany({ where: { worldId, id: { in: ids } } });
+    const existingIds = new Set(objects.filter((row) => objectCatalog.getObject(row.type) &&
+        isValidGridPosition(row.gridX, row.gridY, row.gridZ)).map((row) => row.id));
+    const staleIds = ids.filter((id) => !existingIds.has(id));
+    if (staleIds.length) {
+        await prisma.$transaction(async (tx) => {
+            await tx.worldObjectCell.deleteMany({ where: { worldId, objectId: { in: staleIds } } });
+            await tx.worldObject.deleteMany({ where: { worldId, id: { in: staleIds } } });
+        });
+        bumpWorldVersion(worldId);
     }
-    for (const key of reservations) pendingCells.add(key);
+    return rows.filter((row) => existingIds.has(row.objectId));
+}
 
-    let objectRecord = null;
-    try {
-        objectRecord = await prisma.worldObject.create({
-            data: { worldId: id, type, gridX, gridY, gridZ, rotation },
-        });
-        await prisma.worldObjectCell.createMany({
-            data: cells.map(([x, y, z]) => ({ worldId: id, objectId: objectRecord.id, x, y, z })),
-        });
-        const object = { id: objectRecord.id, worldId: id, type, gridX, gridY, gridZ, rotation };
-        state.objects.set(object.id, object);
-        for (const [x, y, z] of cells) state.occupied.set(cellKey(x, y, z), object.id);
-        return object;
-    } catch (error) {
-        if (objectRecord) {
-            await prisma.worldObjectCell.deleteMany({ where: { objectId: objectRecord.id } }).catch(() => {});
-            await prisma.worldObject.delete({ where: { id: objectRecord.id } }).catch(() => {});
+function updateCachedCells(worldId, cells, objectId, object = null) {
+    for (const [x, y, z] of cells) {
+        const [cx, cy, cz] = CELL_CACHE.coordinatesForCell(x, y, z);
+        const chunk = CELL_CACHE.get(worldId, cx, cy, cz);
+        if (!chunk) continue;
+        const key = cellKey(x, y, z);
+        if (objectId) chunk.occupied.set(key, objectId); else chunk.occupied.delete(key);
+        if (object) chunk.objects.set(object.id, object);
+        if (!objectId && chunk.objects.has(object?.id)) chunk.objects.delete(object.id);
+    }
+}
+
+async function getObjectsInBounds(worldId, bounds, padding = 0) {
+    const unique = new Map();
+    const coords = cellChunksForBounds(worldId, bounds, padding);
+    if (coords.length > MAX_QUERY_CHUNKS) throw new RangeError(`Spatial query spans ${coords.length} chunks; maximum is ${MAX_QUERY_CHUNKS}.`);
+    for (let start = 0; start < coords.length; start += 8) {
+        const batch = await Promise.all(coords.slice(start, start + 8).map(([id, x, y, z]) => loadChunk(id, x, y, z)));
+        for (const chunk of batch) for (const [id, object] of chunk.objects) unique.set(id, object);
+    }
+    return [...unique.values()];
+}
+
+// Visual-only streaming read: reuses already-warmed chunks in CELL_CACHE, and on
+// a cold far region runs a single bounded indexed DB range query without
+// evicting active server collision chunks from the 256-chunk cache.
+async function getVisualObjectsInBounds(worldId, bounds, padding = 0) {
+    const coords = cellChunksForBounds(worldId, bounds, padding);
+    if (coords.length > MAX_QUERY_CHUNKS) throw new RangeError(`Spatial query spans ${coords.length} chunks; maximum is ${MAX_QUERY_CHUNKS}.`);
+    const allCached = coords.every(([id, cx, cy, cz]) => CELL_CACHE.chunks.has(`${id}:${cx},${cy},${cz}`));
+    if (allCached) {
+        const unique = new Map();
+        for (const [id, cx, cy, cz] of coords) {
+            const chunk = CELL_CACHE.get(id, cx, cy, cz);
+            if (chunk) for (const [objId, object] of chunk.objects) unique.set(objId, object);
         }
-        if (error.code === 'P2002' || error.code === '11000') return null;
-        throw error;
-    } finally {
-        for (const key of reservations) pendingCells.delete(key);
+        return [...unique.values()];
     }
+    const minX = Math.floor(bounds.minX / CELL_SIZE) - padding;
+    const maxX = Math.floor(bounds.maxX / CELL_SIZE) + padding;
+    const minY = Math.floor(bounds.minY / CELL_SIZE) - padding;
+    const maxY = Math.floor(bounds.maxY / CELL_SIZE) + padding;
+    const minZ = Math.floor(bounds.minZ / CELL_SIZE) - padding;
+    const maxZ = Math.floor(bounds.maxZ / CELL_SIZE) + padding;
+    const queryStarted = performance.now();
+    const cells = await prisma.worldObjectCell.findMany({
+        where: {
+            worldId,
+            x: { gte: minX, lte: maxX },
+            y: { gte: minY, lte: maxY },
+            z: { gte: minZ, lte: maxZ },
+        },
+        select: { objectId: true },
+    });
+    const ids = [...new Set(cells.map((cell) => cell.objectId))];
+    const rows = ids.length ? await prisma.worldObject.findMany({ where: { worldId, id: { in: ids } } }) : [];
+    recordDbQuery(queryStarted);
+    return rows
+        .filter((row) => objectCatalog.getObject(row.type) && isValidGridPosition(row.gridX, row.gridY, row.gridZ))
+        .map((row) => objectRecord(row));
 }
 
-async function removeObject(worldId, objectId) {
-    const id = String(worldId || '');
-    const state = await ensureWorldLoaded(id);
-    const object = state.objects.get(String(objectId || ''));
-    if (!object || object.type === ANCHOR_TYPE) return null;
-    await prisma.worldObjectCell.deleteMany({ where: { worldId: id, objectId: object.id } });
-    await prisma.worldObject.delete({ where: { id: object.id } });
-    for (const [x, y, z] of getAbsoluteRotatedCells(object.type, object.gridX, object.gridY, object.gridZ, object.rotation ?? 0)) {
-        state.occupied.delete(cellKey(x, y, z));
-    }
-    state.objects.delete(object.id);
-    state.doorOpen.delete(object.id);
+async function getAllObjects(worldId, center = { x: 0, y: 0, z: 0 }, radius = 50) {
+    // Backwards-compatible name with bounded semantics: callers receive only
+    // the spawn/center region; streaming requests use getObjectsInBounds.
+    const r = radius;
+    return getObjectsInBounds(worldId, { minX: center.x - r, maxX: center.x + r,
+        minY: center.y - Math.min(r, 30), maxY: center.y + Math.min(r, 30),
+        minZ: center.z - r, maxZ: center.z + r });
+}
+
+async function getObjectAtCell(worldId, x, y, z) {
+    const [cx, cy, cz] = CELL_CACHE.coordinatesForCell(x, y, z);
+    const chunk = await loadChunk(worldId, cx, cy, cz);
+    const id = chunk.occupied.get(cellKey(x, y, z));
+    if (id) return chunk.objects.get(id) || objectRecord(await prisma.worldObject.findUnique({ where: { id } }));
+    const row = await prisma.worldObjectCell.findUnique({ where: { worldId_x_y_z: { worldId, x, y, z } } });
+    if (!row) return null;
+    const object = objectRecord(await prisma.worldObject.findUnique({ where: { id: row.objectId } }));
+    if (object) { chunk.occupied.set(cellKey(x, y, z), object.id); chunk.objects.set(object.id, object); }
     return object;
 }
 
-function toggleDoor(worldId, objectId) {
-    const state = worlds.get(String(worldId || ''));
-    const object = state?.objects.get(String(objectId || ''));
-    if (!object || objectCatalog.getObject(object.type)?.interaction?.behavior !== 'door') return null;
-    const isOpen = !state.doorOpen.get(object.id);
-    state.doorOpen.set(object.id, isOpen);
+async function getObject(worldId, objectId) {
+    return objectRecord(await prisma.worldObject.findFirst({ where: { id: objectId, worldId } }));
+}
+
+async function placeObject(worldId, type, gridX, gridY, gridZ, rotation = 0) {
+    const definition = objectCatalog.getObject(type);
+    rotation = objectCatalog.normalizeRotation(rotation);
+    if (!definition || rotation === null || !isValidGridPosition(gridX, gridY, gridZ)) return null;
+    const cells = getAbsoluteRotatedCells(type, gridX, gridY, gridZ, rotation);
+    if (cells.some(([x, y, z]) => !isValidGridPosition(x, y, z))) return null;
+    const reservations = cells.map(([x, y, z]) => `${worldId}:${x},${y},${z}`);
+    if (reservations.some((key) => pendingCells.has(key))) return null;
+    reservations.forEach((key) => pendingCells.add(key));
+    try {
+        const persistStarted = performance.now();
+        if ((await findOccupiedCells(worldId, cells)).length) return null;
+        const row = await prisma.$transaction(async (tx) => {
+            const created = await tx.worldObject.create({ data: { worldId, type, gridX, gridY, gridZ, rotation, doorOpen: false } });
+            await tx.worldObjectCell.createMany({ data: cells.map(([x, y, z]) => ({ worldId, objectId: created.id, x, y, z })) });
+            return created;
+        });
+        recordPersistence(persistStarted);
+        bumpWorldVersion(worldId);
+        const object = objectRecord(row);
+        updateCachedCells(worldId, cells, object.id, object);
+        return object;
+    } catch (error) {
+        if (error.code === 'P2002' || error.code === '11000') return null;
+        throw error;
+    } finally { reservations.forEach((key) => pendingCells.delete(key)); }
+}
+
+async function removeObject(worldId, objectId) {
+    const object = await getObject(worldId, objectId);
+    if (!object || object.type === ANCHOR_TYPE) return null;
+    const persistStarted = performance.now();
+    const cells = getAbsoluteRotatedCells(object.type, object.gridX, object.gridY, object.gridZ, object.rotation);
+    await prisma.$transaction(async (tx) => {
+        await tx.worldObjectCell.deleteMany({ where: { worldId, objectId } });
+        await tx.worldObject.deleteMany({ where: { worldId, id: objectId } });
+    });
+    recordPersistence(persistStarted);
+    bumpWorldVersion(worldId);
+    updateCachedCells(worldId, cells, null, object);
+    for (const chunk of CELL_CACHE.chunks.values()) if (chunk.worldId === worldId) chunk.objects.delete(objectId);
+    return object;
+}
+
+async function toggleDoor(worldId, objectId) {
+    const current = await prisma.worldObject.findFirst({ where: { id: objectId, worldId } });
+    if (!current || objectCatalog.getObject(current.type)?.interaction?.behavior !== 'door') return null;
+    const isOpen = !Boolean(current.doorOpen);
+    const persistStarted = performance.now();
+    const updated = await prisma.worldObject.update({ where: { id: objectId }, data: { doorOpen: isOpen } });
+    recordPersistence(persistStarted);
+    bumpWorldVersion(worldId);
+    doorStates.set(doorStateKey(worldId, objectId), isOpen);
+    for (const chunk of CELL_CACHE.chunks.values()) if (chunk.worldId === worldId && chunk.objects.has(objectId)) chunk.objects.set(objectId, objectRecord(updated));
     return isOpen;
 }
 
+function makeCollider(object, part) {
+    const rotation = objectCatalog.normalizeRotation(object.rotation ?? 0) ?? 0;
+    const origin = [object.gridX * CELL_SIZE, object.gridY * CELL_SIZE, object.gridZ * CELL_SIZE];
+    if (part.shape === 'hingedBox') {
+        const flipped = rotation >= 4, yaw = -(rotation % 4) * Math.PI / 2 + (object.doorOpen ? part.openAngle * (flipped ? -1 : 1) : 0);
+        const [hx, hy, hz] = part.hinge;
+        const [ox, oy, oz] = part.centerOffset;
+        const mx = flipped ? -ox : ox;
+        const x = origin[0] + hx + Math.cos(yaw) * mx + Math.sin(yaw) * oz;
+        const y = origin[1] + hy + oy;
+        const z = origin[2] + hz - Math.sin(yaw) * mx + Math.cos(yaw) * oz;
+        const [sx, sy, sz] = part.halfExtents;
+        const ex = Math.abs(Math.cos(yaw)) * sx + Math.abs(Math.sin(yaw)) * sz;
+        const ez = Math.abs(Math.sin(yaw)) * sx + Math.abs(Math.cos(yaw)) * sz;
+        return { shape: 'orientedBox', x, y, z, yaw, halfExtents: part.halfExtents,
+            minX:x-ex,maxX:x+ex,minY:y-sy,maxY:y+sy,minZ:z-ez,maxZ:z+ez };
+    }
+    const [cx, cy, cz] = objectCatalog.rotateHorizontalOffset(part.center, rotation);
+    const [x,y,z] = [origin[0]+cx,origin[1]+cy,origin[2]+cz];
+    if (part.shape === 'box') {
+        const [a,b,c] = rotation % 2 ? [part.halfExtents[2],part.halfExtents[1],part.halfExtents[0]] : part.halfExtents;
+        return { shape:'box',minX:x-a,maxX:x+a,minY:y-b,maxY:y+b,minZ:z-c,maxZ:z+c };
+    }
+    if (part.shape === 'sphere') {
+        const r=part.radius; return { shape:'sphere',x,y,z,radius:r,minX:x-r,maxX:x+r,minY:y-r,maxY:y+r,minZ:z-r,maxZ:z+r };
+    }
+    if (part.shape === 'cylinder') {
+        const r=part.radius; return { shape:'cylinder',x,z,radius:r,minX:x-r,maxX:x+r,minY:origin[1]+part.minY,maxY:origin[1]+part.maxY,minZ:z-r,maxZ:z+r };
+    }
+    return null;
+}
+
 function getCollisionSource(worldId) {
-    const id = String(worldId || '');
-    return {
-        getColliders(bounds) {
-            const colliders = [];
-            const state = worlds.get(id);
-            if (!state) return colliders;
-            for (const object of state.objects.values()) {
-                const definition = objectCatalog.getObject(object.type);
-                const origin = [object.gridX * CELL_SIZE, object.gridY * CELL_SIZE, object.gridZ * CELL_SIZE];
-                for (const part of definition.colliders) {
-                    if (part.shape === 'hingedBox') {
-                        const objectRotation = objectCatalog.normalizeRotation(object.rotation ?? 0) ?? 0;
-                        const flipped = objectRotation >= 4;
-                        const objectYaw = -(objectRotation % 4) * Math.PI / 2;
-                        const doorYaw = state.doorOpen.get(object.id)
-                            ? part.openAngle * (flipped ? -1 : 1)
-                            : 0;
-                        const yaw = objectYaw + doorYaw;
-                        const [hingeX, hingeY, hingeZ] = objectCatalog.rotateHorizontalOffset(part.hinge, objectRotation);
-                        const [offsetX, offsetY, offsetZ] = part.centerOffset;
-                        const mirroredOffsetX = flipped ? -offsetX : offsetX;
-                        const x = origin[0] + hingeX + Math.cos(yaw) * mirroredOffsetX + Math.sin(yaw) * offsetZ;
-                        const y = origin[1] + hingeY + offsetY;
-                        const z = origin[2] + hingeZ - Math.sin(yaw) * mirroredOffsetX + Math.cos(yaw) * offsetZ;
-                        const [hx, hy, hz] = part.halfExtents;
-                        const extentX = Math.abs(Math.cos(yaw)) * hx + Math.abs(Math.sin(yaw)) * hz;
-                        const extentZ = Math.abs(Math.sin(yaw)) * hx + Math.abs(Math.cos(yaw)) * hz;
-                        const collider = {
-                            shape: 'orientedBox', x, y, z, yaw, halfExtents: part.halfExtents,
-                            minX: x - extentX, maxX: x + extentX, minY: y - hy, maxY: y + hy,
-                            minZ: z - extentZ, maxZ: z + extentZ,
-                        };
-                        if (bounds.maxX >= collider.minX && bounds.minX <= collider.maxX &&
-                            bounds.maxY >= collider.minY && bounds.minY <= collider.maxY &&
-                            bounds.maxZ >= collider.minZ && bounds.minZ <= collider.maxZ) colliders.push(collider);
-                        continue;
-                    }
-                    const [offsetX, offsetY, offsetZ] = objectCatalog.rotateHorizontalOffset(part.center, object.rotation ?? 0);
-                    const [x, y, z] = [offsetX + origin[0], offsetY + origin[1], offsetZ + origin[2]];
-                    let collider;
-                    if (part.shape === 'box') {
-                        const [hx, hy, hz] = (object.rotation ?? 0) % 2
-                            ? [part.halfExtents[2], part.halfExtents[1], part.halfExtents[0]]
-                            : part.halfExtents;
-                        collider = { shape: 'box', minX: x - hx, maxX: x + hx, minY: y - hy, maxY: y + hy, minZ: z - hz, maxZ: z + hz };
-                    } else if (part.shape === 'sphere') {
-                        collider = { shape: 'sphere', x, y, z, radius: part.radius,
-                            minX: x - part.radius, maxX: x + part.radius,
-                            minY: y - part.radius, maxY: y + part.radius,
-                            minZ: z - part.radius, maxZ: z + part.radius };
-                    } else if (part.shape === 'cylinder') {
-                        collider = { shape: 'cylinder', x, z, radius: part.radius,
-                            minY: origin[1] + part.minY, maxY: origin[1] + part.maxY,
-                            minX: x - part.radius, maxX: x + part.radius,
-                            minZ: z - part.radius, maxZ: z + part.radius };
-                    }
-                    if (collider && bounds.maxX >= collider.minX && bounds.minX <= collider.maxX &&
-                        bounds.maxY >= collider.minY && bounds.minY <= collider.maxY &&
-                        bounds.maxZ >= collider.minZ && bounds.minZ <= collider.maxZ) colliders.push(collider);
-                }
+    return { getColliders(bounds) {
+        const colliders = new Map();
+        const now = Date.now();
+        // Occupancy data is stored per voxel. Search far enough to find an
+        // object's occupied chunk when its collider reaches beyond its origin.
+        for (const [id, x, y, z] of cellChunksForBounds(worldId, bounds, COLLISION_DISCOVERY_PADDING_CELLS)) {
+            const key = `${id}:${x},${y},${z}`;
+            const chunk = CELL_CACHE.get(id, x, y, z);
+            if (!chunk) {
+                streamingMetrics.collisionCacheMisses++;
+                recentTemporaryBarriers.set(key, now);
+                // Missing data is never treated as empty. A temporary full
+                // chunk barrier keeps movement authoritative until the DB read
+                // succeeds; a failed read leaves this barrier in place.
+                const minX = x * CHUNK_CELLS * CELL_SIZE;
+                const minY = y * CHUNK_CELLS * CELL_SIZE;
+                const minZ = z * CHUNK_CELLS * CELL_SIZE;
+                colliders.set(`stream:${x},${y},${z}`, {
+                    shape: 'box', streamBarrier: true,
+                    minX, maxX: minX + CHUNK_CELLS * CELL_SIZE,
+                    minY, maxY: minY + CHUNK_CELLS * CELL_SIZE,
+                    minZ, maxZ: minZ + CHUNK_CELLS * CELL_SIZE,
+                });
+                continue;
             }
-            return colliders;
+            streamingMetrics.collisionCacheHits++;
+            recentTemporaryBarriers.delete(key);
+            for (const object of chunk.objects.values()) {
+                if (colliders.has(object.id)) continue;
+                const def = objectCatalog.getObject(object.type);
+                for (const part of def?.colliders || []) {
+                    const collider = makeCollider(object, part);
+                    if (collider && bounds.maxX >= collider.minX && bounds.minX <= collider.maxX && bounds.maxY >= collider.minY && bounds.minY <= collider.maxY && bounds.maxZ >= collider.minZ && bounds.minZ <= collider.maxZ) colliders.set(`${object.id}:${part.shape}:${colliders.size}`, collider);
+                }
+                colliders.set(object.id, null);
+            }
+        }
+        return [...colliders.values()].filter(Boolean);
+    } };
+}
+
+function getMetrics() {
+    const now = Date.now();
+    for (const [key, seenAt] of recentTemporaryBarriers) {
+        if (now - seenAt > BARRIER_METRIC_TTL_MS) recentTemporaryBarriers.delete(key);
+    }
+    const cacheSnapshot = CELL_CACHE.snapshot();
+    const totalCacheRequests = cacheSnapshot.hits + cacheSnapshot.misses;
+    const mem = process.memoryUsage();
+    return {
+        ...cacheSnapshot,
+        chunkCells: CHUNK_CELLS,
+        maxChunks: CACHE_CHUNKS,
+        maxQueryChunks: MAX_QUERY_CHUNKS,
+        collisionPaddingCells: COLLISION_DISCOVERY_PADDING_CELLS,
+        hitRate: totalCacheRequests > 0 ? cacheSnapshot.hits / totalCacheRequests : 1,
+        avgLoadMs: cacheSnapshot.loads > 0 ? cacheSnapshot.loadMs / cacheSnapshot.loads : 0,
+        dbQueryCount: streamingMetrics.dbQueryCount,
+        avgDbQueryMs: streamingMetrics.dbQueryCount > 0 ? streamingMetrics.dbQueryTotalMs / streamingMetrics.dbQueryCount : 0,
+        lastDbQueryMs: streamingMetrics.dbQueryLastMs,
+        persistenceCount: streamingMetrics.persistenceCount,
+        avgPersistenceMs: streamingMetrics.persistenceCount > 0 ? streamingMetrics.persistenceTotalMs / streamingMetrics.persistenceCount : 0,
+        lastPersistenceMs: streamingMetrics.persistenceLastMs,
+        collisionCacheHits: streamingMetrics.collisionCacheHits,
+        collisionCacheMisses: streamingMetrics.collisionCacheMisses,
+        temporaryBarrierCount: recentTemporaryBarriers.size,
+        failedChunkCount: [...chunkLoadFailures.values()].filter((entry) => entry.retryAt > now).length,
+        memoryUsage: {
+            rssMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+            heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+            heapTotalMb: Math.round((mem.heapTotal / (1024 * 1024)) * 10) / 10,
         },
     };
 }
 
 module.exports = {
-    CELL_SIZE,
-    ANCHOR_TYPE,
-    ANCHOR_GRID_Y,
-    ANCHOR_TOP_Y,
-    isValidGridPosition,
-    loadWorld,
-    ensureWorldLoaded,
-    ensureWorldAnchor,
-    getAllObjects,
-    getObjectAtCell,
-    getObject,
-    placeObject,
-    removeObject,
-    toggleDoor,
-    getCollisionSource,
+    CELL_SIZE, CHUNK_CELLS, COLLISION_DISCOVERY_PADDING_CELLS, ANCHOR_TYPE, ANCHOR_GRID_Y, ANCHOR_TOP_Y,
+    isValidGridPosition, initializeWorld, ensureWorldAnchor, getAllObjects, getObjectsInBounds, getVisualObjectsInBounds,
+    ensureChunksForBounds, getObjectAtCell, getObject, placeObject, removeObject, toggleDoor,
+    getCollisionSource, getMetrics, cellChunksForBounds, chunkCellBounds,
 };
