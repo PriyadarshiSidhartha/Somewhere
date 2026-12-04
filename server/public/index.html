@@ -1000,6 +1000,7 @@
         }
 
         #block-slots {
+            position: relative;
             display: grid;
             grid-template-columns: minmax(0, 1fr);
             grid-template-rows: repeat(5, minmax(54px, auto));
@@ -1013,6 +1014,25 @@
             grid-template-columns: repeat(2, minmax(0, 1fr));
             grid-template-rows: repeat(5, minmax(54px, auto));
             grid-auto-flow: column;
+            column-gap: 18px;
+            row-gap: 5px;
+        }
+
+        #block-slots.two-column::before {
+            content: '';
+            position: absolute;
+            z-index: 2;
+            top: 6px;
+            bottom: 6px;
+            left: 50%;
+            width: 1px;
+            transform: translateX(-50%);
+            background: repeating-linear-gradient(
+                to bottom,
+                rgba(255, 255, 255, 0.22) 0 7px,
+                transparent 7px 12px
+            );
+            pointer-events: none;
         }
 
         .block-slot {
@@ -1044,6 +1064,29 @@
             box-shadow: 0 0 8px rgba(255, 255, 255, 0.15);
         }
 
+        .block-slot.active::before {
+            content: '';
+            position: absolute;
+            z-index: 0;
+            top: 0;
+            bottom: 0;
+            left: 0;
+            width: 76px;
+            border-radius: 5px 6px 6px 5px;
+            background: linear-gradient(
+                to right,
+                #fff 0%,
+                rgba(255, 255, 255, 0.95) 4%,
+                rgba(255, 255, 255, 0.84) 12%,
+                rgba(255, 255, 255, 0.68) 24%,
+                rgba(255, 255, 255, 0.5) 38%,
+                rgba(255, 255, 255, 0.34) 55%,
+                rgba(255, 255, 255, 0.22) 74%,
+                rgba(255, 255, 255, 0) 100%
+            );
+            pointer-events: none;
+        }
+
         .block-slot.empty {
             cursor: default;
             opacity: 0;
@@ -1068,9 +1111,12 @@
             width: 36px;
             height: 100%;
             padding: 4px 0 0 7px;
-            background: #fff;
-            border-radius: 5px 0 0 5px;
+            z-index: 1;
+            background: transparent;
+            border-radius: 0;
             color: #111116;
+            font-size: 0.78rem;
+            font-weight: 900;
         }
 
         .slot-swatch {
@@ -1084,16 +1130,25 @@
             align-self: stretch;
             margin-left: -5px;
             overflow: hidden;
-            border-radius: 6px;
-            border: 1px solid rgba(255, 255, 255, 0.18);
-            box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.2), 0 1px 2px rgba(0, 0, 0, 0.4);
+            border-radius: 0;
+            border: 0;
+            background: transparent;
+            box-shadow: none;
             flex-shrink: 0;
+        }
+
+        .block-slot.active .slot-swatch:not(.slot-set-swatch) {
+            background: transparent;
+            border-radius: 0;
         }
 
         .slot-swatch img {
             width: 100%;
             height: 100%;
             object-fit: cover;
+            border: 0;
+            border-radius: 0;
+            box-shadow: none;
         }
 
         .slot-set-swatch {
@@ -1219,6 +1274,10 @@
                 grid-template-columns: minmax(0, 1fr);
                 grid-template-rows: repeat(5, minmax(54px, auto));
                 grid-auto-flow: row;
+                column-gap: 5px;
+            }
+            #block-slots.two-column::before {
+                display: none;
             }
             .build-mode #block-panel.single-column {
                 width: min(240px, calc(100vw - 24px));
@@ -7009,7 +7068,6 @@
                     } else if (entry) {
                         const picture = document.createElement('span');
                         picture.className = 'slot-swatch';
-                        picture.style.backgroundColor = entry.hex || '#667866';
                         if (entry.imageUrl) {
                             const image = document.createElement('img');
                             image.src = entry.imageUrl;
@@ -7479,9 +7537,17 @@
                     return { cell: requestedCell, valid: false, reason: 'overlap', corrected: false };
                 }
 
-                let bestCell = requestedCell;
-                let bestOverlapCount = original.overlapCount;
-                for (let distance = 1; distance <= 240; distance++) {
+                const definition = objectDefinitions.get(selectedObjectId);
+                const occupiedCells = getRotatedObjectCells(definition, placementRotation);
+                const correctionAxis = delta.x ? 0 : delta.y ? 1 : 2;
+                const minAlongAxis = Math.min(...occupiedCells.map((occupiedCell) => occupiedCell[correctionAxis]));
+                const maxAlongAxis = Math.max(...occupiedCells.map((occupiedCell) => occupiedCell[correctionAxis]));
+                // Corrections should stay within one full object footprint in
+                // the direction of the hit surface. This still accommodates
+                // wide objects whose overlap count plateaus against a flat
+                // wall, without snapping them to distant openings.
+                const maxCorrectionDistance = maxAlongAxis - minAlongAxis + 1;
+                for (let distance = 1; distance <= maxCorrectionDistance; distance++) {
                     const cell = {
                         x: requestedCell.x + delta.x * distance,
                         y: requestedCell.y + delta.y * distance,
@@ -7489,15 +7555,18 @@
                     };
                     const validation = getPlacementValidation(surface, cell);
                     if (validation.valid) return { cell, valid: true, reason: null, corrected: true };
-                    if (validation.reason !== 'overlap') break;
-                    // Keep stepping outward only while each grid step reduces
-                    // the number of occupied placement cells that collide.
-                    if (validation.overlapCount >= bestOverlapCount) break;
-                    bestCell = cell;
-                    bestOverlapCount = validation.overlapCount;
+                    // A large object moving away from a broad, flat surface can
+                    // keep the same overlap count for several cells: it still
+                    // intersects the same one-cell-thick wall layer until its
+                    // near edge clears. Don't mistake that plateau for a
+                    // blocked correction; keep searching for the first valid
+                    // placement along the surface normal.
+                    if (!['overlap', 'player', 'protected'].includes(validation.reason)) break;
                 }
-                const corrected = bestCell !== requestedCell;
-                return { cell: bestCell, valid: false, reason: 'overlap', corrected };
+                // Never present a partial correction as if it were useful:
+                // if no free position was found, keep the preview at the
+                // player's requested cell and show it as invalid.
+                return { cell: requestedCell, valid: false, reason: original.reason, corrected: false };
             }
 
             function updateInteractionHighlights() {
