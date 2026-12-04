@@ -15,6 +15,7 @@ const {
     resolveCollisions,
     probeGrounded,
     physicsStep,
+    hasReachedTerminalVelocity,
     moveToward,
     createPhysicsState,
     clonePhysicsState,
@@ -591,22 +592,57 @@ function stepN(state, input, isSolid, n, config) {
 }
 
 // --------------------------------------------------
-// TEST: World bounds — kill plane
+// TEST: Terminal velocity death (height-independent, no kill plane / fall damage)
 // --------------------------------------------------
 {
+    assert.strictEqual(PHYSICS_CONFIG.boundYMin, undefined, "Fixed Y kill-plane boundYMin must not exist");
     const noFloor = createTestWorld([]);
-    const state = createPhysicsState(0, -5, 0); // below kill plane
-    state.velocity.y = -10;
     const input = { forward: 0, strafe: 0, yaw: 0, jump: false };
 
-    stepN(state, input, noFloor, 60);
+    // Falling below old kill-plane coordinate at low velocity must NOT wrap or die.
+    const lowFall = createPhysicsState(0, -5, 0);
+    lowFall.velocity.y = -5;
+    stepN(lowFall, input, noFloor, 30); // ~0.5s: vel.y ~ -18
+    assert(lowFall.position.y < -10, `Low-velocity fall should continue cleanly past -10, got y=${lowFall.position.y.toFixed(2)}`);
+    assert.strictEqual(hasReachedTerminalVelocity(lowFall, PHYSICS_CONFIG), false, "Below y=-10 at sub-terminal speed must not trigger death");
 
-    // Should have been respawned to boundYMax.
-    assert(
-        state.position.y >= PHYSICS_CONFIG.boundYMin,
-        `Player should not go below kill plane. y=${state.position.y.toFixed(2)}`
+    // Critical height-independence proof: same initial downward velocity at y=1000, y=5, and y=-1000
+    // must reach terminal velocity on the EXACT same tick.
+    const tickToDie = (startY) => {
+        const s = createPhysicsState(0, startY, 0);
+        let t = 0;
+        for (let tick = 1; tick <= 300; tick++) {
+            t += PHYSICS_DT;
+            physicsStep(s, input, noFloor, PHYSICS_CONFIG, PHYSICS_DT, t);
+            if (hasReachedTerminalVelocity(s, PHYSICS_CONFIG)) return { tick, finalY: s.position.y, vy: s.velocity.y };
+        }
+        return null;
+    };
+    const high = tickToDie(95);
+    const mid = tickToDie(5);
+    const neg = tickToDie(-1000);
+    assert(high && mid && neg, "All altitudes must reach terminal velocity");
+    assert.strictEqual(high.tick, mid.tick, "High vs mid altitude must reach terminal velocity on identical tick");
+    assert.strictEqual(mid.tick, neg.tick, "Mid vs negative altitude must reach terminal velocity on identical tick");
+    assert(Math.abs(mid.vy + PHYSICS_CONFIG.terminalVelocity) < 1e-3, "Must clamp cleanly at -terminalVelocity");
+
+    // Landing on a floor below y=-10 after a non-terminal fall causes NO fall/impact damage or death.
+    const deepFloor = createTestWorld(
+        Array.from({ length: 11 }, (_, i) => i - 5).flatMap((x) =>
+            Array.from({ length: 11 }, (_, j) => [x, -30, j - 5])
+        )
     );
-    console.log(`✓ Kill plane: player respawned at y=${state.position.y.toFixed(2)}.`);
+    const deepLanding = createPhysicsState(0, 0, 0);
+    let reachedDeathDuringShallowDrop = false;
+    let deepTime = 0;
+    for (let i = 0; i < 120; i++) {
+        deepTime += PHYSICS_DT;
+        physicsStep(deepLanding, input, deepFloor, PHYSICS_CONFIG, PHYSICS_DT, deepTime);
+        if (hasReachedTerminalVelocity(deepLanding, PHYSICS_CONFIG)) reachedDeathDuringShallowDrop = true;
+    }
+    assert.strictEqual(reachedDeathDuringShallowDrop, false, "Non-terminal fall onto deep floor must not cause impact death");
+    assert.strictEqual(deepLanding.grounded, true, "Player lands cleanly at y=-15 without damage");
+    console.log(`✓ Terminal-velocity death verified height-independent (died on tick ${mid.tick} at y=95, y=5, and y=-1000).`);
 }
 
 // --------------------------------------------------

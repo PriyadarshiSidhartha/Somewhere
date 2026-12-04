@@ -21,6 +21,7 @@ const {
     getPublicPlayerState,
     setPlayerMovementInput,
     resetPlayerMovementInput,
+    revivePlayer,
     simulateTick,
     createSnapshot,
     setWorldCollisionFn,
@@ -35,9 +36,14 @@ const io         = new Server(httpServer);
 const PORT       = process.env.PORT || 3000;
 const INTERACTION_HANDLERS = new Map([
     ['door', async (worldId, objectId) => {
-        const isOpen = await objectWorld.toggleDoor(worldId, objectId);
-        if (isOpen === null) return false;
-        io.to(worldRoom(worldId)).emit('object:door-state', { objectId, isOpen });
+        const result = await objectWorld.toggleDoor(worldId, objectId);
+        if (!result) return false;
+        io.to(worldRoom(worldId)).emit('object:door-state', {
+            objectId,
+            isOpen: result.isOpen,
+            fromAmount: result.fromAmount,
+            durationMs: result.durationMs,
+        });
         return true;
     }],
 ]);
@@ -125,6 +131,7 @@ function serializeWorld(worldRecord, userId, canBuild = false, isAdmin = false) 
             editorIds: worldRecord.editorIds || [],
         } : {}),
         skyColor: worldRecord.skyColor,
+        fogColor: typeof worldRecord.fogColor === "string" && /^#[0-9a-f]{6}$/i.test(worldRecord.fogColor) ? worldRecord.fogColor : null,
         sunAzimuth: Number.isFinite(worldRecord.sunAzimuth) ? worldRecord.sunAzimuth : 45,
         sunElevation: Number.isFinite(worldRecord.sunElevation) ? worldRecord.sunElevation : 18,
         cloudCoverage: Number.isFinite(worldRecord.cloudCoverage) ? worldRecord.cloudCoverage : 0.72,
@@ -346,7 +353,7 @@ app.put("/api/worlds/:worldId/settings", async (req, res) => {
             return res.status(403).json({ error: "You can't change this world's settings." });
         }
 
-        const { name, skyColor, sunAzimuth, sunElevation, cloudCoverage, cloudThickness, cartoonStyle, everyoneCanEdit, friendsCanEdit, editorIds } = req.body || {};
+        const { name, skyColor, fogColor, sunAzimuth, sunElevation, cloudCoverage, cloudThickness, cartoonStyle, everyoneCanEdit, friendsCanEdit, editorIds } = req.body || {};
         if (typeof everyoneCanEdit !== "boolean" || typeof friendsCanEdit !== "boolean") {
             return res.status(400).json({ error: "Choose valid build permissions." });
         }
@@ -367,6 +374,13 @@ app.put("/api/worlds/:worldId/settings", async (req, res) => {
         }
         if (typeof skyColor !== "string" || !/^#[0-9a-f]{6}$/i.test(skyColor)) {
             return res.status(400).json({ error: "Choose a valid sky color." });
+        }
+        let nextFogColor = null;
+        if (fogColor !== undefined && fogColor !== null && fogColor !== "") {
+            if (typeof fogColor !== "string" || !/^#[0-9a-f]{6}$/i.test(fogColor.trim())) {
+                return res.status(400).json({ error: "Choose a valid fog color." });
+            }
+            nextFogColor = fogColor.trim();
         }
         if (!Number.isFinite(sunAzimuth) || sunAzimuth < 0 || sunAzimuth > 360 ||
             !Number.isFinite(sunElevation) || sunElevation < -80 || sunElevation > 80 ||
@@ -406,7 +420,7 @@ app.put("/api/worlds/:worldId/settings", async (req, res) => {
 
         const updatedWorld = await prisma.world.update({
             where: { id: currentWorld.id },
-            data: { name: nextName, nameKey, skyColor, sunAzimuth, sunElevation, cloudCoverage, cloudThickness, cartoonStyle, everyoneCanEdit, friendsCanEdit, editorIds: uniqueEditorIds },
+            data: { name: nextName, nameKey, skyColor, fogColor: nextFogColor, sunAzimuth, sunElevation, cloudCoverage, cloudThickness, cartoonStyle, everyoneCanEdit, friendsCanEdit, editorIds: uniqueEditorIds },
         });
         worldsById.set(updatedWorld.id, updatedWorld);
 
@@ -754,7 +768,13 @@ const simulationInterval = setInterval(() => {
     lastSimTime = now;
 
     if (players.size > 0) {
-        simulateTick(players.values(), dt);
+        const diedPlayers = simulateTick(players.values(), dt);
+        for (const deadPlayer of diedPlayers) {
+            io.to(deadPlayer.id).emit("player:died", {
+                deathCount: deadPlayer.deathCount,
+                velocityY: Math.round(deadPlayer.physics.velocity.y * 1000) / 1000,
+            });
+        }
     }
 }, 1000 / WORLD_CONFIG.simulationTickRate);
 
@@ -994,19 +1014,7 @@ io.on("connection", async (socket) => {
         } catch (error) {
             console.error("[World chunks] respawn prefetch failed:", error.message);
         }
-        p.physics.position.x = spawnPosition.x;
-        p.physics.position.y = spawnPosition.y;
-        p.physics.position.z = spawnPosition.z;
-        p.physics.velocity.x = 0;
-        p.physics.velocity.y = 0;
-        p.physics.velocity.z = 0;
-        p.physics.grounded = false;
-        p.physics.lastGroundedTime = -Infinity;
-        p.physics.jumpBufferTime = -Infinity;
-        p.physics.jumpWasPressed = false;
-        p.accumulator = 0;
-
-        resetPlayerMovementInput(p);
+        revivePlayer(p, spawnPosition);
 
         socket.emit("player:respawn_confirmed", {
             position: { x: p.physics.position.x, y: p.physics.position.y, z: p.physics.position.z },
@@ -1027,18 +1035,7 @@ io.on("connection", async (socket) => {
         } catch (error) {
             console.error("[World chunks] center prefetch failed:", error.message);
         }
-        p.physics.position.x = spawnPosition.x;
-        p.physics.position.y = spawnPosition.y;
-        p.physics.position.z = spawnPosition.z;
-        p.physics.velocity.x = 0;
-        p.physics.velocity.y = 0;
-        p.physics.velocity.z = 0;
-        p.physics.grounded = false;
-        p.physics.lastGroundedTime = -Infinity;
-        p.physics.jumpBufferTime = -Infinity;
-        p.physics.jumpWasPressed = false;
-        p.accumulator = 0;
-        resetPlayerMovementInput(p);
+        revivePlayer(p, spawnPosition);
 
         socket.emit("player:centered", {
             position: spawnPosition,
@@ -1124,19 +1121,8 @@ io.on("connection", async (socket) => {
             const destination = savedPosition || getWorldSpawnPosition(targetWorld);
             await objectWorld.ensureChunksForBounds(targetWorld.id, playerNeighborhoodBounds(destination));
             p.worldId = targetWorld.id;
-            p.physics.position.x = destination.x;
-            p.physics.position.y = destination.y;
-            p.physics.position.z = destination.z;
-            p.physics.velocity.x = 0;
-            p.physics.velocity.y = 0;
-            p.physics.velocity.z = 0;
-            p.physics.grounded = false;
-            p.physics.lastGroundedTime = -Infinity;
-            p.physics.jumpBufferTime = -Infinity;
-            p.physics.jumpWasPressed = false;
-            p.accumulator = 0;
             p.simTime = 0;
-            resetPlayerMovementInput(p);
+            revivePlayer(p, destination);
             socket.join(worldRoom(targetWorld.id));
             await prisma.user.update({
                 where: { id: p.userId },

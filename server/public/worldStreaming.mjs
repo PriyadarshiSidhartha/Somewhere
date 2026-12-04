@@ -175,6 +175,29 @@ export class WorldStreamingManager {
         return region?.status === 'loaded';
     }
 
+    areRegionsReadyForRadius(point, radiusXZ = 16, radiusY = 6) {
+        if (!this.worldId || !point) return false;
+        const minRx = clampRegion(point.x - radiusXZ, this.regionSize);
+        const maxRx = clampRegion(point.x + radiusXZ, this.regionSize);
+        const minRz = clampRegion(point.z - radiusXZ, this.regionSize);
+        const maxRz = clampRegion(point.z + radiusXZ, this.regionSize);
+        const minSlice = this._sliceForY(point.y - radiusY);
+        const maxSlice = this._sliceForY(point.y + radiusY);
+        for (let rx = minRx; rx <= maxRx; rx++) {
+            for (let rz = minRz; rz <= maxRz; rz++) {
+                for (let slice = minSlice; slice <= maxSlice; slice++) {
+                    const region = this.regions.get(this._key(rx, rz, slice));
+                    if (!region) return false;
+                    if (region.status === 'loaded') continue;
+                    // Exhausted retries should recover cleanly rather than deadlock loading.
+                    if (region.status === 'idle' && region.attempts >= 3) continue;
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     getUnloadedRegionBarriers(bounds, capsuleCenter = null) {
         if (!this.worldId || !bounds) return [];
         const barriers = [];

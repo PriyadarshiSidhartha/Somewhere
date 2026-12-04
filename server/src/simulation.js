@@ -15,6 +15,7 @@ const {
     PHYSICS_CONFIG,
     PHYSICS_DT,
     physicsStep,
+    hasReachedTerminalVelocity,
     createPhysicsState,
     clonePhysicsState,
     capsuleHalfHeight,
@@ -77,6 +78,10 @@ function createPlayer(socketId, displayName, spawnPos, worldId = null) {
 
         // Accumulator for fixed-timestep sub-stepping.
         accumulator: 0,
+
+        // Authoritative death state latched when downward speed hits terminalVelocity.
+        isDead: false,
+        deathCount: 0,
     };
 }
 
@@ -122,6 +127,9 @@ function setPlayerMovementInput(player, inputData) {
     if (!isValidMovementInput(inputData)) {
         return false;
     }
+    if (player.isDead) {
+        return true;
+    }
     // Socket delivery is ordered in normal operation, but ignore duplicates or
     // delayed packets so an old input cannot replace a newer one.
     if (typeof inputData.seq === "number" && inputData.seq <= player.lastReceivedSeq) {
@@ -165,6 +173,12 @@ function resetPlayerMovementInput(player) {
 // --------------------------------------------------
 
 function updatePlayerPosition(player, deltaTime) {
+    if (player.isDead) {
+        player.accumulator = 0;
+        player.pendingInputs.length = 0;
+        return false;
+    }
+
     // Accumulate frame time and step in fixed increments.
     player.accumulator += deltaTime;
 
@@ -182,7 +196,9 @@ function updatePlayerPosition(player, deltaTime) {
 
         const collisionSource = _worldIsSolidAt.length <= 1
             ? _worldIsSolidAt(player.worldId)
-            : (x, y, z) => _worldIsSolidAt(player.worldId, x, y, z);
+            : _worldIsSolidAt.length === 3
+                ? (x, y, z) => _worldIsSolidAt(x, y, z)
+                : (x, y, z) => _worldIsSolidAt(player.worldId, x, y, z);
         physicsStep(
             player.physics,
             player.input,
@@ -194,13 +210,44 @@ function updatePlayerPosition(player, deltaTime) {
         if (typeof player.input.seq === "number") {
             player.lastProcessedSeq = Math.max(player.lastProcessedSeq, player.input.seq);
         }
+        if (!player.isDead && hasReachedTerminalVelocity(player.physics, PHYSICS_CONFIG)) {
+            player.isDead = true;
+            player.deathCount = (player.deathCount || 0) + 1;
+            player.accumulator = 0;
+            resetPlayerMovementInput(player);
+            return true;
+        }
     }
+    return false;
+}
+
+function revivePlayer(player, spawnPos = null) {
+    if (!player) return;
+    if (spawnPos) {
+        player.physics.position.x = spawnPos.x;
+        player.physics.position.y = spawnPos.y;
+        player.physics.position.z = spawnPos.z;
+    }
+    player.physics.velocity.x = 0;
+    player.physics.velocity.y = 0;
+    player.physics.velocity.z = 0;
+    player.physics.grounded = false;
+    player.physics.lastGroundedTime = -Infinity;
+    player.physics.jumpBufferTime = -Infinity;
+    player.physics.jumpWasPressed = false;
+    player.accumulator = 0;
+    player.isDead = false;
+    resetPlayerMovementInput(player);
 }
 
 function simulateTick(playersIterable, deltaTime) {
+    const diedPlayers = [];
     for (const player of playersIterable) {
-        updatePlayerPosition(player, deltaTime);
+        if (updatePlayerPosition(player, deltaTime)) {
+            diedPlayers.push(player);
+        }
     }
+    return diedPlayers;
 }
 
 // --------------------------------------------------
@@ -250,6 +297,7 @@ module.exports = {
     setPlayerMovementInput,
     resetPlayerMovementInput,
     updatePlayerPosition,
+    revivePlayer,
     simulateTick,
     createSnapshot,
     setWorldCollisionFn,

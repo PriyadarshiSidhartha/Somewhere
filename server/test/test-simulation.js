@@ -14,6 +14,7 @@ const {
     setPlayerMovementInput,
     resetPlayerMovementInput,
     updatePlayerPosition,
+    revivePlayer,
     simulateTick,
     createSnapshot,
     setWorldCollisionFn,
@@ -149,7 +150,44 @@ assert(typeof snap.players[0].yaw === "number", "yaw present in snapshot");
 // New fields in snapshot
 assert(typeof snap.players[0].velocity === "object", "velocity in snapshot");
 assert(typeof snap.players[0].grounded === "boolean", "grounded in snapshot");
-assert(typeof snap.players[0].lastProcessedSeq === "number", "lastProcessedSeq in snapshot");
+assert.strictEqual(typeof snap.players[0].lastProcessedSeq, "number", "lastProcessedSeq in snapshot");
 console.log("✓ Snapshot structure verified.");
+
+// TEST 9: Server-authoritative terminal-velocity death triggers once regardless of altitude
+{
+    const makeVoidPlayer = (id, y) => createPlayer(id, id, { x: 200, y, z: 200 });
+    const highP = makeVoidPlayer("high-p", 95);
+    const lowP = makeVoidPlayer("low-p", -400);
+    let highDiedTick = -1;
+    let lowDiedTick = -1;
+    let highDeathEvents = 0;
+    let lowDeathEvents = 0;
+
+    for (let tick = 1; tick <= 240; tick++) {
+        const died = simulateTick([highP, lowP], PHYSICS_DT);
+        if (died.includes(highP)) { highDeathEvents++; if (highDiedTick < 0) highDiedTick = tick; }
+        if (died.includes(lowP)) { lowDeathEvents++; if (lowDiedTick < 0) lowDiedTick = tick; }
+    }
+    assert.strictEqual(highDeathEvents, 1, "Death must trigger exactly once across repeated ticks");
+    assert.strictEqual(lowDeathEvents, 1, "Death must trigger exactly once at negative altitude");
+    assert.strictEqual(highDiedTick, lowDiedTick, "Absolute Y position must not affect time-to-death");
+    assert.strictEqual(highP.isDead, true);
+
+    // Dead player ignores movement input until revived
+    const frozenY = highP.position.y;
+    setPlayerMovementInput(highP, { forward: 1, strafe: 0, yaw: 0, jump: true, seq: 99 });
+    simulateTick([highP], PHYSICS_DT);
+    assert.strictEqual(highP.position.y, frozenY, "Dead player stays frozen until respawn");
+
+    // Revive restores grounded & jumpable movement
+    revivePlayer(highP, { x: 0, y: 2.5, z: 0 });
+    assert.strictEqual(highP.isDead, false);
+    for (let i = 0; i < 120; i++) updatePlayerPosition(highP, PHYSICS_DT);
+    assert.strictEqual(highP.physics.grounded, true, "Revived player lands normally");
+    setPlayerMovementInput(highP, { forward: 0, strafe: 0, yaw: 0, jump: true, seq: 100 });
+    updatePlayerPosition(highP, PHYSICS_DT);
+    assert(highP.physics.velocity.y > 0, "Revived player can jump again");
+    console.log(`✓ Server-authoritative death & revive verified (exact tick=${highDiedTick} for y=95 & y=-400).`);
+}
 
 console.log("\nALL TESTS PASSED ✓✓✓\n");

@@ -114,6 +114,7 @@ model World {
   friendsCanEdit  Boolean  @default(false)
   editorIds        String[] @default([]) @db.ObjectId
   skyColor         String   @default("#f5a3bf")
+  fogColor         String?
   sunAzimuth       Float    @default(45)
   sunElevation     Float    @default(18)
   cloudCoverage    Float    @default(0.72)

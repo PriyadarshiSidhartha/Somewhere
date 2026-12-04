@@ -43,7 +43,6 @@ const PHYSICS_CONFIG = {
 
     // --- World Bounds ---
     boundXZ: 1000,     // World XZ boundary (from -bound to +bound)
-    boundYMin: -10,    // Kill plane (fall below this = reset/respawn)
     boundYMax: 100,    // Maximum Y
 };
 
@@ -335,7 +334,7 @@ function capsuleVsCollider(cx, cy, cz, config, collider) {
 // Returns: { x, y, z, groundedThisFrame }
 // where x, y, z are the corrected capsule center position.
 
-function resolveCollisions(cx, cy, cz, config, isSolidAt) {
+function resolveCollisions(cx, cy, cz, config, isSolidAt, preStepPos = null) {
     const r = config.capsuleRadius;
     const hh = capsuleHalfHeight(config);
     let groundedThisFrame = false;
@@ -369,6 +368,10 @@ function resolveCollisions(cx, cy, cz, config, isSolidAt) {
 
         if (isSolidAt && typeof isSolidAt.getColliders === 'function') {
             for (const collider of isSolidAt.getColliders(aabb)) {
+                if (collider.isDoorPanel && !collider.isDoorOpen && preStepPos) {
+                    const preHit = capsuleVsCollider(preStepPos.x, preStepPos.y, preStepPos.z, config, collider);
+                    if (preHit && preHit.penetration > 0.05) continue;
+                }
                 considerHit(capsuleVsCollider(cx, cy, cz, config, collider));
             }
         } else {
@@ -536,7 +539,7 @@ function physicsStep(playerState, input, isSolidAt, config, dt, time) {
     }
 
     // --- Collision detection and resolution ---
-    const result = resolveCollisions(cx, cy, cz, config, isSolidAt);
+    const result = resolveCollisions(cx, cy, cz, config, isSolidAt, pos);
     cx = result.x;
     cy = result.y;
     cz = result.z;
@@ -593,7 +596,6 @@ function physicsStep(playerState, input, isSolidAt, config, dt, time) {
     if (cx > b) { cx = b; vel.x = 0; }
     if (cz < -b) { cz = -b; vel.z = 0; }
     if (cz > b) { cz = b; vel.z = 0; }
-    if (cy < config.boundYMin) { cy = config.boundYMax; vel.y = 0; }
     if (cy > config.boundYMax) { cy = config.boundYMax; vel.y = 0; }
 
     // --- Update position ---
@@ -626,10 +628,21 @@ function moveTowardVector2(currentX, currentZ, targetX, targetZ, maxDelta) {
     };
 }
 
+function hasReachedTerminalVelocity(playerState, config = PHYSICS_CONFIG) {
+    if (!playerState || playerState.grounded) return false;
+    const terminal = Number(config?.terminalVelocity);
+    if (!Number.isFinite(terminal) || terminal <= 0) return false;
+    return playerState.velocity.y <= -(terminal - 1e-4);
+}
+
 // Create a fresh player physics state.
 function createPhysicsState(spawnX, spawnY, spawnZ) {
     return {
-        position: { x: spawnX || 0, y: spawnY || 5, z: spawnZ || 0 },
+        position: {
+            x: Number.isFinite(spawnX) ? spawnX : 0,
+            y: Number.isFinite(spawnY) ? spawnY : 5,
+            z: Number.isFinite(spawnZ) ? spawnZ : 0,
+        },
         velocity: { x: 0, y: 0, z: 0 },
         grounded: false,
         lastGroundedTime: -Infinity,
@@ -662,9 +675,11 @@ const Physics = {
     capsuleHalfHeight,
     capsuleAABB,
     capsuleVsBlock,
+    capsuleVsCollider,
     resolveCollisions,
     probeGrounded,
     physicsStep,
+    hasReachedTerminalVelocity,
     moveToward,
     createPhysicsState,
     clonePhysicsState,

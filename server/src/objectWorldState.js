@@ -18,6 +18,8 @@ const pendingCells = new Set();
 const chunkLoads = new Map();
 const chunkLoadFailures = new Map();
 const doorStates = new Map();
+const doorTransitions = new Map();
+const DOOR_SWING_MS = 417;
 const worldMutationVersions = new Map();
 const recentTemporaryBarriers = new Map();
 const BARRIER_METRIC_TTL_MS = 1000;
@@ -354,30 +356,59 @@ async function removeObject(worldId, objectId) {
     });
     recordPersistence(persistStarted);
     bumpWorldVersion(worldId);
+    doorStates.delete(doorStateKey(worldId, objectId));
+    doorTransitions.delete(doorStateKey(worldId, objectId));
     updateCachedCells(worldId, cells, null, object);
     for (const chunk of CELL_CACHE.chunks.values()) if (chunk.worldId === worldId) chunk.objects.delete(objectId);
     return object;
 }
 
+function getDoorOpenAmount(worldId, object, now = Date.now()) {
+    const key = doorStateKey(worldId, object.id);
+    const transition = doorTransitions.get(key);
+    if (!transition) return object.doorOpen ? 1 : 0;
+    const elapsed = Math.max(0, now - transition.startedAt);
+    const target = transition.targetOpen ? 1 : 0;
+    if (elapsed >= transition.durationMs) {
+        doorTransitions.delete(key);
+        return target;
+    }
+    const startEdge = Math.min(42, transition.durationMs * 0.1);
+    const u = Math.max(0, Math.min(1, (elapsed - startEdge) / Math.max(1, transition.durationMs - startEdge)));
+    const eased = u * u * (3 - 2 * u);
+    return transition.fromAmount + (target - transition.fromAmount) * eased;
+}
+
 async function toggleDoor(worldId, objectId) {
     const current = await prisma.worldObject.findFirst({ where: { id: objectId, worldId } });
     if (!current || objectCatalog.getObject(current.type)?.interaction?.behavior !== 'door') return null;
+    const key = doorStateKey(worldId, objectId);
+    const now = Date.now();
+    const fromAmount = getDoorOpenAmount(worldId, current, now);
     const isOpen = !Boolean(current.doorOpen);
     const persistStarted = performance.now();
     const updated = await prisma.worldObject.update({ where: { id: objectId }, data: { doorOpen: isOpen } });
     recordPersistence(persistStarted);
     bumpWorldVersion(worldId);
-    doorStates.set(doorStateKey(worldId, objectId), isOpen);
+    doorStates.set(key, isOpen);
+    doorTransitions.set(key, {
+        targetOpen: isOpen,
+        fromAmount,
+        startedAt: now,
+        durationMs: DOOR_SWING_MS,
+    });
     for (const chunk of CELL_CACHE.chunks.values()) if (chunk.worldId === worldId && chunk.objects.has(objectId)) chunk.objects.set(objectId, objectRecord(updated));
-    return isOpen;
+    return { isOpen, fromAmount, durationMs: DOOR_SWING_MS };
 }
 
-function makeCollider(object, part) {
+function makeCollider(object, part, doorOpenAmount = null) {
     const rotation = objectCatalog.normalizeRotation(object.rotation ?? 0) ?? 0;
     const origin = [object.gridX * CELL_SIZE, object.gridY * CELL_SIZE, object.gridZ * CELL_SIZE];
     if (part.shape === 'hingedBox') {
-        const flipped = rotation >= 4, yaw = -(rotation % 4) * Math.PI / 2 + (object.doorOpen ? part.openAngle * (flipped ? -1 : 1) : 0);
-        const [hx, hy, hz] = part.hinge;
+        const flipped = rotation >= 4;
+        const openAmount = doorOpenAmount === null ? (object.doorOpen ? 1 : 0) : doorOpenAmount;
+        const yaw = -(rotation % 4) * Math.PI / 2 + part.openAngle * openAmount * (flipped ? -1 : 1);
+        const [hx, hy, hz] = objectCatalog.rotateHorizontalOffset(part.hinge, rotation);
         const [ox, oy, oz] = part.centerOffset;
         const mx = flipped ? -ox : ox;
         const x = origin[0] + hx + Math.cos(yaw) * mx + Math.sin(yaw) * oz;
@@ -386,8 +417,12 @@ function makeCollider(object, part) {
         const [sx, sy, sz] = part.halfExtents;
         const ex = Math.abs(Math.cos(yaw)) * sx + Math.abs(Math.sin(yaw)) * sz;
         const ez = Math.abs(Math.sin(yaw)) * sx + Math.abs(Math.cos(yaw)) * sz;
-        return { shape: 'orientedBox', x, y, z, yaw, halfExtents: part.halfExtents,
-            minX:x-ex,maxX:x+ex,minY:y-sy,maxY:y+sy,minZ:z-ez,maxZ:z+ez };
+        return {
+            shape: 'orientedBox', x, y, z, yaw, halfExtents: part.halfExtents,
+            objectType: object.type, objectId: object.id,
+            isDoorPanel: true, isDoorOpen: Boolean(object.doorOpen), doorOpenAmount: openAmount,
+            minX:x-ex,maxX:x+ex,minY:y-sy,maxY:y+sy,minZ:z-ez,maxZ:z+ez,
+        };
     }
     const [cx, cy, cz] = objectCatalog.rotateHorizontalOffset(part.center, rotation);
     const [x,y,z] = [origin[0]+cx,origin[1]+cy,origin[2]+cz];
@@ -435,8 +470,11 @@ function getCollisionSource(worldId) {
             for (const object of chunk.objects.values()) {
                 if (colliders.has(object.id)) continue;
                 const def = objectCatalog.getObject(object.type);
+                const doorOpenAmount = def?.interaction?.behavior === 'door'
+                    ? getDoorOpenAmount(worldId, object, now)
+                    : null;
                 for (const part of def?.colliders || []) {
-                    const collider = makeCollider(object, part);
+                    const collider = makeCollider(object, part, doorOpenAmount);
                     if (collider && bounds.maxX >= collider.minX && bounds.minX <= collider.maxX && bounds.maxY >= collider.minY && bounds.minY <= collider.maxY && bounds.maxZ >= collider.minZ && bounds.minZ <= collider.maxZ) colliders.set(`${object.id}:${part.shape}:${colliders.size}`, collider);
                 }
                 colliders.set(object.id, null);
@@ -483,6 +521,6 @@ function getMetrics() {
 module.exports = {
     CELL_SIZE, CHUNK_CELLS, COLLISION_DISCOVERY_PADDING_CELLS, ANCHOR_TYPE, ANCHOR_GRID_Y, ANCHOR_TOP_Y,
     isValidGridPosition, initializeWorld, ensureWorldAnchor, getAllObjects, getObjectsInBounds, getVisualObjectsInBounds,
-    ensureChunksForBounds, getObjectAtCell, getObject, placeObject, removeObject, toggleDoor,
+    ensureChunksForBounds, getObjectAtCell, getObject, placeObject, removeObject, toggleDoor, makeCollider,
     getCollisionSource, getMetrics, cellChunksForBounds, chunkCellBounds,
 };

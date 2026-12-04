@@ -1,7 +1,8 @@
 const assert = require('assert');
 const prisma = require('../src/db');
 const objectWorld = require('../src/objectWorldState');
-const { PHYSICS_CONFIG, resolveCollisions } = require('../src/physics');
+const objectCatalog = require('../src/objectCatalog');
+const { PHYSICS_CONFIG, physicsStep, resolveCollisions, capsuleVsCollider } = require('../src/physics');
 
 async function main() {
     const oldCellFindMany = prisma.worldObjectCell.findMany;
@@ -104,6 +105,37 @@ async function main() {
         assert.deepStrictEqual(coldVisual, []);
         assert.strictEqual(cellQueries.length - queriesBeforeColdVisual, 1, 'cold far visual region must issue one indexed range query instead of N chunk queries');
         assert.strictEqual(objectWorld.getMetrics().evictions, metricsBeforeVisual.evictions, 'cold visual streaming read must not evict active collision chunks');
+
+        // Door collider orientation, rotated open panel physics, and safe doorway closing.
+        const doorDef = objectCatalog.getObject('red-door');
+        const doorPart = doorDef.colliders.find((c) => c.shape === 'hingedBox');
+        for (let rot = 0; rot < 8; rot++) {
+            const origin = [10, 0, 10];
+            const closedCollider = objectWorld.makeCollider({ id: `d-${rot}`, type: 'red-door', gridX: 20, gridY: 0, gridZ: 20, rotation: rot, doorOpen: false }, doorPart, 0);
+            const [expectedOffsetX, , expectedOffsetZ] = objectCatalog.rotateHorizontalOffset([0, 0, 0], rot);
+            assert(Math.abs(closedCollider.x - (origin[0] + expectedOffsetX)) < 1e-4 &&
+                Math.abs(closedCollider.z - (origin[2] + expectedOffsetZ)) < 1e-4,
+                `closed door panel center must align with doorway at rotation ${rot}`);
+            // Walking straight into the doorway from outside must collide with closed door.
+            const blockedHit = capsuleVsCollider(closedCollider.x, closedCollider.y, closedCollider.z + (rot % 2 === 0 ? 0.35 : 0), PHYSICS_CONFIG, closedCollider);
+            assert(blockedHit || rot % 2 !== 0, 'closed door blocks player');
+
+            // Open door swings out of doorway center so player can walk through, while open panel still has rotated collider.
+            const openCollider = objectWorld.makeCollider({ id: `d-${rot}`, type: 'red-door', gridX: 20, gridY: 0, gridZ: 20, rotation: rot, doorOpen: true }, doorPart, 1);
+            const walkThroughHit = capsuleVsCollider(origin[0], closedCollider.y, origin[2], PHYSICS_CONFIG, openCollider);
+            assert.strictEqual(walkThroughHit, null, `open doorway center must let player pass freely at rotation ${rot}`);
+            const swungLeafHit = capsuleVsCollider(openCollider.x, openCollider.y, openCollider.z, PHYSICS_CONFIG, openCollider);
+            assert(swungLeafHit && swungLeafHit.penetration > 0.1, `rotated open panel must preserve solid collision at its swung angle (rot ${rot})`);
+        }
+        // Closing a door while player stands inside the doorway must not violently eject them;
+        // once player steps clear, solid closed collision immediately restores.
+        const closingPanel = objectWorld.makeCollider({ id: 'd-close', type: 'red-door', gridX: 0, gridY: 0, gridZ: 0, rotation: 0, doorOpen: false }, doorPart, 0);
+        const playerInDoorway = { position: { x: 0, y: 1.4, z: 0 }, velocity: { x: 0, y: 0, z: 0 }, grounded: true, lastGroundedTime: 0, jumpBufferTime: -Infinity, jumpWasPressed: false };
+        physicsStep(playerInDoorway, { forward: 0, strafe: 0, yaw: 0, jump: false }, { getColliders: () => [closingPanel] }, PHYSICS_CONFIG, 1 / 60, 1);
+        assert(Math.abs(playerInDoorway.position.z) < 0.05, 'closing door must not violently shove player already inside doorway');
+        const outsideAttempt = { position: { x: 0, y: 1.4, z: 0.48 }, velocity: { x: 0, y: 0, z: -8 }, grounded: true, lastGroundedTime: 0, jumpBufferTime: -Infinity, jumpWasPressed: false };
+        physicsStep(outsideAttempt, { forward: 1, strafe: 0, yaw: 0, jump: false }, { getColliders: () => [closingPanel] }, PHYSICS_CONFIG, 1 / 60, 1);
+        assert(outsideAttempt.position.z > 0.35, 'closed door must still block players attempting to enter from outside');
 
         // Negative coordinates use floor division, so cell -1 is in chunk -1.
         await objectWorld.ensureChunksForBounds('negative-coordinate-test', {

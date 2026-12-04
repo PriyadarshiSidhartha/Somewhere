@@ -130,6 +130,8 @@ async function main() {
     stream.acceptResponse({ requestId: spawnReq.requestId, worldId: 'world-b', objects: [] }, 7020);
     assert.strictEqual(stream.isRegionLoadedForPoint({ x: 5, y: 2, z: 5 }), true);
     assert.strictEqual(stream.isRegionLoadedForPoint({ x: -1, y: 2, z: 5 }), false);
+    assert.strictEqual(stream.areRegionsReadyForRadius({ x: 0, y: 2, z: 0 }, 16, 6), false,
+        'Playable readiness must not resolve when only 1 corner region of the neighborhood is loaded');
 
     // Crossing from loaded x=0.1 toward unloaded negative region x=-0.5 must yield a streamBarrier
     const boundaryBarriers = stream.getUnloadedRegionBarriers(
@@ -138,6 +140,16 @@ async function main() {
     );
     assert(boundaryBarriers.some((b) => b.streamBarrier && b.maxX === 0 && b.minX === -32),
         'Must emit temporary barrier for adjacent unloaded negative-X region');
+
+    // Load remaining adjacent playable regions around origin
+    for (let guard = 0; guard < 10 && !stream.areRegionsReadyForRadius({ x: 0, y: 2, z: 0 }, 16, 6); guard++) {
+        stream.tick({ focus: { x: 0, y: 2, z: 0 }, now: 7050 + guard * 10, force: true, emit: () => {} });
+        for (const req of [...stream.pending.values()]) {
+            stream.acceptResponse({ requestId: req.requestId, worldId: 'world-b', objects: [] }, 7060 + guard * 10);
+        }
+    }
+    assert.strictEqual(stream.areRegionsReadyForRadius({ x: 0, y: 2, z: 0 }, 16, 6), true,
+        'Playable readiness becomes true once all regions in playable radius load');
 
     // 7. Reconnect & world switch reset
     stream.reconnect();
