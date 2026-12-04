@@ -19,14 +19,14 @@
 
 const PHYSICS_CONFIG = {
     // --- Movement ---
-    moveSpeed: 8,      // Target horizontal speed (units/second)
+    moveSpeed: 8.0,    // Target horizontal speed (units/second), increased by 25% from 6.4.
     acceleration: 40,     // How quickly player reaches target speed (units/s²)
     deceleration: 30,     // How quickly player stops when no input (units/s²)
 
     // --- Gravity & Jumping ---
     gravity: 28,     // Downward acceleration (units/s²)
     jumpForce: 10,     // Initial upward velocity on jump (units/s)
-    terminalVelocity: 40,     // Maximum falling speed (units/s)
+    terminalVelocity: 50,     // Maximum falling speed (units/s)
 
     // --- Capsule Collision Shape ---
     capsuleRadius: 0.35,    // Radius of the capsule cylinder/hemispheres

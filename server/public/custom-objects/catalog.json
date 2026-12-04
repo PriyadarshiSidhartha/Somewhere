@@ -1,13 +1,26 @@
 {
   "objects": [
     {
-      "id": "door",
-      "name": "Door",
+      "id": "anchor-stone",
+      "name": "Anchor Stone",
+      "category": "platform",
+      "asset": "AnchorStone.glb",
+      "modelScale": 0.5,
+      "centerModel": false,
+      "size": [6, 1, 6],
+      "hex": "#667866",
+      "colliders": [
+        { "shape": "box", "center": [-0.25, 0, -0.25], "halfExtents": [1.5, 0.25, 1.5] }
+      ]
+    },
+    {
+      "id": "red-door",
+      "name": "Red Door",
       "category": "building",
-      "asset": "doorBlue.glb",
+      "asset": "DoorRed.glb",
       "centerModel": false,
       "size": [3, 6, 1],
-      "hex": "#4f7ba5",
+      "hex": "#a12222",
       "colliders": [
         { "shape": "box", "center": [-0.713, 1.212, 0], "halfExtents": [0.037, 1.462, 0.125] },
         { "shape": "box", "center": [0.713, 1.212, 0], "halfExtents": [0.037, 1.462, 0.125] },
@@ -19,6 +32,218 @@
           "halfExtents": [0.675868, 1.461998, 0.049844],
           "openAngle": -1.48353
         }
+      ],
+      "interaction": {
+        "behavior": "door",
+        "action": "Open",
+        "activeAction": "Close",
+        "promptOffset": [0, 1.25, 0]
+      }
+    },
+    {
+      "id": "blue-door",
+      "name": "Blue Door",
+      "category": "building",
+      "asset": "doorBlue.glb",
+      "centerModel": false,
+      "size": [3, 6, 1],
+      "hex": "#a12222",
+      "colliders": [
+        { "shape": "box", "center": [-0.713, 1.212, 0], "halfExtents": [0.037, 1.462, 0.125] },
+        { "shape": "box", "center": [0.713, 1.212, 0], "halfExtents": [0.037, 1.462, 0.125] },
+        { "shape": "box", "center": [0, 2.712, 0], "halfExtents": [0.75, 0.038, 0.125] },
+        {
+          "shape": "hingedBox",
+          "hinge": [-0.675868, 1.211998, 0],
+          "centerOffset": [0.675868, 0, 0],
+          "halfExtents": [0.675868, 1.461998, 0.049844],
+          "openAngle": -1.48353
+        }
+      ],
+      "interaction": {
+        "behavior": "door",
+        "action": "Open",
+        "activeAction": "Close",
+        "promptOffset": [0, 1.25, 0]
+      }
+    },
+    {
+      "id": "green-door",
+      "name": "Green Door",
+      "category": "building",
+      "asset": "doorGreen.glb",
+      "centerModel": false,
+      "size": [3, 6, 1],
+      "hex": "#a12222",
+      "colliders": [
+        { "shape": "box", "center": [-0.713, 1.212, 0], "halfExtents": [0.037, 1.462, 0.125] },
+        { "shape": "box", "center": [0.713, 1.212, 0], "halfExtents": [0.037, 1.462, 0.125] },
+        { "shape": "box", "center": [0, 2.712, 0], "halfExtents": [0.75, 0.038, 0.125] },
+        {
+          "shape": "hingedBox",
+          "hinge": [-0.675868, 1.211998, 0],
+          "centerOffset": [0.675868, 0, 0],
+          "halfExtents": [0.675868, 1.461998, 0.049844],
+          "openAngle": -1.48353
+        }
+      ],
+      "interaction": {
+        "behavior": "door",
+        "action": "Open",
+        "activeAction": "Close",
+        "promptOffset": [0, 1.25, 0]
+      }
+    },
+    {
+      "id": "wall",
+      "name": "Wall",
+      "category": "building",
+      "asset": "wall.glb",
+      "centerModel": false,
+      "size": [3, 6, 1],
+      "hex": "#8b8178",
+      "colliders": [
+        { "shape": "box", "center": [0, 1.25, 0], "halfExtents": [0.75, 1.5, 0.25] }
+      ]
+    },
+    {
+      "id": "wall-corner",
+      "name": "Wall corner",
+      "category": "building",
+      "asset": "wallCorner1.glb",
+      "centerModel": false,
+      "size": [3, 6, 1],
+      "hex": "#8b8178",
+      "colliders": [
+        { "shape": "box", "center": [0, 1.25, 0], "halfExtents": [0.75, 1.5, 0.25] }
+      ]
+    },
+    {
+      "id": "wall-connection",
+      "name": "Wall connection",
+      "category": "building",
+      "asset": "wallConnection.glb",
+      "centerModel": false,
+      "size": [3, 6, 1],
+      "hex": "#8b8178",
+      "colliders": [
+        { "shape": "box", "center": [0, 1.25, 0], "halfExtents": [0.75, 1.5, 0.25] }
+      ]
+    },
+    {
+      "id": "short-wall",
+      "name": "Short wall",
+      "category": "building",
+      "asset": "wall3X2.glb",
+      "centerModel": false,
+      "size": [3, 2, 1],
+      "hex": "#8b8178",
+      "colliders": [
+        { "shape": "box", "center": [0, 0.416667, 0], "halfExtents": [0.75, 0.5, 0.25] }
+      ]
+    },
+    {
+      "id": "short-wall-corner",
+      "name": "Short wall corner",
+      "category": "building",
+      "asset": "wallCorner3x2.glb",
+      "centerModel": false,
+      "size": [3, 2, 1],
+      "hex": "#8b8178",
+      "colliders": [
+        { "shape": "box", "center": [0, 0.416667, 0], "halfExtents": [0.75, 0.5, 0.25] }
+      ]
+    },
+    {
+      "id": "short-wall-t",
+      "name": "Short wall T",
+      "category": "building",
+      "asset": "wallT3x2.glb",
+      "centerModel": false,
+      "size": [3, 2, 1],
+      "hex": "#8b8178",
+      "colliders": [
+        { "shape": "box", "center": [0, 0.416667, 0], "halfExtents": [0.75, 0.5, 0.25] }
+      ]
+    },
+    {
+      "id": "wooden-platform",
+      "name": "Wooden platform",
+      "category": "platform",
+      "asset": "WoodenPlank2.glb",
+      "modelScale": 0.25,
+      "centerModel": false,
+      "size": [3, 1, 3],
+      "hex": "#755b44",
+      "colliders": [
+        { "shape": "box", "center": [0, 0, 0], "halfExtents": [0.75, 0.25, 0.75] }
+      ]
+    },
+    {
+      "id": "doormat",
+      "name": "Doormat",
+      "category": "Home",
+      "asset": "doormat.glb",
+      "modelScale": 0.5,
+      "centerModel": false,
+      "size": [3, 1, 2],
+      "hex": "#755b44",
+      "colliders": [
+      ]
+    },
+    {
+      "id": "wood-railing",
+      "name": "Wood Railing",
+      "category": "Building",
+      "asset": "WoodRail.glb",
+      "modelScale": 0.5,
+      "centerModel": false,
+      "size": [3, 2, 1],
+      "hex": "#755b44",
+      "colliders": [
+        { "shape": "box", "center": [0, 0.25, 0], "halfExtents": [0.75, 0.5, 0.1] }
+      ]
+    },
+    {
+      "id": "wood-railing-corner",
+      "name": "Wood Railing Corner",
+      "category": "Building",
+      "asset": "WoodRailCorner.glb",
+      "modelScale": 0.5,
+      "centerModel": false,
+      "size": [3, 2, 1],
+      "hex": "#755b44",
+      "colliders": [
+        { "shape": "box", "center": [0, 0.25, 0], "halfExtents": [0.75, 0.5, 0.1] }
+      ]
+    },
+    {
+      "id": "wood-railing-end",
+      "name": "Wood Railing End",
+      "category": "Building",
+      "asset": "WoodRailEnd.glb",
+      "modelScale": 0.5,
+      "centerModel": false,
+      "size": [3, 2, 1],
+      "hex": "#755b44",
+      "colliders": [
+        { "shape": "box", "center": [0, 0.25, 0], "halfExtents": [0.75, 0.5, 0.1] }
+      ]
+    },
+    {
+      "id": "sofa",
+      "name": "Sofa",
+      "category": "Home",
+      "asset": "Sofa.glb",
+      "modelScale": 0.5,
+      "centerModel": false,
+      "size": [8, 2, 3],
+      "hex": "#755b44",
+      "colliders": [
+        { "shape": "box", "center": [-0.25, 0, 0], "halfExtents": [1.65, 0.18, 0.75] },
+        { "shape": "box", "center": [-0.25, 0.3, -0.6], "halfExtents": [2, 0.58, 0.16] },
+        { "shape": "box", "center": [-2.05, 0.15, 0.15], "halfExtents": [0.18, 0.4, 0.6] },
+        { "shape": "box", "center": [1.55, 0.15, 0.15], "halfExtents": [0.18, 0.4, 0.6] }
       ]
     }
   ]

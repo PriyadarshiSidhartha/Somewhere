@@ -33,6 +33,14 @@ const app        = express();
 const httpServer = http.createServer(app);
 const io         = new Server(httpServer);
 const PORT       = process.env.PORT || 3000;
+const INTERACTION_HANDLERS = new Map([
+    ['door', (worldId, objectId) => {
+        const isOpen = objectWorld.toggleDoor(worldId, objectId);
+        if (isOpen === null) return false;
+        io.to(worldRoom(worldId)).emit('object:door-state', { objectId, isOpen });
+        return true;
+    }],
+]);
 
 // --------------------------------------------------
 // MIDDLEWARE
@@ -81,7 +89,7 @@ const DEFAULT_WORLD_SLUG = "somewhere";
 const DEFAULT_WORLD_NAME = "Somewhere";
 const DEFAULT_WORLD_PROTECTED_RADIUS = 10;
 const DEFAULT_SKY_COLOR = "#f5a3bf";
-const SERVER_BUILD_REACH = 16;
+const RESERVED_WORLD_NAMES = new Set(["center"]);
 let defaultWorld = null;
 const worldsById = new Map();
 
@@ -241,8 +249,45 @@ function worldTravelMissingMessage(target) {
     return "No world has that name.";
 }
 
-function isWithinBuildReach(player, x, y, z) {
-    return Math.hypot(player.position.x - x, player.position.y - y, player.position.z - z) <= SERVER_BUILD_REACH;
+const INTERACTION_RANGE = 3.75;
+const INTERACTION_FACING_DOT = 0.35;
+
+function isPlayerFacingInteractable(player, object) {
+    const definition = objectCatalog.getObject(object?.type);
+    const visual = definition?.visual;
+    if (!visual?.size) return false;
+    // Custom catalog entries store their model offset and dimensions separately;
+    // derive the visual bounds center just as the client does for dust/object bounds.
+    const center = visual.center || [
+        visual.offset?.[0] || 0,
+        (visual.offset?.[1] || 0) + visual.size[1] / 2,
+        visual.offset?.[2] || 0,
+    ];
+
+    const orientation = ((object.rotation || 0) % 8 + 8) % 8;
+    const quarterTurns = orientation % 4;
+    const [centerOffsetX, , centerOffsetZ] = objectCatalog.rotateHorizontalOffset(center, orientation);
+    const centerX = object.gridX * objectWorld.CELL_SIZE + centerOffsetX;
+    const centerY = object.gridY * objectWorld.CELL_SIZE + center[1];
+    const centerZ = object.gridZ * objectWorld.CELL_SIZE + centerOffsetZ;
+    const halfX = (quarterTurns % 2 ? visual.size[2] : visual.size[0]) / 2;
+    const halfY = visual.size[1] / 2;
+    const halfZ = (quarterTurns % 2 ? visual.size[0] : visual.size[2]) / 2;
+    const position = player.position;
+    const nearestX = Math.max(centerX - halfX, Math.min(position.x, centerX + halfX));
+    const nearestY = Math.max(centerY - halfY, Math.min(position.y, centerY + halfY));
+    const nearestZ = Math.max(centerZ - halfZ, Math.min(position.z, centerZ + halfZ));
+    const dx = nearestX - position.x;
+    const dy = nearestY - position.y;
+    const dz = nearestZ - position.z;
+    if (Math.hypot(dx, dy, dz) > INTERACTION_RANGE) return false;
+
+    const horizontalDistance = Math.hypot(dx, dz);
+    if (horizontalDistance < 1e-3) return true;
+    const yaw = player.input.yaw;
+    const facingX = -Math.sin(yaw);
+    const facingZ = -Math.cos(yaw);
+    return (facingX * dx + facingZ * dz) / horizontalDistance >= INTERACTION_FACING_DOT;
 }
 
 async function canPlayerBuild(worldRecord, userId, position, isAdmin = false) {
@@ -310,6 +355,9 @@ app.put("/api/worlds/:worldId/settings", async (req, res) => {
         }
         const nextName = name.trim();
         const nameKey = normalizeWorldName(nextName);
+        if (RESERVED_WORLD_NAMES.has(nameKey)) {
+            return res.status(400).json({ error: "That world name is reserved for a command." });
+        }
         const nameConflict = await prisma.world.findUnique({ where: { nameKey } });
         if (nameConflict && nameConflict.id !== currentWorld.id) {
             return res.status(409).json({ error: "That world name is already in use." });
@@ -880,6 +928,32 @@ io.on("connection", async (socket) => {
         console.log(`${p.name} respawned in ${currentWorld.name} at (${spawnPosition.x}, ${spawnPosition.y}, ${spawnPosition.z})`);
     });
 
+    socket.on("player:center", () => {
+        const p = players.get(socket.id);
+        const currentWorld = p && worldsById.get(p.worldId);
+        if (!p || !currentWorld) return;
+
+        const spawnPosition = getWorldSpawnPosition(currentWorld);
+        p.physics.position.x = spawnPosition.x;
+        p.physics.position.y = spawnPosition.y;
+        p.physics.position.z = spawnPosition.z;
+        p.physics.velocity.x = 0;
+        p.physics.velocity.y = 0;
+        p.physics.velocity.z = 0;
+        p.physics.grounded = false;
+        p.physics.lastGroundedTime = -Infinity;
+        p.physics.jumpBufferTime = -Infinity;
+        p.physics.jumpWasPressed = false;
+        p.accumulator = 0;
+        resetPlayerMovementInput(p);
+
+        socket.emit("player:centered", {
+            position: spawnPosition,
+            velocity: { x: 0, y: 0, z: 0 },
+        });
+        console.log(`${p.name} centered in ${currentWorld.name} at (${spawnPosition.x}, ${spawnPosition.y}, ${spawnPosition.z})`);
+    });
+
     // --------------------------------------------------
     // MOVEMENT INPUT
     // --------------------------------------------------
@@ -1035,13 +1109,6 @@ io.on("connection", async (socket) => {
             reject("Invalid object placement.");
             return;
         }
-        const worldX = x * objectWorld.CELL_SIZE;
-        const worldY = y * objectWorld.CELL_SIZE;
-        const worldZ = z * objectWorld.CELL_SIZE;
-        if (!isWithinBuildReach(player, worldX, worldY, worldZ)) {
-            reject("That object is too far away.");
-            return;
-        }
         if (!player.isAdmin && !isObjectOutsideProtectedArea(currentWorld, type, x, z, rotation)) {
             reject("You can't build there");
             return;
@@ -1079,13 +1146,6 @@ io.on("connection", async (socket) => {
             reject("You can't build there");
             return;
         }
-        if (!isWithinBuildReach(player,
-            data.x * objectWorld.CELL_SIZE,
-            data.y * objectWorld.CELL_SIZE,
-            data.z * objectWorld.CELL_SIZE)) {
-            reject("That object is too far away.");
-            return;
-        }
         try {
             const removed = await objectWorld.removeObject(currentWorld.id, object.id);
             if (!removed) {
@@ -1100,15 +1160,18 @@ io.on("connection", async (socket) => {
         }
     });
 
-    socket.on("object:door-toggle", (data) => {
+    socket.on("object:interact", (data) => {
         const p = players.get(socket.id);
         const objectId = typeof data?.objectId === 'string' ? data.objectId : '';
         if (!p || !objectId) return;
         const currentWorld = worldsById.get(p.worldId);
         if (!currentWorld) return;
-        const isOpen = objectWorld.toggleDoor(currentWorld.id, objectId);
-        if (isOpen === null) return;
-        io.to(worldRoom(currentWorld.id)).emit('object:door-state', { objectId, isOpen });
+        const object = objectWorld.getObject(currentWorld.id, objectId);
+        if (!object || !isPlayerFacingInteractable(p, object)) return;
+
+        // Type-specific actions plug into the shared proximity/facing system.
+        const behavior = objectCatalog.getObject(object.type)?.interaction?.behavior;
+        INTERACTION_HANDLERS.get(behavior)?.(currentWorld.id, objectId);
     });
 
     // --------------------------------------------------

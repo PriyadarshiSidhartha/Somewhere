@@ -7,9 +7,6 @@ const ANCHOR_TYPE = 'world_anchor';
 const ANCHOR_GRID_Y = 0;
 const anchorVisual = objectCatalog.getObject(ANCHOR_TYPE).visual;
 const ANCHOR_TOP_Y = ANCHOR_GRID_Y * CELL_SIZE + anchorVisual.center[1] + anchorVisual.size[1] / 2;
-const GRID_LIMIT_XZ = 60; // 30 world units at 0.5 units per cell.
-const GRID_LIMIT_Y_MIN = -20;
-const GRID_LIMIT_Y_MAX = 200;
 
 const worlds = new Map();
 const loadedWorlds = new Set();
@@ -35,10 +32,7 @@ function getState(worldId) {
 }
 
 function isValidGridPosition(x, y, z) {
-    return Number.isInteger(x) && Number.isInteger(y) && Number.isInteger(z) &&
-        x >= -GRID_LIMIT_XZ && x <= GRID_LIMIT_XZ &&
-        z >= -GRID_LIMIT_XZ && z <= GRID_LIMIT_XZ &&
-        y >= GRID_LIMIT_Y_MIN && y <= GRID_LIMIT_Y_MAX;
+    return Number.isSafeInteger(x) && Number.isSafeInteger(y) && Number.isSafeInteger(z);
 }
 
 function getAbsoluteCells(type, gridX, gridY, gridZ) {
@@ -63,9 +57,37 @@ async function loadWorld(worldId) {
     state.doorOpen.clear();
 
     const rows = await prisma.worldObject.findMany({ where: { worldId: id } });
+    const invalidRows = rows.filter((row) =>
+        !objectCatalog.getObject(row.type) || !isValidGridPosition(row.gridX, row.gridY, row.gridZ)
+    );
+    const invalidObjectIds = new Set(invalidRows.map((row) => row.id));
+    if (invalidObjectIds.size) {
+        const objectIds = [...invalidObjectIds];
+        // MongoDB does not cascade these records, so clear the occupied cells
+        // explicitly before deleting objects whose catalog definitions vanished.
+        await prisma.worldObjectCell.deleteMany({
+            where: { worldId: id, objectId: { in: objectIds } },
+        });
+        await prisma.worldObject.deleteMany({
+            where: { worldId: id, id: { in: objectIds } },
+        });
+    }
+
+    // Clean cells left behind by older deletes or migrations even when their
+    // WorldObject row is already gone.
+    const validObjectIds = new Set(rows.filter((row) => !invalidObjectIds.has(row.id)).map((row) => row.id));
+    const storedCells = await prisma.worldObjectCell.findMany({
+        where: { worldId: id },
+        select: { id: true, objectId: true },
+    });
+    const orphanCellIds = storedCells.filter((cell) => !validObjectIds.has(cell.objectId)).map((cell) => cell.id);
+    if (orphanCellIds.length) {
+        await prisma.worldObjectCell.deleteMany({ where: { id: { in: orphanCellIds } } });
+    }
+
     for (const row of rows) {
         const definition = objectCatalog.getObject(row.type);
-        if (!definition || !isValidGridPosition(row.gridX, row.gridY, row.gridZ)) continue;
+        if (invalidObjectIds.has(row.id) || !definition) continue;
         const object = {
             id: row.id,
             worldId: id,
@@ -144,10 +166,13 @@ async function ensureWorldAnchor(worldRecord) {
 
 function getAllObjects(worldId) {
     const state = getState(worldId);
-    return [...state.objects.values()].map(({ id, type, gridX, gridY, gridZ, rotation = 0 }) => ({
-        id, type, gridX, gridY, gridZ, rotation,
-        ...(type === 'door' ? { doorOpen: Boolean(state.doorOpen.get(id)) } : {}),
-    }));
+    return [...state.objects.values()].map(({ id, type, gridX, gridY, gridZ, rotation = 0 }) => {
+        const definition = objectCatalog.getObject(type);
+        return {
+            id, type, gridX, gridY, gridZ, rotation,
+            ...(definition?.interaction?.behavior === 'door' ? { doorOpen: Boolean(state.doorOpen.get(id)) } : {}),
+        };
+    });
 }
 
 function getObjectAtCell(worldId, x, y, z) {
@@ -217,7 +242,7 @@ async function removeObject(worldId, objectId) {
 function toggleDoor(worldId, objectId) {
     const state = worlds.get(String(worldId || ''));
     const object = state?.objects.get(String(objectId || ''));
-    if (!object || object.type !== 'door') return null;
+    if (!object || objectCatalog.getObject(object.type)?.interaction?.behavior !== 'door') return null;
     const isOpen = !state.doorOpen.get(object.id);
     state.doorOpen.set(object.id, isOpen);
     return isOpen;
@@ -236,14 +261,18 @@ function getCollisionSource(worldId) {
                 for (const part of definition.colliders) {
                     if (part.shape === 'hingedBox') {
                         const objectRotation = objectCatalog.normalizeRotation(object.rotation ?? 0) ?? 0;
-                        const objectYaw = -objectRotation * Math.PI / 2;
-                        const doorYaw = state.doorOpen.get(object.id) ? part.openAngle : 0;
+                        const flipped = objectRotation >= 4;
+                        const objectYaw = -(objectRotation % 4) * Math.PI / 2;
+                        const doorYaw = state.doorOpen.get(object.id)
+                            ? part.openAngle * (flipped ? -1 : 1)
+                            : 0;
                         const yaw = objectYaw + doorYaw;
                         const [hingeX, hingeY, hingeZ] = objectCatalog.rotateHorizontalOffset(part.hinge, objectRotation);
                         const [offsetX, offsetY, offsetZ] = part.centerOffset;
-                        const x = origin[0] + hingeX + Math.cos(yaw) * offsetX + Math.sin(yaw) * offsetZ;
+                        const mirroredOffsetX = flipped ? -offsetX : offsetX;
+                        const x = origin[0] + hingeX + Math.cos(yaw) * mirroredOffsetX + Math.sin(yaw) * offsetZ;
                         const y = origin[1] + hingeY + offsetY;
-                        const z = origin[2] + hingeZ - Math.sin(yaw) * offsetX + Math.cos(yaw) * offsetZ;
+                        const z = origin[2] + hingeZ - Math.sin(yaw) * mirroredOffsetX + Math.cos(yaw) * offsetZ;
                         const [hx, hy, hz] = part.halfExtents;
                         const extentX = Math.abs(Math.cos(yaw)) * hx + Math.abs(Math.sin(yaw)) * hz;
                         const extentZ = Math.abs(Math.sin(yaw)) * hx + Math.abs(Math.cos(yaw)) * hz;

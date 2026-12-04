@@ -64,10 +64,13 @@ function createPlayer(socketId, displayName, spawnPos, worldId = null) {
             strafe: 0,
             yaw: 0,
             jump: false,
+            seq: -1,
         },
 
         // Sequence number tracking for client reconciliation.
         lastProcessedSeq: -1,
+        lastReceivedSeq: -1,
+        pendingInputs: [],
 
         // Accumulated simulation time for this player.
         simTime: 0,
@@ -119,14 +122,29 @@ function setPlayerMovementInput(player, inputData) {
     if (!isValidMovementInput(inputData)) {
         return false;
     }
-    player.input.forward = inputData.forward;
-    player.input.strafe = inputData.strafe;
-    player.input.yaw = inputData.yaw;
-    player.input.jump = !!inputData.jump;
+    // Socket delivery is ordered in normal operation, but ignore duplicates or
+    // delayed packets so an old input cannot replace a newer one.
+    if (typeof inputData.seq === "number" && inputData.seq <= player.lastReceivedSeq) {
+        return true;
+    }
 
-    // Track sequence number.
     if (typeof inputData.seq === "number") {
-        player.lastProcessedSeq = inputData.seq;
+        // Preserve the input timeline. The simulation consumes one sample per
+        // fixed step, and acknowledges only the sample used by that step.
+        player.pendingInputs.push({
+            forward: inputData.forward,
+            strafe: inputData.strafe,
+            yaw: inputData.yaw,
+            jump: !!inputData.jump,
+            seq: inputData.seq,
+        });
+        player.lastReceivedSeq = inputData.seq;
+    } else {
+        // Compatibility for older clients without sequence numbers.
+        player.input.forward = inputData.forward;
+        player.input.strafe = inputData.strafe;
+        player.input.yaw = inputData.yaw;
+        player.input.jump = !!inputData.jump;
     }
 
     return true;
@@ -137,6 +155,8 @@ function resetPlayerMovementInput(player) {
         player.input.forward = 0;
         player.input.strafe = 0;
         player.input.jump = false;
+        player.input.seq = player.lastProcessedSeq;
+        player.pendingInputs.length = 0;
     }
 }
 
@@ -157,6 +177,9 @@ function updatePlayerPosition(player, deltaTime) {
         player.accumulator -= PHYSICS_DT;
         player.simTime += PHYSICS_DT;
 
+        const nextInput = player.pendingInputs.shift();
+        if (nextInput) player.input = nextInput;
+
         const collisionSource = _worldIsSolidAt.length <= 1
             ? _worldIsSolidAt(player.worldId)
             : (x, y, z) => _worldIsSolidAt(player.worldId, x, y, z);
@@ -168,6 +191,9 @@ function updatePlayerPosition(player, deltaTime) {
             PHYSICS_DT,
             player.simTime
         );
+        if (typeof player.input.seq === "number") {
+            player.lastProcessedSeq = Math.max(player.lastProcessedSeq, player.input.seq);
+        }
     }
 }
 
@@ -201,7 +227,14 @@ function createSnapshot(playersIterable) {
             yaw: Math.round(player.input.yaw * 1000) / 1000,
             grounded: player.physics.grounded,
             jumpWasPressed: !!player.physics.jumpWasPressed,
+            lastGroundedTime: Number.isFinite(player.physics.lastGroundedTime)
+                ? player.physics.lastGroundedTime
+                : null,
+            jumpBufferTime: Number.isFinite(player.physics.jumpBufferTime)
+                ? player.physics.jumpBufferTime
+                : null,
             lastProcessedSeq: player.lastProcessedSeq,
+            simTime: player.simTime,
         });
     }
     return { timestamp: Date.now(), players: playersList };

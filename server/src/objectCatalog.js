@@ -31,60 +31,15 @@ function voxelizeBox(center, size) {
     return cells;
 }
 
-function voxelizeSphere(center, radius) {
-    const ranges = center.map((value) => cellRange(value - radius, value + radius));
-    const cells = [];
-    for (let x = ranges[0][0]; x <= ranges[0][1]; x++) {
-        for (let y = ranges[1][0]; y <= ranges[1][1]; y++) {
-            for (let z = ranges[2][0]; z <= ranges[2][1]; z++) {
-                const c = [x, y, z].map((n) => n * GRID_CELL_SIZE);
-                const closest = c.map((value, i) => Math.max(value - HALF_CELL,
-                    Math.min(value + HALF_CELL, center[i])));
-                const distanceSq = closest.reduce((sum, value, i) => sum + (value - center[i]) ** 2, 0);
-                if (distanceSq <= radius * radius + EPSILON) cells.push([x, y, z]);
-            }
-        }
-    }
-    return cells;
-}
-
-function voxelizeVerticalCylinder(center, radius, minY, maxY) {
-    const xRange = cellRange(center[0] - radius, center[0] + radius);
-    const yRange = cellRange(minY, maxY);
-    const zRange = cellRange(center[2] - radius, center[2] + radius);
-    const cells = [];
-    for (let x = xRange[0]; x <= xRange[1]; x++) {
-        for (let y = yRange[0]; y <= yRange[1]; y++) {
-            for (let z = zRange[0]; z <= zRange[1]; z++) {
-                const cx = x * GRID_CELL_SIZE;
-                const cz = z * GRID_CELL_SIZE;
-                const closestX = Math.max(cx - HALF_CELL, Math.min(cx + HALF_CELL, center[0]));
-                const closestZ = Math.max(cz - HALF_CELL, Math.min(cz + HALF_CELL, center[2]));
-                const overlapsY = (y * GRID_CELL_SIZE + HALF_CELL) > minY + EPSILON &&
-                    (y * GRID_CELL_SIZE - HALF_CELL) < maxY - EPSILON;
-                if (overlapsY && (closestX - center[0]) ** 2 + (closestZ - center[2]) ** 2 <= radius * radius + EPSILON) {
-                    cells.push([x, y, z]);
-                }
-            }
-        }
-    }
-    return cells;
-}
-
-function uniqueCells(...groups) {
-    const cells = new Map();
-    for (const cell of groups.flat()) cells.set(cell.join(','), cell);
-    return [...cells.values()];
-}
-
 function normalizeRotation(rotation) {
-    return Number.isInteger(rotation) && rotation >= 0 && rotation < 4 ? rotation : null;
+    return Number.isInteger(rotation) && rotation >= 0 && rotation < 8 ? rotation : null;
 }
 
 function rotateHorizontalOffset([x, y, z], rotation = 0) {
-    let rotatedX = x;
+    const mirrored = rotation >= 4;
+    let rotatedX = mirrored ? -x : x;
     let rotatedZ = z;
-    for (let turn = 0; turn < rotation; turn++) {
+    for (let turn = 0; turn < rotation % 4; turn++) {
         [rotatedX, rotatedZ] = [-rotatedZ, rotatedX];
     }
     return [rotatedX, y, rotatedZ];
@@ -110,68 +65,13 @@ const BUILTIN_OBJECTS = [
         isAnchor: true,
         color: 0x667866,
         hex: '#667866',
-        // Ten-cell widths are offset by half a cell so the mesh occupies
-        // exactly 10 x 2 x 10 cells on the centered 0.5-unit grid.
-        visual: { kind: 'box', color: 0x667866, center: [-0.25, 0.25, -0.25], size: [5, 1, 5] },
-        occupiedCells: voxelizeBox([-0.25, 0.25, -0.25], [5, 1, 5]),
-        colliders: [{ shape: 'box', center: [-0.25, 0.25, -0.25], halfExtents: [2.5, 0.5, 2.5] }],
-    },
-    {
-        id: 'sky_block',
-        name: 'Sky Block',
-        category: 'building',
-        buildable: true,
-        isAnchor: false,
-        color: 0x897d6d,
-        hex: '#897d6d',
-        // These dimensions align to cell boundaries and occupy exactly
-        // 5 x 2 x 5 cells on the centered 0.5-unit grid.
-        visual: { kind: 'box', color: 0x897d6d, center: [0, 0.25, 0], size: [2.5, 1, 2.5] },
-        occupiedCells: voxelizeBox([0, 0.25, 0], [2.5, 1, 2.5]),
-        colliders: [{ shape: 'box', center: [0, 0.25, 0], halfExtents: [1.25, 0.5, 1.25] }],
-    },
-    {
-        id: 'vase',
-        name: 'Vase',
-        category: 'decor',
-        buildable: true,
-        isAnchor: false,
-        color: 0xb86f57,
-        hex: '#b86f57',
-        visual: { kind: 'vase', color: 0xb86f57, scale: 0.46 },
-        occupiedCells: voxelizeBox([0, 0, 0], [0.46, 0.46, 0.46]),
-        colliders: [{ shape: 'cylinder', center: [0, 0, 0], radius: 0.2, minY: -0.23, maxY: 0.23 }],
-    },
-    {
-        id: 'bed',
-        name: 'Bed',
-        category: 'furniture',
-        buildable: true,
-        isAnchor: false,
-        color: 0x8c5c79,
-        hex: '#8c5c79',
-        // A 3-by-4-cell bed, one cell high (12 occupied grid positions).
-        visual: { kind: 'bed', color: 0x8c5c79, center: [0, 0, -0.25], size: [1.5, 0.5, 2] },
-        occupiedCells: voxelizeBox([0, 0, -0.25], [1.5, 0.5, 2]),
-        colliders: [{ shape: 'box', center: [0, 0, -0.25], halfExtents: [0.75, 0.25, 1] }],
-    },
-    {
-        id: 'tree',
-        name: 'Tree',
-        category: 'nature',
-        buildable: true,
-        isAnchor: false,
-        color: 0x477c4f,
-        hex: '#477c4f',
-        visual: { kind: 'tree', trunkColor: 0x76502f, leafColor: 0x477c4f, trunkRadius: 0.2, trunkHeight: 7, canopyCenterY: 5.6, canopyRadius: 1.4 },
-        occupiedCells: uniqueCells(
-            voxelizeVerticalCylinder([0, 0, 0], 0.2, -0.25, 6.75),
-            voxelizeSphere([0, 5.6, 0], 1.4)
-        ),
-        colliders: [
-            { shape: 'cylinder', center: [0, 0, 0], radius: 0.2, minY: -0.25, maxY: 6.75 },
-            { shape: 'sphere', center: [0, 5.6, 0], radius: 1.4 },
-        ],
+        visual: {
+            kind: 'gltf', assetUrl: '/custom-objects/AnchorStone.glb', modelScale: GRID_CELL_SIZE,
+            centerModel: false, offset: [-HALF_CELL, -HALF_CELL, -HALF_CELL],
+            center: [-HALF_CELL, 0, -HALF_CELL], size: [3, GRID_CELL_SIZE, 3],
+        },
+        occupiedCells: voxelizeBox([-HALF_CELL, 0, -HALF_CELL], [3, GRID_CELL_SIZE, 3]),
+        colliders: [{ shape: 'box', center: [-HALF_CELL, 0, -HALF_CELL], halfExtents: [1.5, HALF_CELL, 1.5] }],
     },
 ];
 
@@ -197,6 +97,8 @@ function loadCustomObjects() {
         const label = `Custom object #${index + 1}`;
         if (!entry || typeof entry !== 'object') throw new Error(`${label} must be an object.`);
         const { id, name, category = 'custom', asset, size, image, centerModel, colliders: customColliders } = entry;
+        const interaction = entry.interaction;
+        const modelScale = entry.modelScale ?? GRID_CELL_SIZE;
         if (typeof id !== 'string' || !/^[a-z][a-z0-9_-]{1,47}$/.test(id)) {
             throw new Error(`${label} has an invalid id. Use 2–48 lowercase letters, numbers, _ or -.`);
         }
@@ -207,8 +109,28 @@ function loadCustomObjects() {
         if (typeof category !== 'string' || !/^[a-z0-9_-]{1,24}$/i.test(category)) {
             throw new Error(`${label} has an invalid category.`);
         }
+        if (interaction !== undefined && (!interaction || typeof interaction !== 'object' || Array.isArray(interaction))) {
+            throw new Error(`${label} interaction must be an object.`);
+        }
+        if (interaction?.promptOffset !== undefined &&
+            (!Array.isArray(interaction.promptOffset) || interaction.promptOffset.length !== 3 || !interaction.promptOffset.every(Number.isFinite))) {
+            throw new Error(`${label} interaction promptOffset must contain three finite numbers.`);
+        }
+        if (interaction?.behavior !== undefined &&
+            (typeof interaction.behavior !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/i.test(interaction.behavior))) {
+            throw new Error(`${label} interaction behavior must be a valid behavior name.`);
+        }
+        for (const actionKey of ['action', 'activeAction']) {
+            if (interaction?.[actionKey] !== undefined &&
+                (typeof interaction[actionKey] !== 'string' || !interaction[actionKey].trim() || interaction[actionKey].length > 32)) {
+                throw new Error(`${label} interaction ${actionKey} must be a non-empty string of at most 32 characters.`);
+            }
+        }
         if (typeof asset !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.glb$/i.test(asset)) {
             throw new Error(`${label} asset must be a GLB filename stored beside catalog.json.`);
+        }
+        if (!Number.isFinite(modelScale) || modelScale <= 0) {
+            throw new Error(`${label} modelScale must be a positive number.`);
         }
         const assetPath = path.resolve(CUSTOM_OBJECTS_DIR, asset);
         if (!assetPath.startsWith(`${path.resolve(CUSTOM_OBJECTS_DIR)}${path.sep}`) || !fs.existsSync(assetPath)) {
@@ -242,9 +164,12 @@ function loadCustomObjects() {
             ? entry.hex
             : '#b8a184';
         const center = [offset[0], offset[1] + worldSize[1] / 2, offset[2]];
-        const colliders = Array.isArray(customColliders) && customColliders.length
-            ? customColliders
-            : [{ shape: 'box', center, halfExtents: worldSize.map((value) => value / 2) }];
+        if (customColliders !== undefined && !Array.isArray(customColliders)) {
+            throw new Error(`${label} colliders must be an array when provided.`);
+        }
+        const colliders = customColliders === undefined
+            ? [{ shape: 'box', center, halfExtents: worldSize.map((value) => value / 2) }]
+            : customColliders;
         for (const [colliderIndex, collider] of colliders.entries()) {
             if (!collider || !['box', 'sphere', 'cylinder', 'hingedBox'].includes(collider.shape)) {
                 throw new Error(`${label} collider #${colliderIndex + 1} has an unsupported shape.`);
@@ -272,11 +197,17 @@ function loadCustomObjects() {
             color: Number.parseInt(colorHex.slice(1), 16),
             hex: colorHex,
             imageUrl,
+            interaction: interaction ? {
+                behavior: interaction.behavior || null,
+                action: interaction.action,
+                activeAction: interaction.activeAction,
+                promptOffset: interaction.promptOffset ? [...interaction.promptOffset] : [0, 1, 0],
+            } : null,
             visual: {
                 kind: 'gltf',
                 assetUrl: `/custom-objects/${encodeURIComponent(asset)}`,
                 size: worldSize,
-                modelScale: GRID_CELL_SIZE,
+                modelScale,
                 centerModel: centerModel !== false,
                 offset,
             },
@@ -318,8 +249,8 @@ function getObject(id) {
 }
 
 function getPublicCatalog() {
-    return OBJECT_CATALOG.map(({ id, name, category, buildable, isAnchor, color, hex, imageUrl, visual, occupiedCells, colliders }) => ({
-        id, name, category, buildable, isAnchor, color, hex, imageUrl, visual, occupiedCells, colliders,
+    return OBJECT_CATALOG.map(({ id, name, category, buildable, isAnchor, color, hex, imageUrl, interaction, visual, occupiedCells, colliders }) => ({
+        id, name, category, buildable, isAnchor, color, hex, imageUrl, interaction, visual, occupiedCells, colliders,
     }));
 }
 
