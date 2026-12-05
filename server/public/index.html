@@ -1566,14 +1566,13 @@
                 <label class="world-setting-field">World name
                     <input id="world-name-input" type="text" minlength="5" maxlength="32" autocomplete="off" />
                 </label>
-                <label class="world-setting-field">Sky color
-                    <input id="world-sky-color" type="color" value="#87ceeb" />
+                <label class="world-setting-field">Sky accent
+                    <input id="world-sky-color" type="color" value="#87ceeb" aria-label="Sky accent" />
                 </label>
                 <div class="world-setting-field">
-                    <span>Fog color</span>
+                    <span>Fog accent</span>
                     <div class="world-fog-color-row">
-                        <input id="world-fog-color" type="color" value="#b9c6db" aria-label="Fog color" />
-                        <label class="world-setting-toggle" style="margin: 0;"><input id="world-custom-fog" type="checkbox" /> Use custom fog color</label>
+                        <input id="world-fog-color" type="color" value="#ffffff" aria-label="Fog accent (white uses the automatic lighting color)" />
                     </div>
                 </div>
                 <label class="world-setting-field">Sun direction <output id="world-sun-azimuth-value">45°</output>
@@ -1702,7 +1701,8 @@
             fogEnd: 40,
             fadeStart: 40,
             cullDistance: 50,
-            fadeContourWithFog: true,
+            outlineFadeStart: 30,
+            outlineFadeEnd: 40,
         };
         const STREAMING_CONFIG = window.STREAMING_CONFIG = {
             regionSize: 32,
@@ -2062,6 +2062,7 @@
             moonSurfaceTexture.colorSpace = THREE.SRGBColorSpace;
             const skyUniforms = {
                 uSkyTint: { value: new THREE.Color('#f5a3bf') },
+                uStarTime: { value: 0 },
                 uSunDirection: { value: new THREE.Vector3(0.67, 0.31, 0.67).normalize() },
                 uMoonDirection: { value: new THREE.Vector3(-0.67, 0.31, -0.67).normalize() },
                 uMoonVisibility: { value: 0 },
@@ -2075,6 +2076,7 @@
                     uMoonVisibility: skyUniforms.uMoonVisibility,
                     uMoonTexture: { value: moonSurfaceTexture },
                     uSkyTint: skyUniforms.uSkyTint,
+                    uStarTime: skyUniforms.uStarTime,
                     uInverseProjectionMatrix: skyUniforms.uInverseProjectionMatrix,
                     uCameraWorldMatrix: skyUniforms.uCameraWorldMatrix,
                 },
@@ -2091,6 +2093,7 @@
                     uniform float uMoonVisibility;
                     uniform sampler2D uMoonTexture;
                     uniform vec3 uSkyTint;
+                    uniform float uStarTime;
                     uniform mat4 uInverseProjectionMatrix;
                     uniform mat4 uCameraWorldMatrix;
                     varying vec2 vUv;
@@ -2125,12 +2128,16 @@
                                     starHash21(starCell + vec2(17.1, 31.7)),
                                     starHash21(starCell + vec2(73.2, 19.4))
                                 );
-                                float radius = mix(0.045, 0.16, starHash21(starCell + vec2(29.4, 83.1)));
+                                float starSeed = starHash21(starCell + vec2(29.4, 83.1));
+                                float radius = mix(0.028, 0.095, starSeed);
                                 float distanceToStar = length(localPosition - starPosition);
                                 float core = exp(-distanceToStar * distanceToStar / (radius * radius * 0.22));
-                                float glow = exp(-distanceToStar * distanceToStar / (radius * radius * 5.0)) * 0.1;
-                                float brightness = mix(0.28, 0.9, starHash21(starCell + vec2(11.7, 59.3)));
-                                stars += (core + glow) * brightness;
+                                float glow = exp(-distanceToStar * distanceToStar / (radius * radius * 3.0)) * 0.055;
+                                float brightness = mix(0.16, 0.52, starHash21(starCell + vec2(11.7, 59.3)));
+                                float phase = starHash21(starCell + vec2(41.3, 7.9)) * 6.2831853;
+                                float frequency = mix(0.55, 1.4, starHash21(starCell + vec2(9.2, 62.4)));
+                                float twinkle = 0.93 + 0.07 * (0.5 + 0.5 * sin(uStarTime * frequency + phase));
+                                stars += (core + glow) * brightness * twinkle;
                             }
                         }
                         return stars;
@@ -2142,11 +2149,15 @@
                         vec3 sunDisk;
                         vec3 sky = evalPhysicalSky(rayDirection, normalize(uSunDirection), sunDisk);
                         float twilight = smoothstep(-0.309, -0.105, uSunDirection.y);
-                        sky *= mix(vec3(1.0), uSkyTint, 0.16 * twilight);
                         vec3 nightSky = mix(vec3(0.009, 0.013, 0.032),
                                             vec3(0.024, 0.034, 0.075),
                                             smoothstep(0.0, 0.55, rayDirection.y));
                         sky = mix(nightSky, sky, twilight);
+                        // Apply the accent after day/night blending so the fixed
+                        // night palette does not erase it. Keep its night influence
+                        // gentle while preserving the daytime tint strength.
+                        float skyAccentStrength = mix(0.22, 0.38, twilight);
+                        sky *= mix(vec3(1.0), uSkyTint, skyAccentStrength);
                         float moonAlignment = max(dot(rayDirection, normalize(uMoonDirection)), 0.0);
                         float stars = starField(rayDirection)
                             * (1.0 - twilight)
@@ -2156,7 +2167,7 @@
                         float moonDiskMask = smoothstep(0.99825, 0.99865, moonAlignment)
                             * uMoonVisibility;
                         stars *= (1.0 - 0.82 * moonProximity) * (1.0 - moonDiskMask);
-                        sky += vec3(0.72, 0.82, 1.0) * stars * 0.64;
+                        sky += vec3(0.72, 0.82, 1.0) * stars * 0.42;
                         float moonHorizonFade = smoothstep(-0.02, 0.02, rayDirection.y);
                         float moonGlowWide = exp(-max(1.0 - moonAlignment, 0.0) * 34.0);
                         float moonGlowCore = exp(-max(1.0 - moonAlignment, 0.0) * 210.0);
@@ -2202,7 +2213,7 @@
                 toneMapped: false,
             }));
             skyDome.frustumCulled = false;
-            skyDome.material.customProgramCacheKey = () => 'fx-lab-physical-sky-nasa-moon-texture-v10';
+            skyDome.material.customProgramCacheKey = () => 'fx-lab-physical-sky-nasa-moon-texture-v11';
             skyDome.userData.excludeFromContours = true;
             skyDome.renderOrder = -100;
             scene.add(skyDome);
@@ -2303,9 +2314,8 @@
                                     Math.tan(THREE.MathUtils.degToRad(targetCamera.fov * 0.5))
                                 ),
                             },
-                            uFogStart: { value: FOG_CONFIG.fogStart },
-                            uFogEnd: { value: FOG_CONFIG.fogEnd },
-                            uFadeContourWithFog: { value: (FOG_CONFIG.enabled && FOG_CONFIG.fadeContourWithFog) ? 1.0 : 0.0 },
+                            uOutlineFadeStart: { value: FOG_CONFIG.outlineFadeStart },
+                            uOutlineFadeEnd: { value: FOG_CONFIG.outlineFadeEnd },
                         },
                         vertexShader: `
                             varying vec2 vUv;
@@ -2325,9 +2335,8 @@
                             uniform float uContourOpacity;
                             uniform float uContourWidth;
                             uniform vec2 uTanHalfFovAspect;
-                            uniform float uFogStart;
-                            uniform float uFogEnd;
-                            uniform float uFadeContourWithFog;
+                            uniform float uOutlineFadeStart;
+                            uniform float uOutlineFadeEnd;
                             varying vec2 vUv;
 
                             float linearDepth(float depth) {
@@ -2363,9 +2372,9 @@
                                 );
                                 vec2 ndc = vUv * 2.0 - 1.0;
                                 float euclideanDistance = minDepth * length(vec3(ndc * uTanHalfFovAspect, -1.0));
-                                float fogFade = 1.0 - smoothstep(uFogStart, uFogEnd, euclideanDistance) * uFadeContourWithFog;
+                                float outlineFade = 1.0 - smoothstep(uOutlineFadeStart, uOutlineFadeEnd, euclideanDistance);
                                 vec4 color = texture2D(tDiffuse, vUv);
-                                color.rgb = mix(color.rgb, vec3(0.0), contour * uContourOpacity * fogFade);
+                                color.rgb = mix(color.rgb, vec3(0.0), contour * uContourOpacity * outlineFade);
                                 gl_FragColor = color;
                             }
                         `,
@@ -2382,6 +2391,16 @@
                 }
 
                 render(renderingRenderer, writeBuffer, readBuffer) {
+                    // Keep the per-pixel outline range in sync with the active
+                    // camera so the 30–40 unit fade remains camera-relative.
+                    const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
+                    this.contourMaterial.uniforms.uNearFar.value.set(this.camera.near, this.camera.far);
+                    this.contourMaterial.uniforms.uTanHalfFovAspect.value.set(
+                        tanHalfFov * this.camera.aspect,
+                        tanHalfFov
+                    );
+                    this.contourMaterial.uniforms.uOutlineFadeStart.value = FOG_CONFIG.outlineFadeStart;
+                    this.contourMaterial.uniforms.uOutlineFadeEnd.value = FOG_CONFIG.outlineFadeEnd;
                     const previousOverride = this.scene.overrideMaterial;
                     const previousBackground = this.scene.background;
                     const previousClearColor = renderingRenderer.getClearColor(new THREE.Color()).clone();
@@ -3158,96 +3177,104 @@
                 lightFar: 160,
                 lightMargin: 32,
             });
-            // Disable Three.js's built-in symmetric cascade-fade hack; we compute
-            // exact convex cascade weights and overlapping view-Z frustums below.
-            csm.fade = false;
+            function configureCascadeGeometry(cascadeSystem) {
+                // Both solar and lunar lights use the same split distances,
+                // overlapping frustums, camera coverage and texel snapping.
+                cascadeSystem.fade = false;
+                const updateShadowBounds = cascadeSystem.updateShadowBounds.bind(cascadeSystem);
+                cascadeSystem.updateShadowBounds = () => {
+                    const cameraFar = camera.far;
+                    camera.far = Math.min(cameraFar, cascadeSystem.maxFar);
+                    try { updateShadowBounds(); } finally { camera.far = cameraFar; }
+                    const padding = Math.max(1, Number(SHADOW_SETTINGS.cascadeCoveragePadding) || 1.2);
+                    cascadeSystem.lights.forEach((light) => {
+                        const shadowCamera = light.shadow.camera;
+                        shadowCamera.left *= padding;
+                        shadowCamera.right *= padding;
+                        shadowCamera.top *= padding;
+                        shadowCamera.bottom *= padding;
+                        shadowCamera.updateProjectionMatrix();
+                    });
+                };
 
-            const updateCascadeBounds = csm.updateShadowBounds.bind(csm);
-            csm.updateShadowBounds = () => {
-                const cameraFar = camera.far;
-                camera.far = Math.min(cameraFar, csm.maxFar);
-                try {
-                    updateCascadeBounds();
-                } finally {
-                    camera.far = cameraFar;
-                }
-                const padding = Math.max(1, Number(SHADOW_SETTINGS.cascadeCoveragePadding) || 1.2);
-                csm.lights.forEach((light) => {
-                    const shadowCamera = light.shadow.camera;
-                    shadowCamera.left *= padding;
-                    shadowCamera.right *= padding;
-                    shadowCamera.top *= padding;
-                    shadowCamera.bottom *= padding;
-                    shadowCamera.updateProjectionMatrix();
-                });
-            };
-
-            const updateCsmFrustums = csm.updateFrustums.bind(csm);
-            csm.updateFrustums = () => {
-                const ranges = computeCascadeViewRanges(
-                    camera.fov,
-                    camera.aspect,
-                    camera.near,
-                    SHADOW_SETTINGS
-                );
-                csm.maxFar = ranges.effectiveMaxFar;
-                updateCsmFrustums();
-                const mainNear = csm.mainFrustum.vertices.near;
-                const mainFar = csm.mainFrustum.vertices.far;
-                for (let index = 0; index < csm.frustums.length; index += 1) {
-                    const slice = ranges.slices[index];
-                    if (!slice) continue;
-                    for (let corner = 0; corner < 4; corner += 1) {
-                        csm.frustums[index].vertices.near[corner].lerpVectors(mainNear[corner], mainFar[corner], slice.tNear);
-                        csm.frustums[index].vertices.far[corner].lerpVectors(mainNear[corner], mainFar[corner], slice.tFar);
-                    }
-                }
-                csm.updateShadowBounds();
-            };
-
-            // Snap each cascade light in world-aligned texel increments of its own
-            // shadow map resolution (2048/1024/512) instead of cascade 0's resolution.
-            const _csmLightOrient = new THREE.Matrix4();
-            const _csmLightOrientInv = new THREE.Matrix4();
-            const _csmCamToLight = new THREE.Matrix4();
-            const _csmOrigin = new THREE.Vector3();
-            const _csmUp = new THREE.Vector3(0, 1, 0);
-            const _csmCenter = new THREE.Vector3();
-            const _csmCorner = new THREE.Vector3();
-            csm.update = () => {
-                _csmLightOrient.lookAt(_csmOrigin, csm.lightDirection, _csmUp);
-                _csmLightOrientInv.copy(_csmLightOrient).invert();
-                _csmCamToLight.multiplyMatrices(_csmLightOrientInv, camera.matrixWorld);
-                for (let i = 0; i < csm.frustums.length; i += 1) {
-                    const light = csm.lights[i];
-                    const shadowCam = light.shadow.camera;
-                    const mapSize = Math.max(1, light.shadow.mapSize.x || csm.shadowMapSize);
-                    const texelWidth = (shadowCam.right - shadowCam.left) / mapSize;
-                    const texelHeight = (shadowCam.top - shadowCam.bottom) / mapSize;
-                    const frustum = csm.frustums[i];
-                    let minX = Infinity, minY = Infinity, minZ = Infinity;
-                    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-                    for (const arr of [frustum.vertices.near, frustum.vertices.far]) {
-                        for (let j = 0; j < 4; j += 1) {
-                            _csmCorner.copy(arr[j]).applyMatrix4(_csmCamToLight);
-                            if (_csmCorner.x < minX) minX = _csmCorner.x;
-                            if (_csmCorner.y < minY) minY = _csmCorner.y;
-                            if (_csmCorner.z < minZ) minZ = _csmCorner.z;
-                            if (_csmCorner.x > maxX) maxX = _csmCorner.x;
-                            if (_csmCorner.y > maxY) maxY = _csmCorner.y;
-                            if (_csmCorner.z > maxZ) maxZ = _csmCorner.z;
+                const updateFrustums = cascadeSystem.updateFrustums.bind(cascadeSystem);
+                cascadeSystem.updateFrustums = () => {
+                    const ranges = computeCascadeViewRanges(camera.fov, camera.aspect, camera.near, SHADOW_SETTINGS);
+                    cascadeSystem.maxFar = ranges.effectiveMaxFar;
+                    updateFrustums();
+                    const mainNear = cascadeSystem.mainFrustum.vertices.near;
+                    const mainFar = cascadeSystem.mainFrustum.vertices.far;
+                    for (let index = 0; index < cascadeSystem.frustums.length; index += 1) {
+                        const slice = ranges.slices[index];
+                        if (!slice) continue;
+                        for (let corner = 0; corner < 4; corner += 1) {
+                            cascadeSystem.frustums[index].vertices.near[corner].lerpVectors(mainNear[corner], mainFar[corner], slice.tNear);
+                            cascadeSystem.frustums[index].vertices.far[corner].lerpVectors(mainNear[corner], mainFar[corner], slice.tFar);
                         }
                     }
-                    _csmCenter.set(
-                        Math.floor(((minX + maxX) * 0.5) / texelWidth) * texelWidth,
-                        Math.floor(((minY + maxY) * 0.5) / texelHeight) * texelHeight,
-                        maxZ + csm.lightMargin
+                    cascadeSystem.updateShadowBounds();
+                };
+
+                const lightOrient = new THREE.Matrix4();
+                const lightOrientInverse = new THREE.Matrix4();
+                const cameraToLight = new THREE.Matrix4();
+                const origin = new THREE.Vector3();
+                const up = new THREE.Vector3(0, 1, 0);
+                const center = new THREE.Vector3();
+                const corner = new THREE.Vector3();
+                cascadeSystem.update = () => {
+                    lightOrient.lookAt(origin, cascadeSystem.lightDirection, up);
+                    lightOrientInverse.copy(lightOrient).invert();
+                    cameraToLight.multiplyMatrices(lightOrientInverse, camera.matrixWorld);
+                    for (let i = 0; i < cascadeSystem.frustums.length; i += 1) {
+                        const light = cascadeSystem.lights[i];
+                        const shadowCamera = light.shadow.camera;
+                        const mapSize = Math.max(1, light.shadow.mapSize.x || cascadeSystem.shadowMapSize);
+                        const texelWidth = (shadowCamera.right - shadowCamera.left) / mapSize;
+                        const texelHeight = (shadowCamera.top - shadowCamera.bottom) / mapSize;
+                        const frustum = cascadeSystem.frustums[i];
+                        let minX = Infinity, minY = Infinity, minZ = Infinity;
+                        let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+                        for (const vertices of [frustum.vertices.near, frustum.vertices.far]) {
+                            for (let j = 0; j < 4; j += 1) {
+                                corner.copy(vertices[j]).applyMatrix4(cameraToLight);
+                                minX = Math.min(minX, corner.x); minY = Math.min(minY, corner.y); minZ = Math.min(minZ, corner.z);
+                                maxX = Math.max(maxX, corner.x); maxY = Math.max(maxY, corner.y); maxZ = Math.max(maxZ, corner.z);
+                            }
+                        }
+                        center.set(
+                            Math.floor(((minX + maxX) * 0.5) / texelWidth) * texelWidth,
+                            Math.floor(((minY + maxY) * 0.5) / texelHeight) * texelHeight,
+                            maxZ + cascadeSystem.lightMargin
+                        ).applyMatrix4(lightOrient);
+                        light.position.copy(center);
+                        light.target.position.copy(center).add(cascadeSystem.lightDirection);
+                    }
+                };
+            }
+            configureCascadeGeometry(csm);
+
+            const moonCsm = new CSM({
+                camera,
+                parent: scene,
+                cascades: 3,
+                maxFar: initialCascadeRanges.effectiveMaxFar,
+                mode: 'custom',
+                customSplitsCallback: (_cascades, _near, far, breaks) => {
+                    breaks.push(
+                        THREE.MathUtils.clamp(SHADOW_SETTINGS.nearBlendEndDistance / far, 0.01, 0.99),
+                        THREE.MathUtils.clamp(SHADOW_SETTINGS.mediumBlendEndDistance / far, 0.02, 0.995),
+                        1
                     );
-                    _csmCenter.applyMatrix4(_csmLightOrient);
-                    light.position.copy(_csmCenter);
-                    light.target.position.copy(_csmCenter).add(csm.lightDirection);
-                }
-            };
+                },
+                shadowMapSize: SHADOW_SETTINGS.mapSizes[0],
+                lightDirection: initialSunDirection.clone(),
+                lightIntensity: 0,
+                lightNear: 0.5,
+                lightFar: 160,
+                lightMargin: 32,
+            });
+            configureCascadeGeometry(moonCsm);
             THREE.ShaderChunk.lights_pars_begin += `
 uniform float uShadowTier1End;
 uniform float uShadowTier2Start;
@@ -3290,7 +3317,7 @@ uniform float uShadowMaxDist;
 
             #pragma unroll_loop_start
             for ( int i = 0; i < NUM_DIR_LIGHTS; i ++ ) {
-                #if ( UNROLLED_LOOP_INDEX < NUM_DIR_LIGHT_SHADOWS )
+                #if ( UNROLLED_LOOP_INDEX < 3 )
                     wi = ( UNROLLED_LOOP_INDEX == 0 )
                         ? w0
                         : ( ( UNROLLED_LOOP_INDEX == 1 ) ? w1 : w2 );
@@ -3327,6 +3354,63 @@ uniform float uShadowMaxDist;
 
     RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
 
+    // The second three directional shadow maps belong to the lunar cascades.
+    // They share the same distance tiers and blend weights as the sun cascades.
+    #if ( NUM_DIR_LIGHTS > 3 )
+        DirectionalLight moonDirectionalLight = directionalLights[ 3 ];
+        getDirectionalLightInfo( moonDirectionalLight, directLight );
+        float moonTierFullToHalf = smoothstep( uShadowTier1End, uShadowTier2Start, shadowDistance );
+        float moonTierHalfToQuarter = smoothstep( uShadowTier2End, uShadowTier3Start, shadowDistance );
+        float moonW0 = 1.0 - moonTierFullToHalf;
+        float moonW1 = moonTierFullToHalf * ( 1.0 - moonTierHalfToQuarter );
+        float moonW2 = moonTierHalfToQuarter;
+        #if defined( USE_SHADOWMAP ) && ( NUM_DIR_LIGHT_SHADOWS > 3 )
+            if ( directLight.visible && receiveShadow && shadowFade > 0.0001 ) {
+                float moonWeightedShadow = 0.0;
+                float moonTotalValidWeight = 0.0;
+                DirectionalLightShadow moonDirectionalLightShadow;
+                float moonWi;
+                float moonShadow;
+                vec4 moonSCoord;
+                vec3 moonProjCoord;
+                #pragma unroll_loop_start
+                for ( int i = 0; i < NUM_DIR_LIGHTS; i ++ ) {
+                    #if ( UNROLLED_LOOP_INDEX >= 3 ) && ( UNROLLED_LOOP_INDEX < 6 ) && ( UNROLLED_LOOP_INDEX < NUM_DIR_LIGHT_SHADOWS )
+                        moonWi = ( UNROLLED_LOOP_INDEX == 3 )
+                            ? moonW0
+                            : ( ( UNROLLED_LOOP_INDEX == 4 ) ? moonW1 : moonW2 );
+                        if ( moonWi > 0.0001 ) {
+                            moonSCoord = vDirectionalShadowCoord[ i ];
+                            moonProjCoord = moonSCoord.xyz / moonSCoord.w;
+                            if ( moonSCoord.w > 0.0 &&
+                                 moonProjCoord.x >= 0.0 && moonProjCoord.x <= 1.0 &&
+                                 moonProjCoord.y >= 0.0 && moonProjCoord.y <= 1.0 &&
+                                 moonProjCoord.z >= 0.0 && moonProjCoord.z <= 1.0 ) {
+                                moonDirectionalLightShadow = directionalLightShadows[ i ];
+                                moonShadow = getShadow(
+                                    directionalShadowMap[ i ],
+                                    moonDirectionalLightShadow.shadowMapSize,
+                                    moonDirectionalLightShadow.shadowIntensity,
+                                    moonDirectionalLightShadow.shadowBias,
+                                    moonDirectionalLightShadow.shadowRadius,
+                                    moonSCoord
+                                );
+                                moonWeightedShadow += moonShadow * moonWi;
+                                moonTotalValidWeight += moonWi;
+                            }
+                        }
+                    #endif
+                }
+                #pragma unroll_loop_end
+                float moonCombinedShadow = moonTotalValidWeight > 0.0001
+                    ? ( moonWeightedShadow / moonTotalValidWeight )
+                    : 1.0;
+                directLight.color *= mix( 1.0, moonCombinedShadow, shadowFade );
+            }
+        #endif
+        RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+    #endif
+
     #if ( NUM_DIR_LIGHTS > NUM_DIR_LIGHT_SHADOWS )
         #pragma unroll_loop_start
         for ( int i = NUM_DIR_LIGHT_SHADOWS; i < NUM_DIR_LIGHTS; i ++ ) {
@@ -3362,27 +3446,44 @@ uniform float uShadowMaxDist;
                         light.shadow.map = null;
                     }
                 });
+                moonCsm.updateFrustums();
+                moonCsm.lights.forEach((light, index) => {
+                    const mapSize = Math.max(128, Number(SHADOW_SETTINGS.mapSizes[index]) || 512);
+                    light.shadow.mapSize.set(mapSize, mapSize);
+                    light.shadow.bias = SHADOW_SETTINGS.bias;
+                    light.shadow.normalBias = SHADOW_SETTINGS.normalBias;
+                    if (light.shadow.map) {
+                        light.shadow.map.dispose();
+                        light.shadow.map = null;
+                    }
+                });
             }
             updateShadowSettings();
             window.updateShadowSettings = updateShadowSettings;
-            const moonLight = new THREE.DirectionalLight(0xb8ccff, 0);
-            moonLight.castShadow = false;
-            moonLight.target = new THREE.Object3D();
-            scene.add(moonLight.target);
-            scene.add(moonLight);
-
             let skySunAzimuth = 45;
             let skySunElevation = 18;
             let skyCloudCoverage = 0.72;
             let skyCloudThickness = 1;
 
-            function computeAutoHorizonFogColor(tint, elevationDeg) {
-                const daylight = THREE.MathUtils.smoothstep(elevationDeg, 5, 60);
-                const twilight = THREE.MathUtils.smoothstep(elevationDeg, -18, -6);
-                const night = 1 - twilight;
-                const horizonColor = new THREE.Color('#f4aaa0').lerp(new THREE.Color('#91b7e8'), daylight)
-                    .lerp(new THREE.Color('#202b43'), night);
-                return horizonColor.lerp(new THREE.Color(tint || '#f5a3bf'), 0.16 * twilight);
+            function computeAutoHorizonFogColor(accent, elevationDeg) {
+                const daylight = THREE.MathUtils.smoothstep(elevationDeg, 3, 50);
+                const twilight = THREE.MathUtils.smoothstep(elevationDeg, -12, -2)
+                    * (1 - THREE.MathUtils.smoothstep(elevationDeg, 3, 14));
+                // Keep fog below bloom-producing white levels: night is a
+                // restrained blue-gray, twilight is softly warm, and daylight
+                // becomes off-white without looking self-illuminated.
+                const lightingFog = new THREE.Color('#3b4150')
+                    .lerp(new THREE.Color('#bcbcbc'), THREE.MathUtils.smoothstep(elevationDeg, -12, -2))
+                    .lerp(new THREE.Color('#dadada'), daylight * 0.8);
+                lightingFog.lerp(new THREE.Color('#df9082'), twilight * 0.35);
+                // White means automatic lighting color; other colors tint it
+                // gently instead of replacing the lighting response.
+                const hasAccent = typeof accent === 'string' && /^#[0-9a-f]{6}$/i.test(accent)
+                    && accent.toLowerCase() !== '#ffffff';
+                const accentStrength = 0.055 + daylight * 0.17 + twilight * 0.035;
+                return hasAccent
+                    ? lightingFog.lerp(new THREE.Color(accent), accentStrength)
+                    : lightingFog;
             }
 
             function applySkyAppearance(settings = {}) {
@@ -3399,6 +3500,7 @@ uniform float uShadowMaxDist;
                 const direction = new THREE.Vector3(Math.sin(azimuth) * horizontal, Math.sin(elevation), Math.cos(azimuth) * horizontal).normalize();
                 skyUniforms.uSunDirection.value.copy(direction);
                 csm.lightDirection.copy(direction).negate();
+                moonCsm.lightDirection.copy(direction);
                 const daylight = THREE.MathUtils.smoothstep(skySunElevation, 5, 60);
                 const twilight = THREE.MathUtils.smoothstep(skySunElevation, -18, -6);
                 const sunAboveHorizon = THREE.MathUtils.smoothstep(skySunElevation, -1, 0.5);
@@ -3422,7 +3524,10 @@ uniform float uShadowMaxDist;
                     0.42
                 );
                 skyUniforms.uMoonVisibility.value = 0.05 + 0.95 * moonRise * moonRise;
-                moonLight.intensity = 0.06 * skyUniforms.uMoonVisibility.value;
+                moonCsm.lights.forEach((light) => {
+                    light.intensity = 0.06 * skyUniforms.uMoonVisibility.value;
+                    light.color.set('#b8ccff');
+                });
                 skyFill.color.set('#f5ad9a').lerp(new THREE.Color('#79a9ef'), daylight)
                     .lerp(new THREE.Color('#7384aa'), night);
                 skyFill.groundColor.set('#a06d64').lerp(new THREE.Color('#746783'), daylight)
@@ -3431,10 +3536,10 @@ uniform float uShadowMaxDist;
                 ambientLight.color.set('#f3d3c4').lerp(new THREE.Color('#ffffff'), daylight)
                     .lerp(new THREE.Color('#9aa7c4'), night);
                 ambientLight.intensity = 0.14 + twilight * 0.14 + daylight * 0.27 + night * 0.07;
-                const customFogHex = typeof settings.fogColor === 'string' && /^#[0-9a-f]{6}$/i.test(settings.fogColor)
+                const fogAccent = typeof settings.fogColor === 'string' && /^#[0-9a-f]{6}$/i.test(settings.fogColor)
                     ? settings.fogColor
                     : null;
-                const fogColor = customFogHex ? new THREE.Color(customFogHex) : computeAutoHorizonFogColor(tint, skySunElevation);
+                const fogColor = computeAutoHorizonFogColor(fogAccent, skySunElevation);
                 if (scene.fog) scene.fog.color.copy(fogColor);
                 WORLD_FOG_UNIFORMS.uFogColor.value.copy(fogColor);
                 cloudPass.cloudMaterial.uniforms.uCoverage.value = skyCloudCoverage;
@@ -3456,10 +3561,8 @@ uniform float uShadowMaxDist;
                     scene.fog.far = enabled ? FOG_CONFIG.fogEnd : 1e6;
                 }
                 if (sceneContourPass?.contourMaterial?.uniforms) {
-                    sceneContourPass.contourMaterial.uniforms.uFogStart.value = FOG_CONFIG.fogStart;
-                    sceneContourPass.contourMaterial.uniforms.uFogEnd.value = FOG_CONFIG.fogEnd;
-                    sceneContourPass.contourMaterial.uniforms.uFadeContourWithFog.value =
-                        (enabled && FOG_CONFIG.fadeContourWithFog) ? 1.0 : 0.0;
+                    sceneContourPass.contourMaterial.uniforms.uOutlineFadeStart.value = FOG_CONFIG.outlineFadeStart;
+                    sceneContourPass.contourMaterial.uniforms.uOutlineFadeEnd.value = FOG_CONFIG.outlineFadeEnd;
                 }
                 return { ...FOG_CONFIG };
             }
@@ -3893,22 +3996,12 @@ uniform float uShadowMaxDist;
             }
 
             function syncCameraAndAtmosphereRenderState(dt = 0) {
-                const followStep = Math.max(0.01, SHADOW_SETTINGS.followStep);
-                const shadowX = Math.round(localPos.x / followStep) * followStep;
-                const shadowY = Math.round(localPos.y / followStep) * followStep;
-                const shadowZ = Math.round(localPos.z / followStep) * followStep;
-                const moonDirection = skyUniforms.uMoonDirection.value;
-                moonLight.target.position.set(shadowX, shadowY, shadowZ);
-                moonLight.position.set(
-                    shadowX + moonDirection.x * 24,
-                    shadowY + moonDirection.y * 24,
-                    shadowZ + moonDirection.z * 24
-                );
-
                 camera.updateMatrixWorld();
                 csm.update();
+                moonCsm.update();
                 skyUniforms.uInverseProjectionMatrix.value.copy(camera.projectionMatrixInverse);
                 skyUniforms.uCameraWorldMatrix.value.copy(camera.matrixWorld);
+                skyUniforms.uStarTime.value = performance.now() * 0.001;
                 cloudPass.update(Math.min(Math.max(0, dt), 0.05));
             }
 
@@ -6177,7 +6270,6 @@ uniform float uShadowMaxDist;
             const worldNameInput = document.getElementById('world-name-input');
             const worldSkyColor = document.getElementById('world-sky-color');
             const worldFogColor = document.getElementById('world-fog-color');
-            const worldCustomFog = document.getElementById('world-custom-fog');
             const worldSunAzimuth = document.getElementById('world-sun-azimuth');
             const worldSunElevation = document.getElementById('world-sun-elevation');
             const worldCloudCoverage = document.getElementById('world-cloud-coverage');
@@ -6278,20 +6370,19 @@ uniform float uShadowMaxDist;
                     worldSettingEditorIds = Array.isArray(settings.editorIds) ? [...settings.editorIds] : [];
                     worldNameInput.value = settings.name || '';
                     worldSkyColor.value = settings.skyColor || '#f5a3bf';
-                    const hasCustomFog = typeof settings.fogColor === 'string' && /^#[0-9a-f]{6}$/i.test(settings.fogColor);
-                    worldCustomFog.checked = hasCustomFog;
+                    const hasFogAccent = typeof settings.fogColor === 'string'
+                        && /^#[0-9a-f]{6}$/i.test(settings.fogColor)
+                        && settings.fogColor.toLowerCase() !== '#ffffff';
                     worldSunAzimuth.value = String(settings.sunAzimuth ?? 45);
                     worldSunElevation.value = String(settings.sunElevation ?? 18);
-                    worldFogColor.value = hasCustomFog
-                        ? settings.fogColor
-                        : `#${computeAutoHorizonFogColor(worldSkyColor.value, Number(worldSunElevation.value)).getHexString()}`;
+                    worldFogColor.value = hasFogAccent ? settings.fogColor : '#ffffff';
                     worldCloudCoverage.value = String(Math.round((settings.cloudCoverage ?? 0.72) * 100));
                     worldCloudThickness.value = String(Math.round((settings.cloudThickness ?? 1) * 100));
                     worldCartoonStyle.checked = settings.cartoonStyle ?? true;
                     updateAtmosphereControlLabels();
                     applySkyAppearance({
                         skyColor: worldSkyColor.value,
-                        fogColor: worldCustomFog.checked ? worldFogColor.value : null,
+                        fogColor: worldFogColor.value,
                         sunAzimuth: worldSunAzimuth.value,
                         sunElevation: worldSunElevation.value,
                         cloudCoverage: Number(worldCloudCoverage.value) / 100,
@@ -6300,7 +6391,7 @@ uniform float uShadowMaxDist;
                     });
                     worldEveryoneEdit.checked = Boolean(settings.everyoneCanEdit);
                     worldFriendsEdit.checked = Boolean(settings.friendsCanEdit);
-                    for (const element of [worldNameInput, worldSkyColor, worldFogColor, worldCustomFog, worldSunAzimuth, worldSunElevation, worldCloudCoverage, worldCloudThickness, worldCartoonStyle, worldEveryoneEdit, worldFriendsEdit]) {
+                    for (const element of [worldNameInput, worldSkyColor, worldFogColor, worldSunAzimuth, worldSunElevation, worldCloudCoverage, worldCloudThickness, worldCartoonStyle, worldEveryoneEdit, worldFriendsEdit]) {
                         element.disabled = !worldSettingsCanEdit;
                     }
                     worldSettingsSave.hidden = !worldSettingsCanEdit;
@@ -6345,12 +6436,9 @@ uniform float uShadowMaxDist;
 
             function previewAtmosphereSettings() {
                 updateAtmosphereControlLabels();
-                if (!worldCustomFog.checked) {
-                    worldFogColor.value = `#${computeAutoHorizonFogColor(worldSkyColor.value, Number(worldSunElevation.value)).getHexString()}`;
-                }
                 applySkyAppearance({
                     skyColor: worldSkyColor.value,
-                    fogColor: worldCustomFog.checked ? worldFogColor.value : null,
+                    fogColor: worldFogColor.value,
                     sunAzimuth: worldSunAzimuth.value,
                     sunElevation: worldSunElevation.value,
                     cloudCoverage: Number(worldCloudCoverage.value) / 100,
@@ -6359,11 +6447,7 @@ uniform float uShadowMaxDist;
                 });
             }
             worldCartoonStyle.addEventListener('change', previewAtmosphereSettings);
-            worldCustomFog.addEventListener('change', previewAtmosphereSettings);
-            worldFogColor.addEventListener('input', () => {
-                worldCustomFog.checked = true;
-                previewAtmosphereSettings();
-            });
+            worldFogColor.addEventListener('input', previewAtmosphereSettings);
             for (const control of [worldSkyColor, worldSunAzimuth, worldSunElevation, worldCloudCoverage, worldCloudThickness]) {
                 control.addEventListener('input', previewAtmosphereSettings);
             }
@@ -6400,7 +6484,7 @@ uniform float uShadowMaxDist;
                         body: JSON.stringify({
                             name: worldNameInput.value,
                             skyColor: worldSkyColor.value,
-                            fogColor: worldCustomFog.checked ? worldFogColor.value : null,
+                            fogColor: worldFogColor.value.toLowerCase() === '#ffffff' ? null : worldFogColor.value,
                             sunAzimuth: Number(worldSunAzimuth.value),
                             sunElevation: Number(worldSunElevation.value),
                             cloudCoverage: Number(worldCloudCoverage.value) / 100,
