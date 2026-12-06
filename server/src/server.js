@@ -35,7 +35,7 @@ const httpServer = http.createServer(app);
 const io         = new Server(httpServer);
 const PORT       = process.env.PORT || 3000;
 const INTERACTION_HANDLERS = new Map([
-    ['door', async (worldId, objectId) => {
+    ['door', async (worldId, objectId, requestId) => {
         const result = await objectWorld.toggleDoor(worldId, objectId);
         if (!result) return false;
         io.to(worldRoom(worldId)).emit('object:door-state', {
@@ -43,8 +43,9 @@ const INTERACTION_HANDLERS = new Map([
             isOpen: result.isOpen,
             fromAmount: result.fromAmount,
             durationMs: result.durationMs,
+            requestId,
         });
-        return true;
+        return result;
     }],
 ]);
 
@@ -117,6 +118,9 @@ function isAdminUser(user) {
 function serializeWorld(worldRecord, userId, canBuild = false, isAdmin = false) {
     if (!worldRecord) return null;
     const canManage = Boolean(isAdmin || (worldRecord.ownerId && worldRecord.ownerId === userId));
+    const legacyCartoonStyle = typeof worldRecord.cartoonStyle === "boolean" ? worldRecord.cartoonStyle : true;
+    const celShading = typeof worldRecord.celShading === "boolean" ? worldRecord.celShading : legacyCartoonStyle;
+    const outlines = typeof worldRecord.outlines === "boolean" ? worldRecord.outlines : legacyCartoonStyle;
     return {
         id: worldRecord.id,
         name: worldRecord.name,
@@ -136,7 +140,9 @@ function serializeWorld(worldRecord, userId, canBuild = false, isAdmin = false) 
         sunElevation: Number.isFinite(worldRecord.sunElevation) ? worldRecord.sunElevation : 18,
         cloudCoverage: Number.isFinite(worldRecord.cloudCoverage) ? worldRecord.cloudCoverage : 0.72,
         cloudThickness: Number.isFinite(worldRecord.cloudThickness) ? worldRecord.cloudThickness : 1.0,
-        cartoonStyle: typeof worldRecord.cartoonStyle === "boolean" ? worldRecord.cartoonStyle : true,
+        celShading,
+        outlines,
+        cartoonStyle: celShading && outlines,
     };
 }
 
@@ -152,6 +158,8 @@ async function ensureDefaultWorld() {
                 protectedRadius: DEFAULT_WORLD_PROTECTED_RADIUS,
                 everyoneCanEdit: true,
                 skyColor: DEFAULT_SKY_COLOR,
+                celShading: true,
+                outlines: true,
             },
         });
     }
@@ -179,6 +187,8 @@ async function ensureHomeWorld(user) {
                 nameKey: normalizeWorldName(name),
                 ownerId: user.id,
                 skyColor: DEFAULT_SKY_COLOR,
+                celShading: true,
+                outlines: true,
             },
         });
     }
@@ -353,7 +363,9 @@ app.put("/api/worlds/:worldId/settings", async (req, res) => {
             return res.status(403).json({ error: "You can't change this world's settings." });
         }
 
-        const { name, skyColor, fogColor, sunAzimuth, sunElevation, cloudCoverage, cloudThickness, cartoonStyle, everyoneCanEdit, friendsCanEdit, editorIds } = req.body || {};
+        const { name, skyColor, fogColor, sunAzimuth, sunElevation, cloudCoverage, cloudThickness, celShading, outlines, cartoonStyle, everyoneCanEdit, friendsCanEdit, editorIds } = req.body || {};
+        const nextCelShading = typeof celShading === "boolean" ? celShading : cartoonStyle;
+        const nextOutlines = typeof outlines === "boolean" ? outlines : cartoonStyle;
         if (typeof everyoneCanEdit !== "boolean" || typeof friendsCanEdit !== "boolean") {
             return res.status(400).json({ error: "Choose valid build permissions." });
         }
@@ -388,8 +400,8 @@ app.put("/api/worlds/:worldId/settings", async (req, res) => {
             !Number.isFinite(cloudThickness) || cloudThickness < 0.1 || cloudThickness > 1.8) {
             return res.status(400).json({ error: "Choose valid sky and cloud settings." });
         }
-        if (typeof cartoonStyle !== "boolean") {
-            return res.status(400).json({ error: "Choose a valid cartoon style setting." });
+        if (typeof nextCelShading !== "boolean" || typeof nextOutlines !== "boolean") {
+            return res.status(400).json({ error: "Choose valid cel shading and outline settings." });
         }
         if (!Array.isArray(editorIds) || editorIds.length > 100 || editorIds.some((id) => typeof id !== "string")) {
             return res.status(400).json({ error: "Choose valid friend editors." });
@@ -420,7 +432,22 @@ app.put("/api/worlds/:worldId/settings", async (req, res) => {
 
         const updatedWorld = await prisma.world.update({
             where: { id: currentWorld.id },
-            data: { name: nextName, nameKey, skyColor, fogColor: nextFogColor, sunAzimuth, sunElevation, cloudCoverage, cloudThickness, cartoonStyle, everyoneCanEdit, friendsCanEdit, editorIds: uniqueEditorIds },
+            data: {
+                name: nextName,
+                nameKey,
+                skyColor,
+                fogColor: nextFogColor,
+                sunAzimuth,
+                sunElevation,
+                cloudCoverage,
+                cloudThickness,
+                celShading: nextCelShading,
+                outlines: nextOutlines,
+                cartoonStyle: nextCelShading && nextOutlines,
+                everyoneCanEdit,
+                friendsCanEdit,
+                editorIds: uniqueEditorIds,
+            },
         });
         worldsById.set(updatedWorld.id, updatedWorld);
 
@@ -1243,15 +1270,38 @@ io.on("connection", async (socket) => {
     socket.on("object:interact", async (data) => {
         const p = players.get(socket.id);
         const objectId = typeof data?.objectId === 'string' ? data.objectId : '';
-        if (!p || !objectId) return;
+        const requestId = typeof data?.requestId === 'string' && data.requestId.length <= 96
+            ? data.requestId
+            : null;
+        const reject = (isOpen = null) => {
+            if (requestId) socket.emit('object:interact:result', {
+                objectId, requestId, accepted: false, isOpen,
+            });
+        };
+        if (!p || !objectId) {
+            reject();
+            return;
+        }
         const currentWorld = worldsById.get(p.worldId);
-        if (!currentWorld) return;
+        if (!currentWorld) {
+            reject();
+            return;
+        }
         const object = await objectWorld.getObject(currentWorld.id, objectId);
-        if (!object || !isPlayerFacingInteractable(p, object)) return;
+        if (!object || !isPlayerFacingInteractable(p, object)) {
+            reject(typeof object?.doorOpen === 'boolean' ? object.doorOpen : null);
+            return;
+        }
 
         // Type-specific actions plug into the shared proximity/facing system.
         const behavior = objectCatalog.getObject(object.type)?.interaction?.behavior;
-        await INTERACTION_HANDLERS.get(behavior)?.(currentWorld.id, objectId);
+        const handler = INTERACTION_HANDLERS.get(behavior);
+        if (!handler) {
+            reject(typeof object.doorOpen === 'boolean' ? object.doorOpen : null);
+            return;
+        }
+        const result = await handler(currentWorld.id, objectId, requestId);
+        if (!result) reject(typeof object.doorOpen === 'boolean' ? object.doorOpen : null);
     });
 
     // --------------------------------------------------

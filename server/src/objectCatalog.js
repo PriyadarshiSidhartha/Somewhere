@@ -65,6 +65,7 @@ const BUILTIN_OBJECTS = [
         isAnchor: true,
         color: 0x667866,
         hex: '#667866',
+        lights: [],
         visual: {
             kind: 'gltf', assetUrl: '/custom-objects/AnchorStone.glb', modelScale: GRID_CELL_SIZE,
             centerModel: false, offset: [-HALF_CELL, -HALF_CELL, -HALF_CELL],
@@ -77,6 +78,84 @@ const BUILTIN_OBJECTS = [
 
 const CUSTOM_OBJECTS_DIR = path.join(__dirname, '../public/custom-objects');
 const CUSTOM_OBJECTS_MANIFEST = path.join(CUSTOM_OBJECTS_DIR, 'catalog.json');
+
+function normalizeCatalogLights(lights, label) {
+    if (lights === undefined) return [];
+    if (!Array.isArray(lights)) throw new Error(`${label} lights must be an array.`);
+
+    const vector = (value, fieldLabel) => {
+        if (!Array.isArray(value) || value.length !== 3 || !value.every(Number.isFinite)) {
+            throw new Error(`${fieldLabel} must contain three finite numbers.`);
+        }
+        return [...value];
+    };
+
+    return lights.map((light, index) => {
+        const lightLabel = `${label} light #${index + 1}`;
+        if (!light || typeof light !== 'object' || Array.isArray(light)) {
+            throw new Error(`${lightLabel} must be an object.`);
+        }
+        const type = light.type ?? 'point';
+        if (!['point', 'spot', 'area'].includes(type)) {
+            throw new Error(`${lightLabel} has an unsupported type. Use point, spot, or area.`);
+        }
+        if (!Number.isFinite(light.intensity) || light.intensity < 0) {
+            throw new Error(`${lightLabel} intensity must be a non-negative number.`);
+        }
+        const color = light.color;
+        const validColor = (typeof color === 'string' && color.trim().length > 0 && color.length <= 32)
+            || (Number.isInteger(color) && color >= 0 && color <= 0xffffff)
+            || (Array.isArray(color) && color.length === 3 && color.every((component) =>
+                Number.isFinite(component) && component >= 0 && component <= 1));
+        if (!validColor) {
+            throw new Error(`${lightLabel} color must be a CSS color, 24-bit integer, or RGB array in [0, 1].`);
+        }
+
+        const normalized = {
+            type,
+            intensity: light.intensity,
+            color: Array.isArray(color) ? [...color] : color,
+            position: vector(light.position, `${lightLabel} position`),
+        };
+        if (type === 'point' || type === 'spot') {
+            normalized.distance = light.distance ?? 0;
+            normalized.decay = light.decay ?? 2;
+            if (!Number.isFinite(normalized.distance) || normalized.distance < 0 ||
+                !Number.isFinite(normalized.decay) || normalized.decay < 0) {
+                throw new Error(`${lightLabel} distance and decay must be non-negative numbers.`);
+            }
+        }
+        if (type === 'spot') {
+            normalized.angle = light.angle ?? Math.PI / 3;
+            normalized.penumbra = light.penumbra ?? 0;
+            if (!Number.isFinite(normalized.angle) || normalized.angle <= 0 || normalized.angle > Math.PI / 2 ||
+                !Number.isFinite(normalized.penumbra) || normalized.penumbra < 0 || normalized.penumbra > 1) {
+                throw new Error(`${lightLabel} spot angle must be in (0, PI/2] and penumbra in [0, 1].`);
+            }
+            if (light.target !== undefined) {
+                normalized.target = vector(light.target, `${lightLabel} target`);
+                if (normalized.target.every((coordinate, axis) => coordinate === normalized.position[axis])) {
+                    throw new Error(`${lightLabel} target must differ from its position.`);
+                }
+            }
+        }
+        if (type === 'area') {
+            normalized.width = light.width ?? 1;
+            normalized.height = light.height ?? 1;
+            if (!Number.isFinite(normalized.width) || normalized.width <= 0 ||
+                !Number.isFinite(normalized.height) || normalized.height <= 0) {
+                throw new Error(`${lightLabel} area width and height must be positive numbers.`);
+            }
+            if (light.direction !== undefined) {
+                normalized.direction = vector(light.direction, `${lightLabel} direction`);
+                if (normalized.direction.every((component) => component === 0)) {
+                    throw new Error(`${lightLabel} direction must not be [0, 0, 0].`);
+                }
+            }
+        }
+        return normalized;
+    });
+}
 
 function loadCustomObjects() {
     if (!fs.existsSync(CUSTOM_OBJECTS_MANIFEST)) return [];
@@ -98,6 +177,7 @@ function loadCustomObjects() {
         if (!entry || typeof entry !== 'object') throw new Error(`${label} must be an object.`);
         const { id, name, category = 'custom', asset, size, image, centerModel, colliders: customColliders } = entry;
         const interaction = entry.interaction;
+        const lights = normalizeCatalogLights(entry.lights, label);
         const modelScale = entry.modelScale ?? GRID_CELL_SIZE;
         if (typeof id !== 'string' || !/^[a-z][a-z0-9_-]{1,47}$/.test(id)) {
             throw new Error(`${label} has an invalid id. Use 2–48 lowercase letters, numbers, _ or -.`);
@@ -155,9 +235,10 @@ function loadCustomObjects() {
             throw new Error(`${label} occupies too many grid cells (maximum 10,000).`);
         }
         const worldSize = gridDimensions.map((cells) => cells * GRID_CELL_SIZE);
+        const preserveModelOrigin = entry.preserveModelOrigin === true;
         const offset = [
             gridDimensions[0] % 2 === 0 ? -HALF_CELL : 0,
-            -HALF_CELL,
+            preserveModelOrigin ? 0 : -HALF_CELL,
             gridDimensions[2] % 2 === 0 ? -HALF_CELL : 0,
         ];
         const colorHex = typeof entry.hex === 'string' && /^#[0-9a-f]{6}$/i.test(entry.hex)
@@ -197,6 +278,7 @@ function loadCustomObjects() {
             color: Number.parseInt(colorHex.slice(1), 16),
             hex: colorHex,
             imageUrl,
+            lights,
             interaction: interaction ? {
                 behavior: interaction.behavior || null,
                 action: interaction.action,
@@ -209,6 +291,7 @@ function loadCustomObjects() {
                 size: worldSize,
                 modelScale,
                 centerModel: centerModel !== false,
+                preserveModelOrigin,
                 offset,
             },
             occupiedCells: voxelizeBox(center, worldSize),
@@ -249,8 +332,8 @@ function getObject(id) {
 }
 
 function getPublicCatalog() {
-    return OBJECT_CATALOG.map(({ id, name, category, buildable, isAnchor, color, hex, imageUrl, interaction, visual, occupiedCells, colliders }) => ({
-        id, name, category, buildable, isAnchor, color, hex, imageUrl, interaction, visual, occupiedCells, colliders,
+    return OBJECT_CATALOG.map(({ id, name, category, buildable, isAnchor, color, hex, imageUrl, lights, interaction, visual, occupiedCells, colliders }) => ({
+        id, name, category, buildable, isAnchor, color, hex, imageUrl, lights: lights || [], interaction, visual, occupiedCells, colliders,
     }));
 }
 

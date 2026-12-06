@@ -119,6 +119,9 @@ model World {
   sunElevation     Float    @default(18)
   cloudCoverage    Float    @default(0.72)
   cloudThickness   Float    @default(1.0)
+  celShading       Boolean?
+  outlines         Boolean?
+  // Legacy all-or-nothing setting retained for older clients.
   cartoonStyle     Boolean  @default(true)
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt

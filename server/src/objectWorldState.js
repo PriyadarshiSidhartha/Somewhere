@@ -19,6 +19,7 @@ const chunkLoads = new Map();
 const chunkLoadFailures = new Map();
 const doorStates = new Map();
 const doorTransitions = new Map();
+const doorOperationQueues = new Map();
 const DOOR_SWING_MS = 417;
 const worldMutationVersions = new Map();
 const recentTemporaryBarriers = new Map();
@@ -380,25 +381,35 @@ function getDoorOpenAmount(worldId, object, now = Date.now()) {
 }
 
 async function toggleDoor(worldId, objectId) {
-    const current = await prisma.worldObject.findFirst({ where: { id: objectId, worldId } });
-    if (!current || objectCatalog.getObject(current.type)?.interaction?.behavior !== 'door') return null;
     const key = doorStateKey(worldId, objectId);
-    const now = Date.now();
-    const fromAmount = getDoorOpenAmount(worldId, current, now);
-    const isOpen = !Boolean(current.doorOpen);
-    const persistStarted = performance.now();
-    const updated = await prisma.worldObject.update({ where: { id: objectId }, data: { doorOpen: isOpen } });
-    recordPersistence(persistStarted);
-    bumpWorldVersion(worldId);
-    doorStates.set(key, isOpen);
-    doorTransitions.set(key, {
-        targetOpen: isOpen,
-        fromAmount,
-        startedAt: now,
-        durationMs: DOOR_SWING_MS,
-    });
-    for (const chunk of CELL_CACHE.chunks.values()) if (chunk.worldId === worldId && chunk.objects.has(objectId)) chunk.objects.set(objectId, objectRecord(updated));
-    return { isOpen, fromAmount, durationMs: DOOR_SWING_MS };
+    const previous = doorOperationQueues.get(key) || Promise.resolve();
+    let release;
+    const currentOperation = new Promise((resolve) => { release = resolve; });
+    doorOperationQueues.set(key, currentOperation);
+    await previous;
+    try {
+        const current = await prisma.worldObject.findFirst({ where: { id: objectId, worldId } });
+        if (!current || objectCatalog.getObject(current.type)?.interaction?.behavior !== 'door') return null;
+        const now = Date.now();
+        const fromAmount = getDoorOpenAmount(worldId, current, now);
+        const isOpen = !Boolean(current.doorOpen);
+        const persistStarted = performance.now();
+        const updated = await prisma.worldObject.update({ where: { id: objectId }, data: { doorOpen: isOpen } });
+        recordPersistence(persistStarted);
+        bumpWorldVersion(worldId);
+        doorStates.set(key, isOpen);
+        doorTransitions.set(key, {
+            targetOpen: isOpen,
+            fromAmount,
+            startedAt: now,
+            durationMs: DOOR_SWING_MS,
+        });
+        for (const chunk of CELL_CACHE.chunks.values()) if (chunk.worldId === worldId && chunk.objects.has(objectId)) chunk.objects.set(objectId, objectRecord(updated));
+        return { isOpen, fromAmount, durationMs: DOOR_SWING_MS };
+    } finally {
+        release();
+        if (doorOperationQueues.get(key) === currentOperation) doorOperationQueues.delete(key);
+    }
 }
 
 function makeCollider(object, part, doorOpenAmount = null) {

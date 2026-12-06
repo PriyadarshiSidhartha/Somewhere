@@ -1587,7 +1587,8 @@
                 <label class="world-setting-field">Cloud thickness <output id="world-cloud-thickness-value">100%</output>
                     <input id="world-cloud-thickness" type="range" min="10" max="180" step="1" value="100" />
                 </label>
-                <label class="world-setting-toggle"><input id="world-cartoon-style" type="checkbox" checked /> Cartoon style (cel shading and outlines)</label>
+                <label class="world-setting-toggle"><input id="world-cel-shading" type="checkbox" checked /> Cel shading</label>
+                <label class="world-setting-toggle"><input id="world-outlines" type="checkbox" checked /> Outlines</label>
                 <p id="world-atmosphere-note">Shape the sunset, move the sun, and fill the skies above and below your island with clouds.</p>
                 <label class="world-setting-toggle"><input id="world-everyone-edit" type="checkbox" /> Everyone can build</label>
                 <label class="world-setting-toggle"><input id="world-friends-edit" type="checkbox" /> Friends can build</label>
@@ -1666,6 +1667,8 @@
         import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
         import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
         import { CSM } from 'three/addons/csm/CSM.js';
+        import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
+        import { firstCameraSphereHit } from './cameraAvoidance.mjs';
         import {
             WorldStreamingManager,
             distanceToBounds,
@@ -1680,6 +1683,8 @@
         import { CLOUDS_COMMON_GLSL, VOL_RES } from './vendor/fx-lab-clouds/atmosphere.js';
         import { bakeCloudNoiseVolume, CLOUDS_FRAGMENT_SHADER } from './vendor/fx-lab-clouds/clouds.js';
 
+        RectAreaLightUniformsLib.init();
+
         // ================================================================
         // ⚙️  CONFIGURATION — Adjust these values to tweak behaviour
         // ================================================================
@@ -1691,10 +1696,10 @@
         const CAMERA_SHOULDER_OFFSET = 1; // Horizontal offset to the right (over-the-shoulder)
         const CAMERA_PITCH_MIN = -1.0;      // Max look-down (radians, ~-57°)
         const CAMERA_PITCH_MAX = 0.9;       // Max look-up (radians, ~46°)
-        const CAMERA_COLLISION_RADIUS = 0.22; // Camera clearance around the lens to keep it out of block corners.
-        const CAMERA_COLLISION_STEP = 0.08;   // Sweep spacing along the camera boom.
-        const CAMERA_COLLISION_MARGIN = 0.12; // Extra pull-in after the first obstruction.
-        const CAMERA_COLLISION_RECOVERY_SPEED = 5.0; // Smoothly extend the camera after an obstruction clears.
+        const CAMERA_COLLISION_RADIUS = 0.22; // Inner camera clearance radius for arm shortening.
+        const CAMERA_COLLISION_STEP = 0.08;   // Camera-volume sweep spacing.
+        const CAMERA_COLLISION_MARGIN = 0.08; // Clearance beyond the camera sphere.
+        const CAMERA_COLLISION_RECOVERY_SPEED = 5.0;
         const FOG_CONFIG = window.FOG_CONFIG = {
             enabled: true,
             fogStart: 25,
@@ -1713,25 +1718,16 @@
             maxConcurrentRequests: 4,
             retryDelayMs: 700,
         };
-        const CAMERA_AVOIDANCE = window.CAMERA_AVOIDANCE = {
+        const CAMERA_ARM_CONFIG = window.CAMERA_ARM_CONFIG = {
             collisionRadius: CAMERA_COLLISION_RADIUS,
-            minimumDistance: 0.15,
             sweepStep: CAMERA_COLLISION_STEP,
             collisionMargin: CAMERA_COLLISION_MARGIN,
-            expansionSpeed: CAMERA_COLLISION_RECOVERY_SPEED,
-            doorPassActivationRange: 3.25,
-            doorPassArmLength: 2.5,
-            doorPassLowerOffset: 0.45,
-            doorPassShoulderReduction: 1,
-            doorPassBlendInSpeed: 9,
-            doorPassBlendOutSpeed: 4,
+            recoverySpeed: CAMERA_COLLISION_RECOVERY_SPEED,
         };
 
-        // --- Camera Positional Sway & Follow ---
-        const CAMERA_SWAY_ENABLED = true;
+        // --- Camera Positional Follow ---
         const CAMERA_FOLLOW_SPEED_XZ = 18.0;  // Horizontal pivot tracking speed (damping factor)
         const CAMERA_FOLLOW_SPEED_Y = 14.0;   // Vertical pivot tracking speed (smooths jumps/landing)
-        const CAMERA_SWAY_SIDE_AMOUNT = 0.04; // Subtle lateral inertia when strafing/turning (world units)
 
         // --- Floating Chat Text ---
         // ================================================================
@@ -2262,7 +2258,8 @@
                 opacity: 0.71,
                 width: 1.0,
             };
-            let cartoonStyleEnabled = true;
+            let celShadingEnabled = true;
+            let outlinesEnabled = true;
             let localPlayerMesh = null;
 
             class SceneContourPass extends Pass {
@@ -2452,7 +2449,7 @@
                     this.contourMaterial.uniforms.tDiffuse.value = readBuffer.texture;
                     this.contourMaterial.uniforms.uNormalThreshold.value.fromArray(CONTOUR_SETTINGS.normalThreshold);
                     this.contourMaterial.uniforms.uDepthThreshold.value.fromArray(CONTOUR_SETTINGS.depthThreshold);
-                    this.contourMaterial.uniforms.uContourOpacity.value = cartoonStyleEnabled ? CONTOUR_SETTINGS.opacity : 0;
+                    this.contourMaterial.uniforms.uContourOpacity.value = outlinesEnabled ? CONTOUR_SETTINGS.opacity : 0;
                     this.contourMaterial.uniforms.uContourWidth.value = CONTOUR_SETTINGS.width;
                     renderingRenderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
                     if (this.clear) renderingRenderer.clear();
@@ -3428,6 +3425,22 @@ uniform float uShadowMaxDist;
                 seamlessCsmLightsChunk +
                 THREE.ShaderChunk.lights_fragment_begin.slice(csmEndIdx);
 
+            // Three r169's CSM shader copy omitted getPointShadow's required
+            // shadowIntensity parameter. Point shadows then break material
+            // shader compilation for the scene. Restore the parameter and use
+            // its built-in intensity blend, just as Three's standard chunk does.
+            const pointShadowCallWithoutIntensity = /getPointShadow\(\s*pointShadowMap\[ i \]\s*,\s*pointLightShadow\.shadowMapSize\s*,\s*pointLightShadow\.shadowBias\s*,/g;
+            const pointShadowCallMatches = THREE.ShaderChunk.lights_fragment_begin.match(pointShadowCallWithoutIntensity);
+            if (pointShadowCallMatches?.length === 1) {
+                THREE.ShaderChunk.lights_fragment_begin = THREE.ShaderChunk.lights_fragment_begin.replace(
+                    pointShadowCallWithoutIntensity,
+                    'getPointShadow( pointShadowMap[ i ], pointLightShadow.shadowMapSize, pointLightShadow.shadowIntensity, pointLightShadow.shadowBias,'
+                );
+            } else {
+                console.error('Could not repair the CSM point-shadow shader; catalog point-light shadows will stay disabled.');
+            }
+            const catalogPointShadowsSupported = pointShadowCallMatches?.length === 1;
+
             function updateShadowSettings() {
                 SHADOW_TIER_UNIFORMS.uShadowTier1End.value = Number(SHADOW_SETTINGS.nearQualityDistance ?? 20);
                 SHADOW_TIER_UNIFORMS.uShadowTier2Start.value = Number(SHADOW_SETTINGS.nearBlendEndDistance ?? 25);
@@ -3465,6 +3478,31 @@ uniform float uShadowMaxDist;
             let skyCloudCoverage = 0.72;
             let skyCloudThickness = 1;
 
+            // Keep all six CSM lights shadow-enabled so the sun's first three
+            // and moon's last three retain stable shader slots. Only render
+            // the active set every frame; the inactive maps are frozen and
+            // their shadow contribution is zero.
+            for (const light of [...csm.lights, ...moonCsm.lights]) {
+                light.shadow.intensity = 0;
+                light.shadow.autoUpdate = false;
+                light.shadow.needsUpdate = true;
+            }
+            let activeDirectionalShadowSet = null;
+            function updateActiveDirectionalShadows() {
+                const nextSet = skySunElevation > -4 ? 'sun' : 'moon';
+                if (nextSet === activeDirectionalShadowSet) return;
+                for (const [setName, lights] of [['sun', csm.lights], ['moon', moonCsm.lights]]) {
+                    const active = setName === nextSet;
+                    for (const light of lights) {
+                        light.shadow.intensity = active ? 1 : 0;
+                        light.shadow.autoUpdate = active;
+                        if (active) light.shadow.needsUpdate = true;
+                    }
+                }
+                activeDirectionalShadowSet = nextSet;
+            }
+            updateActiveDirectionalShadows();
+
             function computeAutoHorizonFogColor(accent, elevationDeg) {
                 const daylight = THREE.MathUtils.smoothstep(elevationDeg, 3, 50);
                 const twilight = THREE.MathUtils.smoothstep(elevationDeg, -12, -2)
@@ -3487,13 +3525,15 @@ uniform float uShadowMaxDist;
             }
 
             function applySkyAppearance(settings = {}) {
-                if (settings.cartoonStyle != null) applyCartoonStyle(settings.cartoonStyle);
+                if (settings.celShading != null) applyCelShading(settings.celShading);
+                if (settings.outlines != null) applyOutlines(settings.outlines);
                 const tint = settings.skyColor || '#f5a3bf';
                 skyUniforms.uSkyTint.value.set(tint);
                 const azimuth = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(Number(settings.sunAzimuth ?? skySunAzimuth), 0, 360));
                 const elevation = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(Number(settings.sunElevation ?? skySunElevation), -80, 80));
                 skySunAzimuth = THREE.MathUtils.radToDeg(azimuth);
                 skySunElevation = THREE.MathUtils.radToDeg(elevation);
+                updateActiveDirectionalShadows();
                 skyCloudCoverage = THREE.MathUtils.clamp(Number(settings.cloudCoverage ?? skyCloudCoverage), 0, 1);
                 skyCloudThickness = THREE.MathUtils.clamp(Number(settings.cloudThickness ?? skyCloudThickness), 0.1, 1.8);
                 const horizontal = Math.cos(elevation);
@@ -3635,20 +3675,30 @@ uniform float uShadowMaxDist;
                 const smoothMaterial = new THREE.MeshLambertMaterial(materialOptions);
                 setupCsmShadowMaterial(toonMaterial, sharedFade);
                 setupCsmShadowMaterial(smoothMaterial, sharedFade);
-                cartoonMaterialPairs.set(toonMaterial, smoothMaterial);
-                cartoonMaterialPairs.set(smoothMaterial, toonMaterial);
-                return cartoonStyleEnabled ? toonMaterial : smoothMaterial;
+                const materialPair = { toon: toonMaterial, smooth: smoothMaterial };
+                cartoonMaterialPairs.set(toonMaterial, materialPair);
+                cartoonMaterialPairs.set(smoothMaterial, materialPair);
+                return celShadingEnabled ? toonMaterial : smoothMaterial;
             }
 
-            function applyCartoonStyle(enabled) {
-                cartoonStyleEnabled = Boolean(enabled);
+            function applyCelShading(enabled) {
+                const nextEnabled = Boolean(enabled);
+                if (celShadingEnabled === nextEnabled) return;
+                celShadingEnabled = nextEnabled;
                 scene.traverse((object) => {
                     if (!object.isMesh || !object.material) return;
-                    const swapMaterial = (material) => cartoonMaterialPairs.get(material) || material;
+                    const selectMaterial = (material) => {
+                        const pair = cartoonMaterialPairs.get(material);
+                        return pair ? (celShadingEnabled ? pair.toon : pair.smooth) : material;
+                    };
                     object.material = Array.isArray(object.material)
-                        ? object.material.map(swapMaterial)
-                        : swapMaterial(object.material);
+                        ? object.material.map(selectMaterial)
+                        : selectMaterial(object.material);
                 });
+            }
+
+            function applyOutlines(enabled) {
+                outlinesEnabled = Boolean(enabled);
             }
 
             // ================================================================
@@ -3759,31 +3809,24 @@ uniform float uShadowMaxDist;
             //   Right   = ( cosY, 0, -sinY)
             //   Behind  = ( sinY, 0,  cosY)
 
-            // Positional camera follow & sway state
+            // Smoothed camera-follow pivot state
             let currentPivotX = null;
             let currentPivotY = null;
             let currentPivotZ = null;
-            let swayOffsetX = 0;
-            let currentCameraArmDistance = Math.hypot(CAMERA_ARM_LENGTH, CAMERA_SHOULDER_OFFSET);
-            let doorPassBlend = 0;
+            let currentCameraArmLength = null;
+            const cameraArmState = window.CAMERA_ARM_STATE = {
+                status: 'initializing',
+                obstructed: false,
+                idealLength: CAMERA_ARM_LENGTH,
+                actualLength: CAMERA_ARM_LENGTH,
+            };
+            function resetCameraArm() {
+                currentCameraArmLength = null;
+                cameraArmState.status = 'reset';
+                cameraArmState.obstructed = false;
+            }
             let targetShoulderSide = 1;
             let currentShoulderSide = 1;
-            const CAMERA_IDLE_NOISE = window.CAMERA_IDLE_NOISE = {
-                horizontal: 0.036,
-                vertical: 0.024,
-                forward: 0.018,
-                speed: 2,
-            };
-            let cameraNoiseTime = 0;
-
-            function smoothCameraNoise(time, slowRate, fastRate, phase) {
-                return (
-                    Math.sin(time * slowRate + phase) +
-                    0.45 * Math.sin(time * fastRate + phase * 1.7) +
-                    0.2 * Math.sin(time * (slowRate + fastRate) * 0.63 + phase * 2.3)
-                ) / 1.65;
-            }
-
             function updateCamera(dt = 0.016) {
                 // Release ground camera constraints when a descending player
                 // approaches the ground clamp. Once death is declared, return
@@ -3835,7 +3878,7 @@ uniform float uShadowMaxDist;
                 }
 
                 // ---- Smooth pivot follow (eliminates rigid robotic camera attachment) ----
-                if (CAMERA_SWAY_ENABLED && dt > 0) {
+                if (dt > 0) {
                     const factorXZ = 1 - Math.exp(-CAMERA_FOLLOW_SPEED_XZ * dt);
                     const followSpeedY = fallingIntoVoid ? Math.max(CAMERA_FOLLOW_SPEED_Y, 32) : CAMERA_FOLLOW_SPEED_Y;
                     const factorY = 1 - Math.exp(-followSpeedY * dt);
@@ -3879,100 +3922,65 @@ uniform float uShadowMaxDist;
                 camX += cosY * shoulderOffset;
                 camZ -= sinY * shoulderOffset;
 
-                // ---- Lateral momentum sway (smooth boom arm inertia) ----
-                if (!fallingIntoVoid && CAMERA_SWAY_ENABLED && dt > 0) {
-                    const vx = (predictedState && predictedState.velocity) ? predictedState.velocity.x : 0;
-                    const vz = (predictedState && predictedState.velocity) ? predictedState.velocity.z : 0;
-
-                    // Project movement velocity onto camera-relative right axis
-                    const relRight = cosY * vx - sinY * vz;
-
-                    // Subtle lateral inertia offset opposing strafe/turn
-                    const targetSwayX = -(relRight / PC.moveSpeed) * CAMERA_SWAY_SIDE_AMOUNT;
-
-                    // Smoothly blend sway offset
-                    const swayDamp = 1 - Math.exp(-12 * dt);
-                    swayOffsetX += (targetSwayX - swayOffsetX) * swayDamp;
-
-                    // Apply lateral sway in camera-right direction
-                    camX += cosY * swayOffsetX;
-                    camZ -= sinY * swayOffsetX;
-                }
-
-                // Add a slow, low-amplitude organic drift without changing
-                // mouse aim. It is applied before the boom collision sweep.
-                if (!fallingIntoVoid) {
-                    if (dt > 0) cameraNoiseTime += Math.min(dt, 0.05);
-                    const noiseTime = cameraNoiseTime * CAMERA_IDLE_NOISE.speed;
-                    const noiseRight = smoothCameraNoise(noiseTime, 0.19, 0.41, 0.7) * CAMERA_IDLE_NOISE.horizontal;
-                    const noiseUp = smoothCameraNoise(noiseTime, 0.16, 0.34, 2.1) * CAMERA_IDLE_NOISE.vertical;
-                    const noiseForward = smoothCameraNoise(noiseTime, 0.13, 0.29, 4.0) * CAMERA_IDLE_NOISE.forward;
-                    camX += cosY * noiseRight - sinY * noiseForward;
-                    camY += noiseUp;
-                    camZ -= sinY * noiseRight + cosY * noiseForward;
-                }
-
-                // ---- Sweep camera boom against world colliders ----
+                // ---- Solve one collision-safe camera position ----
                 const pivot = new THREE.Vector3(currentPivotX, currentPivotY, currentPivotZ);
-                let ideal = new THREE.Vector3(camX, camY, camZ);
-                const initialBoomLength = ideal.distanceTo(pivot);
+                const ideal = new THREE.Vector3(camX, camY, camZ);
+                const idealLength = ideal.distanceTo(pivot);
                 if (fallingIntoVoid) {
-                    // Ignore the world collision sweep while falling. Otherwise
-                    // the floor pins the camera at ground level as the player
-                    // continues down through the death fade.
-                    currentCameraArmDistance = initialBoomLength;
-                    doorPassBlend = 0;
-                } else if (initialBoomLength > 0) {
-                    const settings = CAMERA_AVOIDANCE;
-                    const searchMargin = settings.collisionRadius + settings.collisionMargin + settings.doorPassArmLength;
-                    const sweepBounds = new THREE.Box3().setFromPoints([pivot, ideal]).expandByScalar(searchMargin);
+                    // The death camera intentionally ignores world geometry.
+                    currentCameraArmLength = idealLength;
+                    cameraArmState.status = 'falling';
+                    cameraArmState.obstructed = false;
+                    camera.position.copy(ideal);
+                    camX = ideal.x;
+                    camY = ideal.y;
+                    camZ = ideal.z;
+                } else if (idealLength > 0) {
+                    const settings = CAMERA_ARM_CONFIG;
+                    const hasArmLength = Number.isFinite(currentCameraArmLength);
+                    const sweepBounds = new THREE.Box3().setFromPoints([pivot, ideal])
+                        .expandByScalar(settings.collisionRadius + settings.collisionMargin);
                     const colliders = clientCollisionSource.getColliders({
                         minX: sweepBounds.min.x, maxX: sweepBounds.max.x,
                         minY: sweepBounds.min.y, maxY: sweepBounds.max.y,
                         minZ: sweepBounds.min.z, maxZ: sweepBounds.max.z,
                     });
-                    const initialObstruction = getCameraBoomObstruction(pivot, ideal, colliders);
-                    const nearDoor = initialObstruction.collider?.objectType === 'door' &&
-                        isPlayerNearCameraCollider(localPos, initialObstruction.collider, settings.doorPassActivationRange);
-                    const blendSpeed = nearDoor ? settings.doorPassBlendInSpeed : settings.doorPassBlendOutSpeed;
-                    doorPassBlend += ((nearDoor ? 1 : 0) - doorPassBlend) *
-                        (1 - Math.exp(-blendSpeed * Math.max(0, dt)));
 
-                    // As the player crosses a doorway, lower and center the
-                    // camera so it follows through the opening without a hard
-                    // shoulder-side zoom. The normal collision sweep still
-                    // keeps the camera outside the door and surrounding frame.
-                    if (doorPassBlend > 1e-3) {
-                        const shoulder = CAMERA_SHOULDER_OFFSET * currentShoulderSide * settings.doorPassShoulderReduction * doorPassBlend;
-                        ideal.x -= cosY * shoulder;
-                        ideal.z += sinY * shoulder;
-                        const desiredLength = THREE.MathUtils.lerp(
-                            initialBoomLength,
-                            settings.doorPassArmLength,
-                            doorPassBlend
-                        );
-                        ideal.sub(pivot).normalize().multiplyScalar(desiredLength).add(pivot);
-                        ideal.y -= settings.doorPassLowerOffset * doorPassBlend;
+                    // A single sphere sweep down the camera arm determines how
+                    // far the camera can sit. Retraction is immediate; only
+                    // extension back to full length is smoothed.
+                    const armHit = firstCameraSphereHit(
+                        pivot, ideal, colliders, settings.collisionRadius,
+                        settings.sweepStep, { allowInitialOverlap: true }
+                    );
+                    const targetLength = armHit.blocked
+                        ? Math.max(0, armHit.distance - settings.collisionMargin)
+                        : idealLength;
+                    if (!hasArmLength) {
+                        currentCameraArmLength = targetLength;
+                    } else if (targetLength < currentCameraArmLength) {
+                        currentCameraArmLength = targetLength;
+                    } else if (dt > 0) {
+                        const recovery = 1 - Math.exp(-settings.recoverySpeed * Math.min(dt, 0.05));
+                        currentCameraArmLength += (targetLength - currentCameraArmLength) * recovery;
                     }
 
-                    const boomLength = ideal.distanceTo(pivot);
-                    const obstruction = getCameraBoomObstruction(pivot, ideal, colliders);
-                    const allowedDistance = obstruction.collider
-                        ? Math.max(settings.minimumDistance, obstruction.distance - settings.collisionMargin)
-                        : boomLength;
-                    if (allowedDistance < currentCameraArmDistance) {
-                        // Move in quickly when a solid object blocks the boom.
-                        currentCameraArmDistance = allowedDistance;
+                    const armDirection = ideal.clone().sub(pivot).normalize();
+                    const targetPosition = pivot.clone().addScaledVector(armDirection, currentCameraArmLength);
+                    if (armHit.blocked) {
+                        cameraArmState.status = 'arm shortened';
+                    } else if (currentCameraArmLength < idealLength - 0.02) {
+                        cameraArmState.status = 'arm recovering';
                     } else {
-                        const expansion = 1 - Math.exp(-settings.expansionSpeed * Math.max(0, dt));
-                        currentCameraArmDistance += (allowedDistance - currentCameraArmDistance) * expansion;
+                        cameraArmState.status = 'clear';
                     }
-
-                    const cameraDistance = Math.min(boomLength, currentCameraArmDistance);
-                    const direction = ideal.sub(pivot).normalize();
-                    camX = currentPivotX + direction.x * cameraDistance;
-                    camY = currentPivotY + direction.y * cameraDistance;
-                    camZ = currentPivotZ + direction.z * cameraDistance;
+                    camera.position.copy(targetPosition);
+                    camX = targetPosition.x;
+                    camY = targetPosition.y;
+                    camZ = targetPosition.z;
+                    cameraArmState.obstructed = armHit.blocked;
+                    cameraArmState.idealLength = idealLength;
+                    cameraArmState.actualLength = currentCameraArmLength;
                 }
 
                 camera.position.set(camX, camY, camZ);
@@ -3989,9 +3997,6 @@ uniform float uShadowMaxDist;
                     camY + fwdY * lookDist,
                     camZ + fwdZ * lookDist
                 );
-                const doorwayLookTarget = localPlayerMesh.position.clone();
-                doorwayLookTarget.y += 0.15;
-                forwardLookTarget.lerp(doorwayLookTarget, doorPassBlend);
                 camera.lookAt(forwardLookTarget);
             }
 
@@ -4009,9 +4014,7 @@ uniform float uShadowMaxDist;
                 currentPivotX = null;
                 currentPivotY = null;
                 currentPivotZ = null;
-                swayOffsetX = 0;
-                doorPassBlend = 0;
-                currentCameraArmDistance = Math.hypot(CAMERA_ARM_LENGTH, CAMERA_SHOULDER_OFFSET);
+                resetCameraArm();
                 if (typeof predictedState !== 'undefined' && predictedState?.position) {
                     prevPhysPos.x = localPos.x = predictedState.position.x;
                     prevPhysPos.y = localPos.y = predictedState.position.y;
@@ -4084,9 +4087,11 @@ uniform float uShadowMaxDist;
             };
             // Interactions are registered by object type so new interactable
             // objects can join this system without changing target selection.
+            const pendingDoorInteractions = new Map();
+            let nextDoorInteractionId = 1;
             const INTERACTABLES = new Map([
                 ['door', {
-                    interact: (object) => socket.emit('object:interact', { objectId: object.id }),
+                    interact: (object) => requestDoorInteraction(object),
                     getAction: (object, definition) => object.doorOpen
                         ? (definition.interaction?.activeAction || 'Close')
                         : (definition.interaction?.action || 'Open'),
@@ -4119,6 +4124,77 @@ uniform float uShadowMaxDist;
 
             function getObjectVisualOffset(definition) {
                 return definition?.visual?.offset || [0, 0, 0];
+            }
+
+            function addCatalogLights(group, definition) {
+                if (group.userData.catalogLightsAttached) return;
+                group.userData.catalogLightsAttached = true;
+                for (const lightDefinition of definition.lights || []) {
+                    const color = Array.isArray(lightDefinition.color)
+                        ? new THREE.Color().setRGB(...lightDefinition.color)
+                        : new THREE.Color(lightDefinition.color);
+                    const position = lightDefinition.position;
+                    let light;
+                    if (lightDefinition.type === 'spot') {
+                        light = new THREE.SpotLight(
+                            color,
+                            lightDefinition.intensity,
+                            lightDefinition.distance,
+                            lightDefinition.angle,
+                            lightDefinition.penumbra,
+                            lightDefinition.decay
+                        );
+                        light.position.fromArray(position);
+                        const target = new THREE.Object3D();
+                        target.position.fromArray(lightDefinition.target || [position[0], position[1] - 1, position[2]]);
+                        target.userData.catalogObjectLightTarget = true;
+                        light.target = target;
+                        group.add(target);
+                    } else if (lightDefinition.type === 'area') {
+                        light = new THREE.RectAreaLight(
+                            color,
+                            lightDefinition.intensity,
+                            lightDefinition.width,
+                            lightDefinition.height
+                        );
+                        const direction = new THREE.Vector3(...(lightDefinition.direction || [0, -1, 0])).normalize();
+                        light.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), direction);
+                        light.position.fromArray(position);
+                    } else {
+                        light = new THREE.PointLight(
+                            color,
+                            lightDefinition.intensity,
+                            lightDefinition.distance,
+                            lightDefinition.decay
+                        );
+                        light.position.fromArray(position);
+                    }
+                    if (light.isPointLight && catalogPointShadowsSupported) {
+                        light.castShadow = true;
+                        light.shadow.mapSize.set(256, 256);
+                        // Point shadows are packed into a 4x2 cube atlas. The
+                        // PCF shader uses the atlas's vertical texel size for
+                        // both axes, so radius 1 reaches the face guard on X
+                        // and can pull neighboring cube faces into the filter
+                        // as square patches. Keep samples inside the guard.
+                        light.shadow.radius = 0.5;
+                        light.shadow.intensity = 1.0;
+                        light.shadow.bias = -0.0001;
+                        light.shadow.normalBias = 0.01;
+                        // Fixtures sit close to their mounting surface. The
+                        // default 0.5 near plane clips that nearby ceiling/wall,
+                        // making the point light leak through around the fixture.
+                        // The fixture meshes themselves do not cast shadows.
+                        light.shadow.camera.near = 0.05;
+                        light.shadow.camera.updateProjectionMatrix();
+                        // PointLightShadow follows light.distance for its far plane.
+                    } else {
+                        light.castShadow = false;
+                    }
+                    light.userData.catalogBaseIntensity = light.intensity;
+                    light.userData.catalogObjectLight = true;
+                    group.add(light);
+                }
             }
 
             function rotateHorizontalOffset([x, y, z], rotation = 0) {
@@ -4187,7 +4263,7 @@ uniform float uShadowMaxDist;
                     model.scale.multiplyScalar(definition.visual.modelScale ?? 1);
                     model.updateMatrixWorld(true);
                     const modelBounds = new THREE.Box3().setFromObject(model);
-                    if (!modelBounds.isEmpty()) {
+                    if (!modelBounds.isEmpty() && !definition.visual.preserveModelOrigin) {
                         const modelCenter = definition.visual.centerModel === false
                             ? new THREE.Vector3(0, modelBounds.min.y, 0)
                             : modelBounds.getCenter(new THREE.Vector3());
@@ -4197,10 +4273,13 @@ uniform float uShadowMaxDist;
                         }
                         model.position.y -= modelBounds.min.y;
                     }
+                    const modelCastsShadows = !ghost && !(definition.lights?.length);
                     model.traverse((node) => {
                         if (!node.isMesh) return;
                         node.userData.sharedCustomAssetGeometry = true;
-                        node.castShadow = !ghost;
+                        // Fixture meshes should not throw a second silhouette;
+                        // their catalog light remains responsible for shadows.
+                        node.castShadow = modelCastsShadows;
                         node.receiveShadow = !ghost;
                         const sourceMaterials = Array.isArray(node.material) ? node.material : [node.material];
                         const materials = sourceMaterials.map((sourceMaterial) => {
@@ -4242,6 +4321,10 @@ uniform float uShadowMaxDist;
                     const placeholderChildren = [...group.children];
                     group.clear();
                     for (const child of placeholderChildren) {
+                        if (child.userData.catalogObjectLight || child.userData.catalogObjectLightTarget) {
+                            group.add(child);
+                            continue;
+                        }
                         child.traverse((node) => {
                             if (!node.isMesh) return;
                             if (!node.userData.sharedCustomAssetGeometry) node.geometry?.dispose();
@@ -4372,6 +4455,11 @@ uniform float uShadowMaxDist;
                 if (group.userData.uObjectFade) {
                     group.userData.uObjectFade.value = fade;
                 }
+                group.traverse((node) => {
+                    if (!node.isLight || !node.userData.catalogObjectLight) return;
+                    const baseIntensity = node.userData.catalogBaseIntensity;
+                    if (Number.isFinite(baseIntensity)) node.intensity = baseIntensity * fade;
+                });
 
                 const isFading = fade > 0.002 && fade < 0.999;
                 const isCulled = fade <= 0.002;
@@ -4467,6 +4555,7 @@ uniform float uShadowMaxDist;
                 };
                 group.userData.boundsDirty = false;
                 scene.add(group);
+                addCatalogLights(group, definition);
                 if (definition.interaction) {
                     group.updateWorldMatrix(true, false);
                     const targetOffset = definition.interaction.targetOffset || definition.interaction.promptOffset || [0, 0, 0];
@@ -4928,6 +5017,10 @@ uniform float uShadowMaxDist;
 
             function clearObjects() {
                 for (const id of [...objectsById.keys()]) deleteObject(id);
+                for (const queue of pendingDoorInteractions.values()) {
+                    for (const request of queue.requests) clearTimeout(request.timeoutId);
+                }
+                pendingDoorInteractions.clear();
                 pendingObjectPlacements.clear();
                 pendingPlacementByObjectId.clear();
                 pendingObjectRemovals.clear();
@@ -5213,54 +5306,6 @@ uniform float uShadowMaxDist;
                     collisionDebugGroup.visible = false;
                     showToast('Hid collision boxes.');
                 }
-            }
-
-            function getCameraBoomObstruction(start, end, colliders) {
-                const delta = end.clone().sub(start);
-                const length = delta.length();
-                if (length <= 0) return { distance: 0, collider: null };
-                delta.divideScalar(length);
-                const steps = Math.ceil(length / CAMERA_AVOIDANCE.sweepStep);
-                for (let i = 1; i <= steps; i++) {
-                    const distance = Math.min(i * CAMERA_AVOIDANCE.sweepStep, length);
-                    const collider = getCameraCollidingCollider(
-                        start.x + delta.x * distance,
-                        start.y + delta.y * distance,
-                        start.z + delta.z * distance,
-                        colliders
-                    );
-                    if (collider) return { distance, collider };
-                }
-                return { distance: length, collider: null };
-            }
-
-            function isPlayerNearCameraCollider(position, collider, maxDistance) {
-                const nearestX = Math.max(collider.minX, Math.min(position.x, collider.maxX));
-                const nearestY = Math.max(collider.minY, Math.min(position.y, collider.maxY));
-                const nearestZ = Math.max(collider.minZ, Math.min(position.z, collider.maxZ));
-                return Math.hypot(position.x - nearestX, position.y - nearestY, position.z - nearestZ) <= maxDistance;
-            }
-
-            function getCameraCollidingCollider(x, y, z, colliders = null) {
-                const r = CAMERA_AVOIDANCE.collisionRadius;
-                const nearby = colliders || clientCollisionSource.getColliders({
-                    minX:x-r, maxX:x+r, minY:y-r, maxY:y+r, minZ:z-r, maxZ:z+r,
-                });
-                return nearby.find((c) => {
-                        if (c.shape === 'orientedBox') {
-                            const dx = x - c.x, dz = z - c.z;
-                            const cos = Math.cos(c.yaw), sin = Math.sin(c.yaw);
-                            const localX = cos * dx - sin * dz, localZ = sin * dx + cos * dz;
-                            const [hx, hy, hz] = c.halfExtents;
-                            const nearestX = Math.max(-hx, Math.min(hx, localX));
-                            const nearestZ = Math.max(-hz, Math.min(hz, localZ));
-                            return Math.hypot(localX - nearestX, localZ - nearestZ) < r &&
-                                y + r > c.minY && y - r < c.maxY;
-                        }
-                        return c.shape === 'box'
-                            ? x+r > c.minX && x-r < c.maxX && y+r > c.minY && y-r < c.maxY && z+r > c.minZ && z-r < c.maxZ
-                            : Math.hypot(x-c.x, z-c.z) < r + c.radius && y+r > c.minY && y-r < c.maxY;
-                    });
             }
 
             // ================================================================
@@ -6274,7 +6319,8 @@ uniform float uShadowMaxDist;
             const worldSunElevation = document.getElementById('world-sun-elevation');
             const worldCloudCoverage = document.getElementById('world-cloud-coverage');
             const worldCloudThickness = document.getElementById('world-cloud-thickness');
-            const worldCartoonStyle = document.getElementById('world-cartoon-style');
+            const worldCelShading = document.getElementById('world-cel-shading');
+            const worldOutlines = document.getElementById('world-outlines');
             const worldSunAzimuthValue = document.getElementById('world-sun-azimuth-value');
             const worldSunElevationValue = document.getElementById('world-sun-elevation-value');
             const worldCloudCoverageValue = document.getElementById('world-cloud-coverage-value');
@@ -6308,7 +6354,8 @@ uniform float uShadowMaxDist;
                     sunElevation: currentWorldInfo.sunElevation ?? 18,
                     cloudCoverage: currentWorldInfo.cloudCoverage ?? 0.72,
                     cloudThickness: currentWorldInfo.cloudThickness ?? 1,
-                    cartoonStyle: currentWorldInfo.cartoonStyle ?? true,
+                    celShading: currentWorldInfo.celShading ?? currentWorldInfo.cartoonStyle ?? true,
+                    outlines: currentWorldInfo.outlines ?? currentWorldInfo.cartoonStyle ?? true,
                 });
                 canBuild = Boolean(currentWorldInfo.canBuild);
                 setBuildMode(false);
@@ -6378,7 +6425,8 @@ uniform float uShadowMaxDist;
                     worldFogColor.value = hasFogAccent ? settings.fogColor : '#ffffff';
                     worldCloudCoverage.value = String(Math.round((settings.cloudCoverage ?? 0.72) * 100));
                     worldCloudThickness.value = String(Math.round((settings.cloudThickness ?? 1) * 100));
-                    worldCartoonStyle.checked = settings.cartoonStyle ?? true;
+                    worldCelShading.checked = settings.celShading ?? settings.cartoonStyle ?? true;
+                    worldOutlines.checked = settings.outlines ?? settings.cartoonStyle ?? true;
                     updateAtmosphereControlLabels();
                     applySkyAppearance({
                         skyColor: worldSkyColor.value,
@@ -6387,11 +6435,12 @@ uniform float uShadowMaxDist;
                         sunElevation: worldSunElevation.value,
                         cloudCoverage: Number(worldCloudCoverage.value) / 100,
                         cloudThickness: Number(worldCloudThickness.value) / 100,
-                        cartoonStyle: worldCartoonStyle.checked,
+                        celShading: worldCelShading.checked,
+                        outlines: worldOutlines.checked,
                     });
                     worldEveryoneEdit.checked = Boolean(settings.everyoneCanEdit);
                     worldFriendsEdit.checked = Boolean(settings.friendsCanEdit);
-                    for (const element of [worldNameInput, worldSkyColor, worldFogColor, worldSunAzimuth, worldSunElevation, worldCloudCoverage, worldCloudThickness, worldCartoonStyle, worldEveryoneEdit, worldFriendsEdit]) {
+                    for (const element of [worldNameInput, worldSkyColor, worldFogColor, worldSunAzimuth, worldSunElevation, worldCloudCoverage, worldCloudThickness, worldCelShading, worldOutlines, worldEveryoneEdit, worldFriendsEdit]) {
                         element.disabled = !worldSettingsCanEdit;
                     }
                     worldSettingsSave.hidden = !worldSettingsCanEdit;
@@ -6422,7 +6471,8 @@ uniform float uShadowMaxDist;
                         sunElevation: currentWorldInfo.sunElevation ?? 18,
                         cloudCoverage: currentWorldInfo.cloudCoverage ?? 0.72,
                         cloudThickness: currentWorldInfo.cloudThickness ?? 1,
-                        cartoonStyle: currentWorldInfo.cartoonStyle ?? true,
+                        celShading: currentWorldInfo.celShading ?? currentWorldInfo.cartoonStyle ?? true,
+                        outlines: currentWorldInfo.outlines ?? currentWorldInfo.cartoonStyle ?? true,
                     });
                 }
             }
@@ -6443,10 +6493,12 @@ uniform float uShadowMaxDist;
                     sunElevation: worldSunElevation.value,
                     cloudCoverage: Number(worldCloudCoverage.value) / 100,
                     cloudThickness: Number(worldCloudThickness.value) / 100,
-                    cartoonStyle: worldCartoonStyle.checked,
+                    celShading: worldCelShading.checked,
+                    outlines: worldOutlines.checked,
                 });
             }
-            worldCartoonStyle.addEventListener('change', previewAtmosphereSettings);
+            worldCelShading.addEventListener('change', previewAtmosphereSettings);
+            worldOutlines.addEventListener('change', previewAtmosphereSettings);
             worldFogColor.addEventListener('input', previewAtmosphereSettings);
             for (const control of [worldSkyColor, worldSunAzimuth, worldSunElevation, worldCloudCoverage, worldCloudThickness]) {
                 control.addEventListener('input', previewAtmosphereSettings);
@@ -6489,7 +6541,9 @@ uniform float uShadowMaxDist;
                             sunElevation: Number(worldSunElevation.value),
                             cloudCoverage: Number(worldCloudCoverage.value) / 100,
                             cloudThickness: Number(worldCloudThickness.value) / 100,
-                            cartoonStyle: worldCartoonStyle.checked,
+                            celShading: worldCelShading.checked,
+                            outlines: worldOutlines.checked,
+                            cartoonStyle: worldCelShading.checked && worldOutlines.checked,
                             everyoneCanEdit: worldEveryoneEdit.checked,
                             friendsCanEdit: worldFriendsEdit.checked,
                             editorIds: worldSettingEditorIds,
@@ -6602,6 +6656,7 @@ uniform float uShadowMaxDist;
                     currentPivotX = null;
                     currentPivotY = null;
                     currentPivotZ = null;
+                    resetCameraArm();
                 }
                 const enteredWorldId = data.worldInfo?.id || currentWorldInfo?.id || null;
                 worldStreaming.setWorld(enteredWorldId);
@@ -6810,12 +6865,9 @@ uniform float uShadowMaxDist;
                 deleteObject(objectId);
                 if (localRequestId) flushPlacementsAfterRemoval(localRequestId);
             });
-            socket.on('object:door-state', ({ objectId, isOpen }) => {
-                worldStreaming.noteMutation(objectId);
-                const object = objectsById.get(objectId);
-                if (!hasDoorBehavior(object)) return;
-                object.doorOpen = Boolean(isOpen);
-                playDoorAnimation(object, object.doorOpen);
+            socket.on('object:door-state', applyAuthoritativeDoorState);
+            socket.on('object:interact:result', (result) => {
+                if (!result?.accepted) rejectDoorInteraction(result || {});
             });
 
             // --- Rejected actions ---
@@ -8628,6 +8680,123 @@ uniform float uShadowMaxDist;
                 group.userData.doorIsOpen = isOpening;
             }
 
+            function rebaseDoorPrediction(object, queue, authoritativeOpen) {
+                let predictedOpen = Boolean(authoritativeOpen);
+                for (const request of queue.requests) {
+                    predictedOpen = !predictedOpen;
+                    request.predictedOpen = predictedOpen;
+                }
+                queue.authoritativeOpen = Boolean(authoritativeOpen);
+                object.doorOpen = predictedOpen;
+                return predictedOpen;
+            }
+
+            function dispatchNextDoorInteraction(objectId, queue) {
+                if (queue.inFlight || !queue.requests.length || !socket.connected) return;
+                const request = queue.requests[0];
+                queue.inFlight = true;
+                request.timeoutId = setTimeout(() => {
+                    if (queue.requests[0] !== request) return;
+                    queue.requests.shift();
+                    queue.inFlight = false;
+                    const object = objectsById.get(objectId);
+                    if (!object || !queue.requests.length) {
+                        pendingDoorInteractions.delete(objectId);
+                        if (object) {
+                            object.doorOpen = queue.authoritativeOpen;
+                            const group = objectVisualMeshes.get(objectId);
+                            if (group?.userData.doorIsOpen !== object.doorOpen) playDoorAnimation(object);
+                        }
+                        return;
+                    }
+                    const predictedOpen = rebaseDoorPrediction(object, queue, queue.authoritativeOpen);
+                    const group = objectVisualMeshes.get(objectId);
+                    if (group?.userData.doorIsOpen !== predictedOpen) playDoorAnimation(object);
+                    dispatchNextDoorInteraction(objectId, queue);
+                }, 8000);
+                socket.emit('object:interact', { objectId, requestId: request.requestId });
+            }
+
+            function requestDoorInteraction(object) {
+                if (!object || !socket.connected) return;
+                let queue = pendingDoorInteractions.get(object.id);
+                if (!queue) {
+                    queue = { authoritativeOpen: Boolean(object.doorOpen), inFlight: false, requests: [] };
+                    pendingDoorInteractions.set(object.id, queue);
+                }
+                const request = {
+                    requestId: `door-${socket.id || 'client'}-${nextDoorInteractionId++}`,
+                    predictedOpen: !Boolean(object.doorOpen),
+                    timeoutId: null,
+                };
+                queue.requests.push(request);
+                object.doorOpen = request.predictedOpen;
+                playDoorAnimation(object);
+                dispatchNextDoorInteraction(object.id, queue);
+            }
+
+            function applyAuthoritativeDoorState({ objectId, isOpen, requestId }) {
+                worldStreaming.noteMutation(objectId);
+                const object = objectsById.get(objectId);
+                if (!hasDoorBehavior(object)) return;
+                const authoritativeOpen = Boolean(isOpen);
+                const queue = pendingDoorInteractions.get(objectId);
+                if (!queue) {
+                    object.doorOpen = authoritativeOpen;
+                    const group = objectVisualMeshes.get(objectId);
+                    if (group?.userData.doorIsOpen !== authoritativeOpen) playDoorAnimation(object);
+                    return;
+                }
+
+                queue.authoritativeOpen = authoritativeOpen;
+                const head = queue.requests[0];
+                if (head && requestId && head.requestId === requestId) {
+                    clearTimeout(head.timeoutId);
+                    queue.requests.shift();
+                    queue.inFlight = false;
+                }
+                if (!queue.requests.length) {
+                    pendingDoorInteractions.delete(objectId);
+                    object.doorOpen = authoritativeOpen;
+                    const group = objectVisualMeshes.get(objectId);
+                    if (group?.userData.doorIsOpen !== authoritativeOpen) playDoorAnimation(object);
+                    return;
+                }
+
+                const predictedOpen = rebaseDoorPrediction(object, queue, authoritativeOpen);
+                const group = objectVisualMeshes.get(objectId);
+                if (group?.userData.doorIsOpen !== predictedOpen) playDoorAnimation(object);
+                dispatchNextDoorInteraction(objectId, queue);
+            }
+
+            function rejectDoorInteraction({ objectId, requestId, isOpen }) {
+                const queue = pendingDoorInteractions.get(objectId);
+                const head = queue?.requests[0];
+                if (!queue || !head || head.requestId !== requestId) return;
+                clearTimeout(head.timeoutId);
+                queue.requests.shift();
+                queue.inFlight = false;
+                const object = objectsById.get(objectId);
+                if (!object) {
+                    pendingDoorInteractions.delete(objectId);
+                    return;
+                }
+                const authoritativeOpen = typeof isOpen === 'boolean'
+                    ? isOpen
+                    : queue.authoritativeOpen;
+                if (!queue.requests.length) {
+                    pendingDoorInteractions.delete(objectId);
+                    object.doorOpen = Boolean(authoritativeOpen);
+                    const group = objectVisualMeshes.get(objectId);
+                    if (group?.userData.doorIsOpen !== object.doorOpen) playDoorAnimation(object);
+                    return;
+                }
+                const predictedOpen = rebaseDoorPrediction(object, queue, authoritativeOpen);
+                const group = objectVisualMeshes.get(objectId);
+                if (group?.userData.doorIsOpen !== predictedOpen) playDoorAnimation(object);
+                dispatchNextDoorInteraction(objectId, queue);
+            }
+
             function getPlacementValidation(surface, cell = surface?.cell) {
                 if (!surface || !cell || !canBuild) return { valid: false, reason: 'permission', overlapIds: new Set() };
                 const definition = objectDefinitions.get(selectedObjectId);
@@ -8919,8 +9088,7 @@ uniform float uShadowMaxDist;
                 keys.w = keys.a = keys.s = keys.d = false;
                 jumpPressed = false;
                 currentPivotX = currentPivotY = currentPivotZ = null;
-                swayOffsetX = 0;
-                currentCameraArmDistance = Math.hypot(CAMERA_ARM_LENGTH, CAMERA_SHOULDER_OFFSET);
+                resetCameraArm();
                 if (localPlayerMesh) localPlayerMesh.position.set(position.x, position.y, position.z);
                 runStreamingTick(true, position);
                 showToast('Returned to this world’s spawn point.');
@@ -9017,8 +9185,7 @@ uniform float uShadowMaxDist;
                         currentPivotX = null;
                         currentPivotY = null;
                         currentPivotZ = null;
-                        swayOffsetX = 0;
-                        currentCameraArmDistance = Math.hypot(CAMERA_ARM_LENGTH, CAMERA_SHOULDER_OFFSET);
+                        resetCameraArm();
                         respawnCameraFrozen = false;
 
                         // Refresh streamed objects around spawn before revealing.

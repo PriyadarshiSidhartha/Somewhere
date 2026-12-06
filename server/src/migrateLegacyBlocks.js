@@ -13,6 +13,8 @@ const DEFAULT_WORLD = {
     protectedRadius: 10,
     everyoneCanEdit: true,
     skyColor: "#f5a3bf",
+    celShading: true,
+    outlines: true,
 };
 
 async function migrate() {

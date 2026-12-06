@@ -8,11 +8,28 @@
       "image": "AnchorStone.png",
       "modelScale": 0.5,
       "centerModel": false,
-      "size": [6, 1, 6],
+      "size": [
+        6,
+        1,
+        6
+      ],
       "hex": "#667866",
       "colliders": [
-        { "shape": "box", "center": [-0.25, 0, -0.25], "halfExtents": [1.5, 0.25, 1.5] }
-      ]
+        {
+          "shape": "box",
+          "center": [
+            -0.25,
+            0,
+            -0.25
+          ],
+          "halfExtents": [
+            1.5,
+            0.25,
+            1.5
+          ]
+        }
+      ],
+      "lights": []
     },
     {
       "id": "red-door",
@@ -21,17 +38,69 @@
       "asset": "DoorRed.glb",
       "image": "DoorRed.png",
       "centerModel": false,
-      "size": [3, 6, 1],
+      "size": [
+        3,
+        6,
+        1
+      ],
       "hex": "#a12222",
       "colliders": [
-        { "shape": "box", "center": [-0.713, 1.212, 0], "halfExtents": [0.037, 1.462, 0.125] },
-        { "shape": "box", "center": [0.713, 1.212, 0], "halfExtents": [0.037, 1.462, 0.125] },
-        { "shape": "box", "center": [0, 2.712, 0], "halfExtents": [0.75, 0.038, 0.125] },
+        {
+          "shape": "box",
+          "center": [
+            -0.713,
+            1.212,
+            0
+          ],
+          "halfExtents": [
+            0.037,
+            1.462,
+            0.125
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0.713,
+            1.212,
+            0
+          ],
+          "halfExtents": [
+            0.037,
+            1.462,
+            0.125
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0,
+            2.712,
+            0
+          ],
+          "halfExtents": [
+            0.75,
+            0.038,
+            0.125
+          ]
+        },
         {
           "shape": "hingedBox",
-          "hinge": [-0.675868, 1.211998, 0],
-          "centerOffset": [0.675868, 0, 0],
-          "halfExtents": [0.675868, 1.461998, 0.049844],
+          "hinge": [
+            -0.675868,
+            1.211998,
+            0
+          ],
+          "centerOffset": [
+            0.675868,
+            0,
+            0
+          ],
+          "halfExtents": [
+            0.675868,
+            1.461998,
+            0.049844
+          ],
           "openAngle": -1.48353
         }
       ],
@@ -39,8 +108,13 @@
         "behavior": "door",
         "action": "Open",
         "activeAction": "Close",
-        "promptOffset": [0, 1.25, 0]
-      }
+        "promptOffset": [
+          0,
+          1.25,
+          0
+        ]
+      },
+      "lights": []
     },
     {
       "id": "blue-door",
@@ -49,17 +123,69 @@
       "asset": "doorBlue.glb",
       "image": "doorBlue.png",
       "centerModel": false,
-      "size": [3, 6, 1],
+      "size": [
+        3,
+        6,
+        1
+      ],
       "hex": "#a12222",
       "colliders": [
-        { "shape": "box", "center": [-0.713, 1.212, 0], "halfExtents": [0.037, 1.462, 0.125] },
-        { "shape": "box", "center": [0.713, 1.212, 0], "halfExtents": [0.037, 1.462, 0.125] },
-        { "shape": "box", "center": [0, 2.712, 0], "halfExtents": [0.75, 0.038, 0.125] },
+        {
+          "shape": "box",
+          "center": [
+            -0.713,
+            1.212,
+            0
+          ],
+          "halfExtents": [
+            0.037,
+            1.462,
+            0.125
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0.713,
+            1.212,
+            0
+          ],
+          "halfExtents": [
+            0.037,
+            1.462,
+            0.125
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0,
+            2.712,
+            0
+          ],
+          "halfExtents": [
+            0.75,
+            0.038,
+            0.125
+          ]
+        },
         {
           "shape": "hingedBox",
-          "hinge": [-0.675868, 1.211998, 0],
-          "centerOffset": [0.675868, 0, 0],
-          "halfExtents": [0.675868, 1.461998, 0.049844],
+          "hinge": [
+            -0.675868,
+            1.211998,
+            0
+          ],
+          "centerOffset": [
+            0.675868,
+            0,
+            0
+          ],
+          "halfExtents": [
+            0.675868,
+            1.461998,
+            0.049844
+          ],
           "openAngle": -1.48353
         }
       ],
@@ -67,8 +193,13 @@
         "behavior": "door",
         "action": "Open",
         "activeAction": "Close",
-        "promptOffset": [0, 1.25, 0]
-      }
+        "promptOffset": [
+          0,
+          1.25,
+          0
+        ]
+      },
+      "lights": []
     },
     {
       "id": "green-door",
@@ -77,17 +208,69 @@
       "asset": "doorGreen.glb",
       "image": "doorGreen.png",
       "centerModel": false,
-      "size": [3, 6, 1],
+      "size": [
+        3,
+        6,
+        1
+      ],
       "hex": "#a12222",
       "colliders": [
-        { "shape": "box", "center": [-0.713, 1.212, 0], "halfExtents": [0.037, 1.462, 0.125] },
-        { "shape": "box", "center": [0.713, 1.212, 0], "halfExtents": [0.037, 1.462, 0.125] },
-        { "shape": "box", "center": [0, 2.712, 0], "halfExtents": [0.75, 0.038, 0.125] },
+        {
+          "shape": "box",
+          "center": [
+            -0.713,
+            1.212,
+            0
+          ],
+          "halfExtents": [
+            0.037,
+            1.462,
+            0.125
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0.713,
+            1.212,
+            0
+          ],
+          "halfExtents": [
+            0.037,
+            1.462,
+            0.125
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0,
+            2.712,
+            0
+          ],
+          "halfExtents": [
+            0.75,
+            0.038,
+            0.125
+          ]
+        },
         {
           "shape": "hingedBox",
-          "hinge": [-0.675868, 1.211998, 0],
-          "centerOffset": [0.675868, 0, 0],
-          "halfExtents": [0.675868, 1.461998, 0.049844],
+          "hinge": [
+            -0.675868,
+            1.211998,
+            0
+          ],
+          "centerOffset": [
+            0.675868,
+            0,
+            0
+          ],
+          "halfExtents": [
+            0.675868,
+            1.461998,
+            0.049844
+          ],
           "openAngle": -1.48353
         }
       ],
@@ -95,8 +278,13 @@
         "behavior": "door",
         "action": "Open",
         "activeAction": "Close",
-        "promptOffset": [0, 1.25, 0]
-      }
+        "promptOffset": [
+          0,
+          1.25,
+          0
+        ]
+      },
+      "lights": []
     },
     {
       "id": "wall",
@@ -105,11 +293,28 @@
       "asset": "wall.glb",
       "image": "wall.png",
       "centerModel": false,
-      "size": [3, 6, 1],
+      "size": [
+        3,
+        6,
+        1
+      ],
       "hex": "#8b8178",
       "colliders": [
-        { "shape": "box", "center": [0, 1.25, 0], "halfExtents": [0.75, 1.5, 0.25] }
-      ]
+        {
+          "shape": "box",
+          "center": [
+            0,
+            1.25,
+            0
+          ],
+          "halfExtents": [
+            0.75,
+            1.5,
+            0.25
+          ]
+        }
+      ],
+      "lights": []
     },
     {
       "id": "wall-corner",
@@ -118,11 +323,28 @@
       "asset": "wallCorner1.glb",
       "image": "wallCorner1.png",
       "centerModel": false,
-      "size": [3, 6, 1],
+      "size": [
+        3,
+        6,
+        1
+      ],
       "hex": "#8b8178",
       "colliders": [
-        { "shape": "box", "center": [0, 1.25, 0], "halfExtents": [0.75, 1.5, 0.25] }
-      ]
+        {
+          "shape": "box",
+          "center": [
+            0,
+            1.25,
+            0
+          ],
+          "halfExtents": [
+            0.75,
+            1.5,
+            0.25
+          ]
+        }
+      ],
+      "lights": []
     },
     {
       "id": "wall-connection",
@@ -131,11 +353,28 @@
       "asset": "wallConnection.glb",
       "image": "wallConnection.png",
       "centerModel": false,
-      "size": [3, 6, 1],
+      "size": [
+        3,
+        6,
+        1
+      ],
       "hex": "#8b8178",
       "colliders": [
-        { "shape": "box", "center": [0, 1.25, 0], "halfExtents": [0.75, 1.5, 0.25] }
-      ]
+        {
+          "shape": "box",
+          "center": [
+            0,
+            1.25,
+            0
+          ],
+          "halfExtents": [
+            0.75,
+            1.5,
+            0.25
+          ]
+        }
+      ],
+      "lights": []
     },
     {
       "id": "short-wall",
@@ -144,11 +383,28 @@
       "asset": "wall3X2.glb",
       "image": "wall3X2.png",
       "centerModel": false,
-      "size": [3, 2, 1],
+      "size": [
+        3,
+        2,
+        1
+      ],
       "hex": "#8b8178",
       "colliders": [
-        { "shape": "box", "center": [0, 0.416667, 0], "halfExtents": [0.75, 0.5, 0.25] }
-      ]
+        {
+          "shape": "box",
+          "center": [
+            0,
+            0.416667,
+            0
+          ],
+          "halfExtents": [
+            0.75,
+            0.5,
+            0.25
+          ]
+        }
+      ],
+      "lights": []
     },
     {
       "id": "short-wall-corner",
@@ -157,11 +413,28 @@
       "asset": "wallCorner3x2.glb",
       "image": "wallCorner3x2.png",
       "centerModel": false,
-      "size": [3, 2, 1],
+      "size": [
+        3,
+        2,
+        1
+      ],
       "hex": "#8b8178",
       "colliders": [
-        { "shape": "box", "center": [0, 0.416667, 0], "halfExtents": [0.75, 0.5, 0.25] }
-      ]
+        {
+          "shape": "box",
+          "center": [
+            0,
+            0.416667,
+            0
+          ],
+          "halfExtents": [
+            0.75,
+            0.5,
+            0.25
+          ]
+        }
+      ],
+      "lights": []
     },
     {
       "id": "short-wall-t",
@@ -170,11 +443,28 @@
       "asset": "wallT3x2.glb",
       "image": "wallT3x2.png",
       "centerModel": false,
-      "size": [3, 2, 1],
+      "size": [
+        3,
+        2,
+        1
+      ],
       "hex": "#8b8178",
       "colliders": [
-        { "shape": "box", "center": [0, 0.416667, 0], "halfExtents": [0.75, 0.5, 0.25] }
-      ]
+        {
+          "shape": "box",
+          "center": [
+            0,
+            0.416667,
+            0
+          ],
+          "halfExtents": [
+            0.75,
+            0.5,
+            0.25
+          ]
+        }
+      ],
+      "lights": []
     },
     {
       "id": "wooden-platform",
@@ -184,11 +474,28 @@
       "image": "WoodenPlank2.png",
       "modelScale": 0.25,
       "centerModel": false,
-      "size": [3, 1, 3],
+      "size": [
+        3,
+        1,
+        3
+      ],
       "hex": "#755b44",
       "colliders": [
-        { "shape": "box", "center": [0, 0, 0], "halfExtents": [0.75, 0.25, 0.75] }
-      ]
+        {
+          "shape": "box",
+          "center": [
+            0,
+            0,
+            0
+          ],
+          "halfExtents": [
+            0.75,
+            0.25,
+            0.75
+          ]
+        }
+      ],
+      "lights": []
     },
     {
       "id": "doormat",
@@ -198,10 +505,14 @@
       "image": "doormat.png",
       "modelScale": 0.5,
       "centerModel": false,
-      "size": [3, 1, 2],
+      "size": [
+        3,
+        1,
+        2
+      ],
       "hex": "#755b44",
-      "colliders": [
-      ]
+      "colliders": [],
+      "lights": []
     },
     {
       "id": "wood-railing",
@@ -211,11 +522,28 @@
       "image": "WoodRail.png",
       "modelScale": 0.5,
       "centerModel": false,
-      "size": [3, 2, 1],
+      "size": [
+        3,
+        2,
+        1
+      ],
       "hex": "#755b44",
       "colliders": [
-        { "shape": "box", "center": [0, 0.25, 0], "halfExtents": [0.75, 0.5, 0.1] }
-      ]
+        {
+          "shape": "box",
+          "center": [
+            0,
+            0.25,
+            0
+          ],
+          "halfExtents": [
+            0.75,
+            0.5,
+            0.1
+          ]
+        }
+      ],
+      "lights": []
     },
     {
       "id": "wood-railing-corner",
@@ -225,11 +553,28 @@
       "image": "WoodRailCorner.png",
       "modelScale": 0.5,
       "centerModel": false,
-      "size": [3, 2, 1],
+      "size": [
+        3,
+        2,
+        1
+      ],
       "hex": "#755b44",
       "colliders": [
-        { "shape": "box", "center": [0, 0.25, 0], "halfExtents": [0.75, 0.5, 0.1] }
-      ]
+        {
+          "shape": "box",
+          "center": [
+            0,
+            0.25,
+            0
+          ],
+          "halfExtents": [
+            0.75,
+            0.5,
+            0.1
+          ]
+        }
+      ],
+      "lights": []
     },
     {
       "id": "wood-railing-end",
@@ -239,11 +584,28 @@
       "image": "WoodRailEnd.png",
       "modelScale": 0.5,
       "centerModel": false,
-      "size": [3, 2, 1],
+      "size": [
+        3,
+        2,
+        1
+      ],
       "hex": "#755b44",
       "colliders": [
-        { "shape": "box", "center": [0, 0.25, 0], "halfExtents": [0.75, 0.5, 0.1] }
-      ]
+        {
+          "shape": "box",
+          "center": [
+            0,
+            0.25,
+            0
+          ],
+          "halfExtents": [
+            0.75,
+            0.5,
+            0.1
+          ]
+        }
+      ],
+      "lights": []
     },
     {
       "id": "sofa",
@@ -253,14 +615,67 @@
       "image": "Sofa.png",
       "modelScale": 0.5,
       "centerModel": false,
-      "size": [8, 2, 3],
+      "size": [
+        8,
+        2,
+        3
+      ],
       "hex": "#755b44",
       "colliders": [
-        { "shape": "box", "center": [-0.25, 0, 0], "halfExtents": [1.65, 0.18, 0.75] },
-        { "shape": "box", "center": [-0.25, 0.3, -0.6], "halfExtents": [2, 0.58, 0.16] },
-        { "shape": "box", "center": [-2.05, 0.15, 0.15], "halfExtents": [0.18, 0.4, 0.6] },
-        { "shape": "box", "center": [1.55, 0.15, 0.15], "halfExtents": [0.18, 0.4, 0.6] }
-      ]
+        {
+          "shape": "box",
+          "center": [
+            -0.25,
+            0,
+            0
+          ],
+          "halfExtents": [
+            1.65,
+            0.22,
+            0.75
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            -0.25,
+            0.3,
+            -0.6
+          ],
+          "halfExtents": [
+            2,
+            0.58,
+            0.16
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            -2.05,
+            0.15,
+            0.15
+          ],
+          "halfExtents": [
+            0.18,
+            0.4,
+            0.6
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            1.55,
+            0.15,
+            0.15
+          ],
+          "halfExtents": [
+            0.18,
+            0.4,
+            0.6
+          ]
+        }
+      ],
+      "lights": []
     },
     {
       "id": "sofa-small",
@@ -270,14 +685,362 @@
       "image": "SofaSmall.png",
       "modelScale": 0.5,
       "centerModel": false,
-      "size": [6, 2, 3],
+      "size": [
+        6,
+        2,
+        3
+      ],
       "hex": "#755b44",
       "colliders": [
-        { "shape": "box", "center": [-0.25, 0, 0], "halfExtents": [1.15, 0.18, 0.75] },
-        { "shape": "box", "center": [-0.25, 0.3, -0.6], "halfExtents": [1.5, 0.58, 0.16] },
-        { "shape": "box", "center": [-1.55, 0.15, 0.15], "halfExtents": [0.18, 0.4, 0.6] },
-        { "shape": "box", "center": [1.05, 0.15, 0.15], "halfExtents": [0.18, 0.4, 0.6] }
+        {
+          "shape": "box",
+          "center": [
+            -0.25,
+            0,
+            0
+          ],
+          "halfExtents": [
+            1.15,
+            0.22,
+            0.75
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            -0.25,
+            0.3,
+            -0.6
+          ],
+          "halfExtents": [
+            1.5,
+            0.58,
+            0.16
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            -1.55,
+            0.15,
+            0.15
+          ],
+          "halfExtents": [
+            0.18,
+            0.4,
+            0.6
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            1.05,
+            0.15,
+            0.15
+          ],
+          "halfExtents": [
+            0.18,
+            0.4,
+            0.6
+          ]
+        }
       ]
+    },
+    {
+      "id": "roof",
+      "name": "Roof",
+      "category": "Building",
+      "asset": "Roof.glb",
+      "image": "Roof.png",
+      "modelScale": 0.5,
+      "centerModel": true,
+      "size": [
+        3,
+        2,
+        3
+      ],
+      "hex": "#8f4335",
+      "colliders": [
+        {
+          "shape": "box",
+          "center": [
+            0,
+            0.25,
+            0
+          ],
+          "halfExtents": [
+            0.75,
+            0.5,
+            0.75
+          ]
+        }
+      ],
+      "lights": []
+    },
+    {
+      "id": "hanging-cylinder-light",
+      "name": "Hanging light",
+      "category": "Lighting",
+      "asset": "HangingCylinderLight.glb",
+      "image": "HangingCylinderLight.png",
+      "modelScale": 0.5,
+      "centerModel": true,
+      "size": [
+        1,
+        2,
+        1
+      ],
+      "hex": "#f2dfb5",
+      "colliders": [],
+      "lights": [
+        {
+          "type": "point",
+          "intensity": 4,
+          "color": "#fff1d6",
+          "position": [
+            0,
+            -0.35,
+            0
+          ],
+          "distance": 10,
+          "decay": 2
+        }
+      ]
+    },
+    {
+      "id": "short-hanging-cylinder-light",
+      "name": "Short hanging light",
+      "category": "Lighting",
+      "asset": "ShortHangingCylinderLight.glb",
+      "image": "ShortHangingCylinderLight.png",
+      "modelScale": 0.5,
+      "centerModel": true,
+      "size": [
+        1,
+        1,
+        1
+      ],
+      "hex": "#f2dfb5",
+      "colliders": [],
+      "lights": [
+        {
+          "type": "point",
+          "intensity": 4,
+          "color": "#fff1d6",
+          "position": [
+            0,
+            -0.2,
+            0
+          ],
+          "distance": 10,
+          "decay": 2
+        }
+      ]
+    },
+    {
+      "id": "roof-corner",
+      "name": "Roof corner",
+      "category": "Building",
+      "asset": "RoofCorner.glb",
+      "image": "RoofCorner.png",
+      "modelScale": 0.5,
+      "centerModel": true,
+      "size": [
+        3,
+        2,
+        3
+      ],
+      "hex": "#8f4335",
+      "colliders": [
+        {
+          "shape": "box",
+          "center": [
+            -0.5,
+            -0.1,
+            -0.5
+          ],
+          "halfExtents": [
+            0.25,
+            0.15,
+            0.25
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0,
+            0.02,
+            -0.5
+          ],
+          "halfExtents": [
+            0.25,
+            0.27,
+            0.25
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0.5,
+            0.25,
+            -0.5
+          ],
+          "halfExtents": [
+            0.25,
+            0.5,
+            0.25
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            -0.5,
+            -0.1,
+            0
+          ],
+          "halfExtents": [
+            0.25,
+            0.15,
+            0.25
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0,
+            -0.1,
+            0
+          ],
+          "halfExtents": [
+            0.25,
+            0.15,
+            0.25
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0.5,
+            0.02,
+            0
+          ],
+          "halfExtents": [
+            0.25,
+            0.27,
+            0.25
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            -0.5,
+            -0.1,
+            0.5
+          ],
+          "halfExtents": [
+            0.25,
+            0.15,
+            0.25
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0,
+            -0.1,
+            0.5
+          ],
+          "halfExtents": [
+            0.25,
+            0.15,
+            0.25
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0.5,
+            -0.1,
+            0.5
+          ],
+          "halfExtents": [
+            0.25,
+            0.15,
+            0.25
+          ]
+        }
+      ],
+      "lights": []
+    },
+    {
+      "id": "roof-edge",
+      "name": "Roof edge",
+      "category": "Building",
+      "asset": "RoofEdge.glb",
+      "image": "RoofEdge.png",
+      "modelScale": 0.5,
+      "centerModel": true,
+      "size": [
+        3,
+        2,
+        3
+      ],
+      "hex": "#8f4335",
+      "colliders": [
+        {
+          "shape": "box",
+          "center": [
+            -0.5625,
+            -0.0875,
+            0
+          ],
+          "halfExtents": [
+            0.1875,
+            0.1625,
+            0.75
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            -0.1875,
+            0.025,
+            0
+          ],
+          "halfExtents": [
+            0.1875,
+            0.275,
+            0.75
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0.1875,
+            0.1375,
+            0
+          ],
+          "halfExtents": [
+            0.1875,
+            0.3875,
+            0.75
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0.5625,
+            0.25,
+            0
+          ],
+          "halfExtents": [
+            0.1875,
+            0.5,
+            0.75
+          ]
+        }
+      ],
+      "lights": []
     }
   ]
 }
