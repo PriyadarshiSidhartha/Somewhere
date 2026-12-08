@@ -1632,6 +1632,8 @@
                 <span id="stats-draws">Draws: --</span>
             </div>
             <div class="stats-row stats-subrow" id="stats-client-stream">Objects: -- | Regions: -- | Mem: --</div>
+            <div class="stats-row stats-subrow" id="stats-render-detail">Res: -- | Nodes: -- | G/M/T: --</div>
+            <div class="stats-row stats-subrow" id="stats-pass-detail">Passes: --</div>
             <div class="stats-row stats-subrow" id="stats-server-stream">Server: --</div>
         </div>
 
@@ -1669,6 +1671,7 @@
         import { CSM } from 'three/addons/csm/CSM.js';
         import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
         import { firstCameraSphereHit } from './cameraAvoidance.mjs';
+        import { raycastOccupiedGrid } from './gridRaycast.mjs';
         import {
             WorldStreamingManager,
             distanceToBounds,
@@ -1724,6 +1727,21 @@
             collisionMargin: CAMERA_COLLISION_MARGIN,
             recoverySpeed: CAMERA_COLLISION_RECOVERY_SPEED,
         };
+        const DEFAULT_RENDER_DEBUG = {
+            celestialShadows: true,
+            artificialShadows: true,
+            contourOutlines: true,
+            clouds: true,
+            godRays: true,
+            bloom: true,
+            antialiasing: true,
+            distanceFading: true,
+            transparentPass: true,
+            foregroundOverlay: true,
+            removeOutline: true,
+            maxPixelRatio: 1.5,
+        };
+        const RENDER_DEBUG = window.RENDER_DEBUG = { ...DEFAULT_RENDER_DEBUG };
 
         // --- Camera Positional Follow ---
         const CAMERA_FOLLOW_SPEED_XZ = 18.0;  // Horizontal pivot tracking speed (damping factor)
@@ -2028,10 +2046,15 @@
 
                 // ---- THREE.JS SCENE SETUP ----
 
+            function getEffectivePixelRatio() {
+                const nativeDpr = window.devicePixelRatio || 1;
+                const cap = Number(RENDER_DEBUG.maxPixelRatio);
+                return Number.isFinite(cap) && cap > 0 ? Math.min(nativeDpr, cap) : nativeDpr;
+            }
             const canvas = document.getElementById('game-canvas');
-            const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+            const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
             renderer.info.autoReset = false;
-            renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.setPixelRatio(getEffectivePixelRatio());
             renderer.setSize(window.innerWidth, window.innerHeight);
             renderer.shadowMap.enabled = true;
             renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -2155,9 +2178,10 @@
                         float skyAccentStrength = mix(0.22, 0.38, twilight);
                         sky *= mix(vec3(1.0), uSkyTint, skyAccentStrength);
                         float moonAlignment = max(dot(rayDirection, normalize(uMoonDirection)), 0.0);
-                        float stars = starField(rayDirection)
-                            * (1.0 - twilight)
-                            * smoothstep(-0.01, 0.27, rayDirection.y);
+                        float starVisibilityMask = (1.0 - twilight) * smoothstep(-0.01, 0.27, rayDirection.y);
+                        float stars = starVisibilityMask > 0.001
+                            ? starField(rayDirection) * starVisibilityMask
+                            : 0.0;
                         float moonProximity = exp(-max(1.0 - moonAlignment, 0.0) * 52.0)
                             * uMoonVisibility;
                         float moonDiskMask = smoothstep(0.99825, 0.99865, moonAlignment)
@@ -2214,11 +2238,11 @@
             skyDome.renderOrder = -100;
             scene.add(skyDome);
 
-            const camera = new THREE.PerspectiveCamera(CAMERA_FOV, window.innerWidth / window.innerHeight, 0.01, 100);
-            skyUniforms.uInverseProjectionMatrix.value.copy(camera.projectionMatrixInverse);
-            const composer = new EffectComposer(renderer);
-            composer.setPixelRatio(renderer.getPixelRatio());
-            composer.setSize(window.innerWidth, window.innerHeight);
+            const RENDER_LAYER_OPAQUE = 0;
+            const RENDER_LAYER_TRANSPARENT = 1;
+            const RENDER_LAYER_CONTOUR = 2;
+            const transparentRenderableObjects = new Set();
+
             function isTransparentOrFadingRenderable(object) {
                 if (!object || !object.visible) return false;
                 if (object === skyDome) return false;
@@ -2227,23 +2251,75 @@
                 const materials = Array.isArray(object.material) ? object.material : [object.material];
                 return materials.length > 0 && materials.every((m) => m && (m.transparent || m.opacity < 0.999));
             }
-            class OpaqueSceneRenderPass extends RenderPass {
-                render(renderingRenderer, writeBuffer, readBuffer, deltaTime, maskActive) {
-                    const hiddenTransparent = [];
-                    this.scene.traverse((object) => {
-                        if ((object.isMesh || object.isSprite || object.isPoints || object.isLine) && isTransparentOrFadingRenderable(object)) {
-                            hiddenTransparent.push(object);
-                            object.visible = false;
-                        }
-                    });
-                    try {
-                        super.render(renderingRenderer, writeBuffer, readBuffer, deltaTime, maskActive);
-                    } finally {
-                        for (const object of hiddenTransparent) object.visible = true;
+            function shouldExcludeFromContourLayer(object) {
+                if (!object || object.isSprite || object.userData?.excludeFromContours) return true;
+                if (!object.material) return false;
+                const materials = Array.isArray(object.material) ? object.material : [object.material];
+                return materials.length > 0 && materials.every((material) =>
+                    material && (material.visible === false || material.colorWrite === false ||
+                        material.opacity <= 0.02 || (material.transparent && material.opacity < 0.98))
+                );
+            }
+            function syncRenderableLayers(object) {
+                if (!object || !(object.isMesh || object.isSprite || object.isPoints || object.isLine)) return;
+                const isFading = Boolean(object.userData?.isFadingOut);
+                const materials = object.material ? (Array.isArray(object.material) ? object.material : [object.material]) : null;
+                const isTransMat = materials && materials.length > 0 && materials.every((m) => m && (m.transparent || m.opacity < 0.999));
+                const isTransparent = object !== skyDome && (isFading || Boolean(isTransMat));
+                if (isTransparent) {
+                    object.layers.set(RENDER_LAYER_TRANSPARENT);
+                    transparentRenderableObjects.add(object);
+                } else {
+                    transparentRenderableObjects.delete(object);
+                    object.layers.set(RENDER_LAYER_OPAQUE);
+                    if (!shouldExcludeFromContourLayer(object)) {
+                        object.layers.enable(RENDER_LAYER_CONTOUR);
                     }
                 }
             }
-            composer.addPass(new OpaqueSceneRenderPass(scene, camera));
+            function syncSubtreeRenderableLayers(root) {
+                if (!root) return;
+                root.traverse(syncRenderableLayers);
+            }
+            function unregisterTransparentSubtree(root) {
+                if (!root) return;
+                root.traverse((node) => {
+                    if (node.isMesh || node.isSprite || node.isPoints || node.isLine) {
+                        transparentRenderableObjects.delete(node);
+                    }
+                });
+            }
+            function isSceneObjectEffectivelyVisible(object, rootScene) {
+                let current = object;
+                while (current) {
+                    if (!current.visible) return false;
+                    if (current === rootScene) return true;
+                    current = current.parent;
+                }
+                return false;
+            }
+            syncRenderableLayers(skyDome);
+
+            const camera = new THREE.PerspectiveCamera(CAMERA_FOV, window.innerWidth / window.innerHeight, 0.01, 100);
+            camera.layers.enable(RENDER_LAYER_OPAQUE);
+            camera.layers.enable(RENDER_LAYER_TRANSPARENT);
+            skyUniforms.uInverseProjectionMatrix.value.copy(camera.projectionMatrixInverse);
+            const composer = new EffectComposer(renderer);
+            composer.setPixelRatio(renderer.getPixelRatio());
+            composer.setSize(window.innerWidth, window.innerHeight);
+            class OpaqueSceneRenderPass extends RenderPass {
+                render(renderingRenderer, writeBuffer, readBuffer, deltaTime, maskActive) {
+                    const previousLayerMask = this.camera.layers.mask;
+                    this.camera.layers.set(RENDER_LAYER_OPAQUE);
+                    try {
+                        super.render(renderingRenderer, writeBuffer, readBuffer, deltaTime, maskActive);
+                    } finally {
+                        this.camera.layers.mask = previousLayerMask;
+                    }
+                }
+            }
+            const opaqueRenderPass = new OpaqueSceneRenderPass(scene, camera);
+            composer.addPass(opaqueRenderPass);
             const POST_PROCESS_SETTINGS = window.POST_PROCESS_SETTINGS = {
                 bloomEnabled: true,
                 bloomStrength: 0.35,
@@ -2400,48 +2476,40 @@
                     this.contourMaterial.uniforms.uOutlineFadeEnd.value = FOG_CONFIG.outlineFadeEnd;
                     const previousOverride = this.scene.overrideMaterial;
                     const previousBackground = this.scene.background;
-                    const previousClearColor = renderingRenderer.getClearColor(new THREE.Color()).clone();
+                    if (!this._savedClearColor) this._savedClearColor = new THREE.Color();
+                    if (!this._tempCameraLocal) this._tempCameraLocal = new THREE.Vector3();
+                    renderingRenderer.getClearColor(this._savedClearColor);
                     const previousClearAlpha = renderingRenderer.getClearAlpha();
-                    const hiddenContourHelpers = [];
-                    let hideLocalPlayerFromDepth = false;
+                    const previousShadowAuto = renderingRenderer.shadowMap.autoUpdate;
+                    const previousLayerMask = this.camera.layers.mask;
+                    let hidLocalPlayer = false;
                     if (localPlayerMesh?.visible) {
                         localPlayerMesh.updateMatrixWorld(true);
-                        const cameraLocalPosition = localPlayerMesh.worldToLocal(this.camera.position.clone());
+                        this._tempCameraLocal.copy(this.camera.position);
+                        localPlayerMesh.worldToLocal(this._tempCameraLocal);
                         const bounds = localPlayerMesh.geometry.boundingBox;
-                        if (bounds) hideLocalPlayerFromDepth = bounds.containsPoint(cameraLocalPosition);
+                        if (bounds && bounds.containsPoint(this._tempCameraLocal)) {
+                            localPlayerMesh.visible = false;
+                            hidLocalPlayer = true;
+                        }
                     }
-                    this.scene.traverse((object) => {
-                        const materials = Array.isArray(object.material) ? object.material : [object.material];
-                        const hasOnlyNonSolidMaterials = materials.length > 0 && materials.every((material) =>
-                            material && (material.visible === false || material.colorWrite === false ||
-                                material.opacity <= 0.02 || (material.transparent && material.opacity < 0.98))
-                        );
-                        if (object.visible && (object.isSprite || hasOnlyNonSolidMaterials || isTransparentOrFadingRenderable(object))) {
-                            hiddenContourHelpers.push(object);
-                            object.visible = false;
-                        }
-                        if (object.visible && object.userData.excludeFromContours) {
-                            hiddenContourHelpers.push(object);
-                            object.visible = false;
-                        }
-                        if (object.visible && object === localPlayerMesh && hideLocalPlayerFromDepth) {
-                            hiddenContourHelpers.push(object);
-                            object.visible = false;
-                        }
-                    });
 
                     try {
+                        this.camera.layers.set(RENDER_LAYER_CONTOUR);
                         this.scene.overrideMaterial = this.normalMaterial;
                         this.scene.background = null;
+                        renderingRenderer.shadowMap.autoUpdate = false;
                         renderingRenderer.setClearColor(0x000000, 1);
                         renderingRenderer.setRenderTarget(this.normalTarget);
                         renderingRenderer.clear(true, true, true);
                         renderingRenderer.render(this.scene, this.camera);
                     } finally {
+                        this.camera.layers.mask = previousLayerMask;
+                        renderingRenderer.shadowMap.autoUpdate = previousShadowAuto;
                         this.scene.overrideMaterial = previousOverride;
                         this.scene.background = previousBackground;
-                        renderingRenderer.setClearColor(previousClearColor, previousClearAlpha);
-                        for (const object of hiddenContourHelpers) object.visible = true;
+                        renderingRenderer.setClearColor(this._savedClearColor, previousClearAlpha);
+                        if (hidLocalPlayer && localPlayerMesh) localPlayerMesh.visible = true;
                     }
 
                     this.dustOcclusionDepthTexture = this.normalTarget.depthTexture;
@@ -2861,11 +2929,20 @@
                 render(renderingRenderer, writeBuffer, readBuffer) {
                     this.cloudMaterial.uniforms.tDepth.value = this.sceneDepthTexture;
                     renderingRenderer.setRenderTarget(this.cloudTarget);
-                    renderingRenderer.clear(true, true, false);
-                    this.cloudQuad.render(renderingRenderer);
+                    if (RENDER_DEBUG.clouds) {
+                        renderingRenderer.clear(true, true, false);
+                        this.cloudQuad.render(renderingRenderer);
+                    } else {
+                        if (!this._savedClearColor) this._savedClearColor = new THREE.Color();
+                        renderingRenderer.getClearColor(this._savedClearColor);
+                        const savedClearAlpha = renderingRenderer.getClearAlpha();
+                        renderingRenderer.setClearColor(0x000000, 0);
+                        renderingRenderer.clear(true, true, false);
+                        renderingRenderer.setClearColor(this._savedClearColor, savedClearAlpha);
+                    }
 
                     const sunVisibility = this.godRayMaterial.uniforms.uSunVisibility.value;
-                    const godRaysEnabled = sunVisibility > 0.001;
+                    const godRaysEnabled = Boolean(RENDER_DEBUG.godRays) && sunVisibility > 0.001;
                     this.compositeMaterial.uniforms.uGodRayStrength.value = godRaysEnabled ? 1.0 : 0;
                     if (godRaysEnabled) {
                         this.godRaySourceMaterial.uniforms.uSunVisibility.value = sunVisibility;
@@ -2971,36 +3048,37 @@
                 render(renderingRenderer, writeBuffer, readBuffer) {
                     const previousAutoClear = renderingRenderer.autoClear;
                     const previousShadowAuto = renderingRenderer.shadowMap.autoUpdate;
-                    const hiddenOpaque = [];
+                    const previousLayerMask = this.camera.layers.mask;
                     let hasTransparentRenderable = false;
-                    this.scene.traverse((object) => {
-                        if (!object.visible) return;
-                        if (object.isMesh || object.isSprite || object.isPoints || object.isLine) {
-                            if (isTransparentOrFadingRenderable(object)) {
-                                hasTransparentRenderable = true;
-                            } else {
-                                hiddenOpaque.push(object);
-                                object.visible = false;
-                            }
+                    for (const object of transparentRenderableObjects) {
+                        if (isSceneObjectEffectivelyVisible(object, this.scene)) {
+                            hasTransparentRenderable = true;
+                            break;
                         }
-                    });
+                    }
+                    if (!hasTransparentRenderable && !this.renderToScreen) {
+                        this.needsSwap = false;
+                        return;
+                    }
+                    this.needsSwap = true;
                     try {
-                        this.depthRestoreMaterial.uniforms.tSceneDepth.value =
-                            this.sceneDepthPass.dustOcclusionDepthTexture;
-                        this.depthRestoreMaterial.uniforms.tCloudDepth.value =
-                            this.cloudPass.cloudTarget.depthTexture;
                         renderingRenderer.autoClear = false;
                         renderingRenderer.shadowMap.autoUpdate = false;
                         renderingRenderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
                         this.copyMaterial.uniforms.tDiffuse.value = readBuffer.texture;
                         this.copyQuad.render(renderingRenderer);
                         if (hasTransparentRenderable) {
+                            this.depthRestoreMaterial.uniforms.tSceneDepth.value =
+                                this.sceneDepthPass.dustOcclusionDepthTexture;
+                            this.depthRestoreMaterial.uniforms.tCloudDepth.value =
+                                this.cloudPass.cloudTarget.depthTexture;
+                            this.camera.layers.set(RENDER_LAYER_TRANSPARENT);
                             renderingRenderer.clearDepth();
                             this.depthRestoreQuad.render(renderingRenderer);
                             renderingRenderer.render(this.scene, this.camera);
                         }
                     } finally {
-                        for (const object of hiddenOpaque) object.visible = true;
+                        this.camera.layers.mask = previousLayerMask;
                         renderingRenderer.shadowMap.autoUpdate = previousShadowAuto;
                         renderingRenderer.autoClear = previousAutoClear;
                     }
@@ -3013,7 +3091,8 @@
                     this.copyQuad.dispose();
                 }
             }
-            composer.addPass(new TransparentFadingScenePass(scene, camera, sceneContourPass, cloudPass));
+            const transparentFadingPass = new TransparentFadingScenePass(scene, camera, sceneContourPass, cloudPass);
+            composer.addPass(transparentFadingPass);
             const removeOutlinePass = new OutlinePass(
                 new THREE.Vector2(window.innerWidth, window.innerHeight), scene, camera
             );
@@ -3043,10 +3122,11 @@
             // The composer renders through intermediate targets, so renderer
             // MSAA alone does not smooth the final composited scene. SMAA runs
             // on the completed image and is resized with the composer.
-            composer.addPass(new SMAAPass(
+            const smaaPass = new SMAAPass(
                 window.innerWidth * renderer.getPixelRatio(),
                 window.innerHeight * renderer.getPixelRatio()
-            ));
+            );
+            composer.addPass(smaaPass);
             class ForegroundOverlayPass extends Pass {
                 constructor(targetScene, targetCamera, sceneDepthPass) {
                     super();
@@ -3092,33 +3172,66 @@
                 }
 
                 render(renderingRenderer, writeBuffer, readBuffer) {
+                    const renderables = this._overlayRenderables || (this._overlayRenderables = []);
+                    renderables.length = 0;
+                    let hasDepthOccluded = false;
+                    let hasUnoccluded = false;
+                    this.scene.traverseVisible((object) => {
+                        if (!(object.isMesh || object.isSprite || object.isPoints || object.isLine)) return;
+                        renderables.push(object);
+                        if (object.userData.depthOccludedDust) hasDepthOccluded = true;
+                        else hasUnoccluded = true;
+                    });
+                    if (!hasDepthOccluded && !hasUnoccluded) {
+                        if (!this.renderToScreen) {
+                            this.needsSwap = false;
+                            return;
+                        }
+                        this.needsSwap = true;
+                        const previousAutoClear = renderingRenderer.autoClear;
+                        try {
+                            renderingRenderer.autoClear = false;
+                            renderingRenderer.setRenderTarget(null);
+                            this.copyMaterial.uniforms.tDiffuse.value = readBuffer.texture;
+                            this.copyQuad.render(renderingRenderer);
+                        } finally {
+                            renderingRenderer.autoClear = previousAutoClear;
+                        }
+                        return;
+                    }
+
+                    this.needsSwap = true;
                     const previousAutoClear = renderingRenderer.autoClear;
                     try {
-                        this.depthRestoreMaterial.uniforms.tSceneDepth.value =
-                            this.sceneDepthPass.dustOcclusionDepthTexture;
                         renderingRenderer.autoClear = false;
                         renderingRenderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
                         this.copyMaterial.uniforms.tDiffuse.value = readBuffer.texture;
                         this.copyQuad.render(renderingRenderer);
 
-                        const renderables = [];
-                        this.scene.traverse((object) => {
-                            if (object.isMesh || object.isSprite || object.isPoints || object.isLine) {
-                                renderables.push([object, object.visible]);
-                                object.visible = object.visible && Boolean(object.userData.depthOccludedDust);
+                        if (hasDepthOccluded) {
+                            this.depthRestoreMaterial.uniforms.tSceneDepth.value =
+                                this.sceneDepthPass.dustOcclusionDepthTexture;
+                            for (let i = 0; i < renderables.length; i++) {
+                                const obj = renderables[i];
+                                obj.visible = Boolean(obj.userData.depthOccludedDust);
                             }
-                        });
-                        renderingRenderer.clearDepth();
-                        this.depthRestoreQuad.render(renderingRenderer);
-                        renderingRenderer.render(this.scene, this.camera);
-
-                        for (const [object, wasVisible] of renderables) {
-                            object.visible = wasVisible && !object.userData.depthOccludedDust;
+                            renderingRenderer.clearDepth();
+                            this.depthRestoreQuad.render(renderingRenderer);
+                            renderingRenderer.render(this.scene, this.camera);
                         }
-                        renderingRenderer.clearDepth();
-                        renderingRenderer.render(this.scene, this.camera);
-                        for (const [object, wasVisible] of renderables) object.visible = wasVisible;
+
+                        if (hasUnoccluded) {
+                            for (let i = 0; i < renderables.length; i++) {
+                                const obj = renderables[i];
+                                obj.visible = !obj.userData.depthOccludedDust;
+                            }
+                            renderingRenderer.clearDepth();
+                            renderingRenderer.render(this.scene, this.camera);
+                        }
+
+                        for (let i = 0; i < renderables.length; i++) renderables[i].visible = true;
                     } finally {
+                        for (let i = 0; i < renderables.length; i++) renderables[i].visible = true;
                         renderingRenderer.autoClear = previousAutoClear;
                     }
                 }
@@ -3130,19 +3243,68 @@
                     this.copyQuad.dispose();
                 }
             }
-            composer.addPass(new ForegroundOverlayPass(
+            const foregroundOverlayPass = new ForegroundOverlayPass(
                 foregroundOverlayScene, camera, sceneContourPass
-            ));
-            // Restore the renderer's output color-space and tone-mapping
-            // transforms after the post-processing passes.
-            composer.addPass(new OutputPass());
+            );
+            composer.addPass(foregroundOverlayPass);
+            const PASS_NAMES = [
+                ['opaque', opaqueRenderPass],
+                ['contour', sceneContourPass],
+                ['clouds', cloudPass],
+                ['transparent', transparentFadingPass],
+                ['removeOutline', removeOutlinePass],
+                ['bloom', bloomPass],
+                ['smaa', smaaPass],
+                ['foreground', foregroundOverlayPass],
+            ];
+            const passStats = {};
+            function instrumentComposerPass(name, pass) {
+                passStats[name] = { calls: 0, triangles: 0, ms: 0, enabled: Boolean(pass.enabled) };
+                const originalRender = pass.render.bind(pass);
+                pass.render = (renderingRenderer, writeBuffer, readBuffer, deltaTime, maskActive) => {
+                    const beforeCalls = renderingRenderer.info.render.calls;
+                    const beforeTris = renderingRenderer.info.render.triangles;
+                    const t0 = performance.now();
+                    try {
+                        return originalRender(renderingRenderer, writeBuffer, readBuffer, deltaTime, maskActive);
+                    } finally {
+                        const dtMs = performance.now() - t0;
+                        const entry = passStats[name];
+                        entry.calls = renderingRenderer.info.render.calls - beforeCalls;
+                        entry.triangles = renderingRenderer.info.render.triangles - beforeTris;
+                        entry.ms = Math.round(dtMs * 100) / 100;
+                        entry.enabled = Boolean(pass.enabled);
+                    }
+                };
+            }
+            for (const [name, pass] of PASS_NAMES) {
+                instrumentComposerPass(name, pass);
+            }
+            passStats.textOverlay = { calls: 0, triangles: 0, ms: 0, enabled: true };
+
+            function applyRendererResolution() {
+                const width = window.innerWidth;
+                const height = window.innerHeight;
+                const dpr = getEffectivePixelRatio();
+                camera.aspect = width / Math.max(1, height);
+                camera.updateProjectionMatrix();
+                csm?.updateFrustums?.();
+                moonCsm?.updateFrustums?.();
+                renderer.setPixelRatio(dpr);
+                renderer.setSize(width, height);
+                composer.setPixelRatio(dpr);
+                composer.setSize(width, height);
+            }
+            window.applyRendererResolution = applyRendererResolution;
 
 
             // ---- LIGHTING ----
 
             const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+            ambientLight.layers.enable(RENDER_LAYER_TRANSPARENT);
             scene.add(ambientLight);
             const skyFill = new THREE.HemisphereLight(0xa8cfff, 0x95657f, 0.38);
+            skyFill.layers.enable(RENDER_LAYER_TRANSPARENT);
             scene.add(skyFill);
 
             const SHADOW_SETTINGS = window.SHADOW_SETTINGS = {
@@ -3499,16 +3661,51 @@ uniform float uShadowMaxDist;
             // the active set every frame; the inactive maps are frozen and
             // their shadow contribution is zero.
             for (const light of [...csm.lights, ...moonCsm.lights]) {
+                light.layers.enable(RENDER_LAYER_TRANSPARENT);
                 light.shadow.intensity = 0;
                 light.shadow.autoUpdate = false;
                 light.shadow.needsUpdate = true;
             }
+            function setRenderDebug(overrides = {}) {
+                if (overrides && typeof overrides === 'object') {
+                    Object.assign(RENDER_DEBUG, overrides);
+                }
+                const celestialOn = Boolean(RENDER_DEBUG.celestialShadows);
+                for (const light of [...csm.lights, ...moonCsm.lights]) {
+                    light.castShadow = celestialOn;
+                }
+                updateActiveDirectionalShadows(true);
+                const artificialOn = Boolean(RENDER_DEBUG.artificialShadows && catalogPointShadowsSupported);
+                scene.traverse((node) => {
+                    if (node.isPointLight && node.userData.catalogObjectLight) {
+                        node.castShadow = artificialOn;
+                        if (artificialOn && node.shadow) node.shadow.needsUpdate = true;
+                    }
+                });
+                outlinesEnabled = Boolean(RENDER_DEBUG.contourOutlines);
+                cloudPass.enabled = Boolean(RENDER_DEBUG.clouds || RENDER_DEBUG.godRays);
+                bloomPass.enabled = Boolean(RENDER_DEBUG.bloom && POST_PROCESS_SETTINGS.bloomEnabled);
+                smaaPass.enabled = Boolean(RENDER_DEBUG.antialiasing);
+                transparentFadingPass.enabled = Boolean(RENDER_DEBUG.transparentPass);
+                foregroundOverlayPass.enabled = Boolean(RENDER_DEBUG.foregroundOverlay);
+                removeOutlinePass.enabled = Boolean(RENDER_DEBUG.removeOutline);
+                if (Boolean(RENDER_DEBUG.distanceFading) !== Boolean(FOG_CONFIG.enabled)) {
+                    applyFogConfig({ enabled: Boolean(RENDER_DEBUG.distanceFading) });
+                }
+                if (overrides && 'maxPixelRatio' in overrides) {
+                    applyRendererResolution();
+                }
+                return { ...RENDER_DEBUG };
+            }
+            window.setRenderDebug = setRenderDebug;
+
             let activeDirectionalShadowSet = null;
-            function updateActiveDirectionalShadows() {
+            function updateActiveDirectionalShadows(force = false) {
                 const nextSet = skySunElevation > -4 ? 'sun' : 'moon';
-                if (nextSet === activeDirectionalShadowSet) return;
+                if (nextSet === activeDirectionalShadowSet && !force) return;
+                const celestialEnabled = Boolean(RENDER_DEBUG.celestialShadows);
                 for (const [setName, lights] of [['sun', csm.lights], ['moon', moonCsm.lights]]) {
-                    const active = setName === nextSet;
+                    const active = celestialEnabled && setName === nextSet;
                     for (const light of lights) {
                         light.shadow.intensity = active ? 1 : 0;
                         light.shadow.autoUpdate = active;
@@ -3801,6 +3998,7 @@ uniform float uShadowMaxDist;
             const localPlayerMat = makeToonMaterial({ color: 0x3a86ff }); // blue
             localPlayerMesh = new THREE.Mesh(localPlayerGeo, localPlayerMat);
             localPlayerMesh.castShadow = true;
+            syncRenderableLayers(localPlayerMesh);
             scene.add(localPlayerMesh);
 
             // ================================================================
@@ -3843,6 +4041,12 @@ uniform float uShadowMaxDist;
             }
             let targetShoulderSide = 1;
             let currentShoulderSide = 1;
+            const _camPivotVec = new THREE.Vector3();
+            const _camIdealVec = new THREE.Vector3();
+            const _camSweepBox = new THREE.Box3();
+            const _camSweepBounds = { minX: 0, maxX: 0, minY: 0, maxY: 0, minZ: 0, maxZ: 0 };
+            const _camArmDirVec = new THREE.Vector3();
+            const _camTargetPosVec = new THREE.Vector3();
             function updateCamera(dt = 0.016) {
                 // Release ground camera constraints when a descending player
                 // approaches the ground clamp. Once death is declared, return
@@ -3939,8 +4143,8 @@ uniform float uShadowMaxDist;
                 camZ -= sinY * shoulderOffset;
 
                 // ---- Solve one collision-safe camera position ----
-                const pivot = new THREE.Vector3(currentPivotX, currentPivotY, currentPivotZ);
-                const ideal = new THREE.Vector3(camX, camY, camZ);
+                const pivot = _camPivotVec.set(currentPivotX, currentPivotY, currentPivotZ);
+                const ideal = _camIdealVec.set(camX, camY, camZ);
                 const idealLength = ideal.distanceTo(pivot);
                 if (fallingIntoVoid) {
                     // The death camera intentionally ignores world geometry.
@@ -3954,13 +4158,15 @@ uniform float uShadowMaxDist;
                 } else if (idealLength > 0) {
                     const settings = CAMERA_ARM_CONFIG;
                     const hasArmLength = Number.isFinite(currentCameraArmLength);
-                    const sweepBounds = new THREE.Box3().setFromPoints([pivot, ideal])
+                    _camSweepBox.makeEmpty().expandByPoint(pivot).expandByPoint(ideal)
                         .expandByScalar(settings.collisionRadius + settings.collisionMargin);
-                    const colliders = clientCollisionSource.getColliders({
-                        minX: sweepBounds.min.x, maxX: sweepBounds.max.x,
-                        minY: sweepBounds.min.y, maxY: sweepBounds.max.y,
-                        minZ: sweepBounds.min.z, maxZ: sweepBounds.max.z,
-                    });
+                    _camSweepBounds.minX = _camSweepBox.min.x;
+                    _camSweepBounds.maxX = _camSweepBox.max.x;
+                    _camSweepBounds.minY = _camSweepBox.min.y;
+                    _camSweepBounds.maxY = _camSweepBox.max.y;
+                    _camSweepBounds.minZ = _camSweepBox.min.z;
+                    _camSweepBounds.maxZ = _camSweepBox.max.z;
+                    const colliders = clientCollisionSource.getColliders(_camSweepBounds);
 
                     // A single sphere sweep down the camera arm determines how
                     // far the camera can sit. Retraction is immediate; only
@@ -3981,8 +4187,8 @@ uniform float uShadowMaxDist;
                         currentCameraArmLength += (targetLength - currentCameraArmLength) * recovery;
                     }
 
-                    const armDirection = ideal.clone().sub(pivot).normalize();
-                    const targetPosition = pivot.clone().addScaledVector(armDirection, currentCameraArmLength);
+                    const armDirection = _camArmDirVec.copy(ideal).sub(pivot).normalize();
+                    const targetPosition = _camTargetPosVec.copy(pivot).addScaledVector(armDirection, currentCameraArmLength);
                     if (armHit.blocked) {
                         cameraArmState.status = 'arm shortened';
                     } else if (currentCameraArmLength < idealLength - 0.02) {
@@ -4066,7 +4272,6 @@ uniform float uShadowMaxDist;
             const customObjectModels = new Map();
             const objectsById = new Map();
             const occupiedCellToObject = new Map();
-            const occupiedCellMeshes = new Map();
             const objectVisualMeshes = new Map();
             const worldStreaming = new WorldStreamingManager({
                 regionSize: STREAMING_CONFIG.regionSize,
@@ -4098,8 +4303,23 @@ uniform float uShadowMaxDist;
                 lastVisibilityUpdateMs: 0,
                 lastServerMetrics: null,
                 lastFrameMs: 0,
+                avgFrameMs: 0,
+                spikeFrameMs: 0,
+                recentFrameMs: [],
+                recentSpikeMaxMs: 0,
+                lastSpikeResetAt: performance.now(),
                 lastRenderCalls: 0,
                 lastRenderTriangles: 0,
+                passStats,
+                sceneNodes: {
+                    totalNodes: 0,
+                    visibleMeshes: 0,
+                    hiddenMeshes: 0,
+                    occupiedProxyMeshes: 0,
+                    uniqueMaterials: 0,
+                    overlayNodes: 0,
+                    lastSampleAt: -Infinity,
+                },
             };
             // Interactions are registered by object type so new interactable
             // objects can join this system without changing target selection.
@@ -4134,7 +4354,6 @@ uniform float uShadowMaxDist;
             const buildCommandPlacementsInFlight = new Set();
             const sessionBuildActionHistory = [];
             const SESSION_BUILD_HISTORY_LIMIT = 16;
-            const occupiedCellGeometry = new THREE.BoxGeometry(GRID_CELL_SIZE, GRID_CELL_SIZE, GRID_CELL_SIZE);
             const occupiedCellMaterial = new THREE.MeshBasicMaterial({
                 transparent: true, opacity: 0, colorWrite: false, depthWrite: false, side: THREE.DoubleSide,
             });
@@ -4325,7 +4544,7 @@ uniform float uShadowMaxDist;
                         light.position.fromArray(position);
                     }
                     if (light.isPointLight && catalogPointShadowsSupported) {
-                        light.castShadow = true;
+                        light.castShadow = Boolean(RENDER_DEBUG.artificialShadows);
                         const ownedShadowCameras = group.userData.catalogOwnedShadowCameras ||= new Set();
                         ownedShadowCameras.add(light.shadow.camera);
                         light.shadow.mapSize.set(256, 256);
@@ -4350,6 +4569,8 @@ uniform float uShadowMaxDist;
                     }
                     light.userData.catalogBaseIntensity = light.intensity;
                     light.userData.catalogObjectLight = true;
+                    light.layers.enable(RENDER_LAYER_TRANSPARENT);
+                    (group.userData.catalogLights ||= []).push(light);
                     group.add(light);
                 }
             }
@@ -4373,7 +4594,19 @@ uniform float uShadowMaxDist;
                 return rotations.get(rotation);
             }
 
+            const activeAnimationGroups = new Set();
+            const visibilityDirtyObjectIds = new Set();
+            let visibilityNeedsFullUpdate = true;
+            let lastVisibilityCamX = NaN;
+            let lastVisibilityCamY = NaN;
+            let lastVisibilityCamZ = NaN;
+            let lastVisibilityFogEnabled = null;
+            let lastVisibilityFadeStart = NaN;
+            let lastVisibilityCullDist = NaN;
+
             function disposeVisualGroup(group) {
+                activeAnimationGroups.delete(group);
+                unregisterTransparentSubtree(group);
                 group.traverse((node) => {
                     if (!node.isMesh) return;
                     if (!node.userData.sharedCustomAssetGeometry) node.geometry?.dispose();
@@ -4512,6 +4745,7 @@ uniform float uShadowMaxDist;
                             group.add(child);
                             continue;
                         }
+                        unregisterTransparentSubtree(child);
                         child.traverse((node) => {
                             if (!node.isMesh) return;
                             if (!node.userData.sharedCustomAssetGeometry) node.geometry?.dispose();
@@ -4519,11 +4753,13 @@ uniform float uShadowMaxDist;
                             for (const material of materials) material?.dispose();
                         });
                     }
+                    syncSubtreeRenderableLayers(model);
                     group.add(model);
                     if (!ghost) {
                         group.userData.boundsDirty = true;
+                        group.userData.lastTransparentFadeState = null;
                         updateObjectWorldBounds(group);
-                        applyObjectDistanceVisibility(group.userData.objectId, group, camera.position);
+                        if (group.userData.objectId) visibilityDirtyObjectIds.add(group.userData.objectId);
                     }
                     if (gltf.animations?.length) {
                         const mixer = new THREE.AnimationMixer(model);
@@ -4537,6 +4773,9 @@ uniform float uShadowMaxDist;
                                 group.userData.previewPoseMixer = mixer;
                             } else {
                                 group.userData.animationMixer = mixer;
+                                mixer.addEventListener('finished', () => {
+                                    activeAnimationGroups.delete(group);
+                                });
                                 group.userData.animationClips = gltf.animations;
                                 group.userData.animationActions = new Map(
                                     gltf.animations.map((clip) => [clip, mixer.clipAction(clip)])
@@ -4619,18 +4858,15 @@ uniform float uShadowMaxDist;
 
             const _tempNearestVec = { x: 0, y: 0, z: 0 };
             function applyObjectDistanceVisibility(objectId, group, cameraPos) {
-                if (!group) return { visible: false, fading: false, distance: Infinity, fade: 0 };
+                if (!group) return { visible: false, fading: false, culled: false, distance: Infinity, fade: 0 };
                 const worldBounds = (!group.userData.worldBounds || group.userData.worldBounds.isEmpty() || group.userData.boundsDirty)
                     ? updateObjectWorldBounds(group)
                     : group.userData.worldBounds;
-                const plainBounds = group.userData.plainBounds || {
+                const plainBounds = group.userData.plainBounds || (group.userData.plainBounds = {
                     minX: worldBounds.min.x, maxX: worldBounds.max.x,
                     minY: worldBounds.min.y, maxY: worldBounds.max.y,
                     minZ: worldBounds.min.z, maxZ: worldBounds.max.z,
-                };
-                nearestPointOnBounds(cameraPos, plainBounds, _tempNearestVec);
-                if (!group.userData.nearestPoint) group.userData.nearestPoint = new THREE.Vector3();
-                group.userData.nearestPoint.set(_tempNearestVec.x, _tempNearestVec.y, _tempNearestVec.z);
+                });
 
                 const distance = distanceToBounds(cameraPos, plainBounds);
                 group.userData.boundsDistance = distance;
@@ -4642,14 +4878,22 @@ uniform float uShadowMaxDist;
                 if (group.userData.uObjectFade) {
                     group.userData.uObjectFade.value = fade;
                 }
-                group.traverse((node) => {
-                    if (!node.isLight || !node.userData.catalogObjectLight) return;
-                    const baseIntensity = node.userData.catalogBaseIntensity;
-                    if (Number.isFinite(baseIntensity)) node.intensity = baseIntensity * fade;
-                });
+                const catalogLights = group.userData.catalogLights;
+                if (catalogLights && catalogLights.length) {
+                    for (let i = 0; i < catalogLights.length; i++) {
+                        const node = catalogLights[i];
+                        const baseIntensity = node.userData.catalogBaseIntensity;
+                        if (Number.isFinite(baseIntensity)) node.intensity = baseIntensity * fade;
+                    }
+                }
 
                 const isFading = fade > 0.002 && fade < 0.999;
                 const isCulled = fade <= 0.002;
+                if (streamingDebugEnabled && fade < 0.999) {
+                    nearestPointOnBounds(cameraPos, plainBounds, _tempNearestVec);
+                    if (!group.userData.nearestPoint) group.userData.nearestPoint = new THREE.Vector3();
+                    group.userData.nearestPoint.set(_tempNearestVec.x, _tempNearestVec.y, _tempNearestVec.z);
+                }
                 const isPendingRemoval = pendingRemovalByObjectId.has(objectId);
                 const shouldBeVisible = !isPendingRemoval && !isCulled;
 
@@ -4677,33 +4921,71 @@ uniform float uShadowMaxDist;
                                 }
                             }
                         }
-                    });
-                } else if (isFading) {
-                    group.traverse((node) => {
-                        if (node.isMesh) node.userData.isFadingOut = true;
+                        syncRenderableLayers(node);
                     });
                 }
 
-                return { visible: shouldBeVisible, fading: isFading, culled: isCulled, distance, fade };
+                const visState = group.userData._visState || (group.userData._visState = { visible: false, fading: false, culled: false });
+                visState.visible = shouldBeVisible;
+                visState.fading = isFading;
+                visState.culled = isCulled;
+                return visState;
             }
 
             function updateStreamedObjectVisibility() {
                 const started = performance.now();
-                let visibleCount = 0;
-                let fadingCount = 0;
-                let culledCount = 0;
-                for (const [objectId, group] of objectVisualMeshes) {
-                    if (group.userData.animationMixer && group.userData.doorActiveAction && !group.userData.doorActiveAction.paused) {
-                        group.userData.boundsDirty = true;
+                const camMoved = Math.abs(camera.position.x - lastVisibilityCamX) > 1e-4
+                    || Math.abs(camera.position.y - lastVisibilityCamY) > 1e-4
+                    || Math.abs(camera.position.z - lastVisibilityCamZ) > 1e-4;
+                const configChanged = lastVisibilityFogEnabled !== FOG_CONFIG.enabled
+                    || lastVisibilityFadeStart !== FOG_CONFIG.fadeStart
+                    || lastVisibilityCullDist !== FOG_CONFIG.cullDistance;
+                const runFull = visibilityNeedsFullUpdate || camMoved || configChanged || streamingDebugEnabled || visibilityDirtyObjectIds.size > 64;
+
+                if (runFull) {
+                    let visibleCount = 0;
+                    let fadingCount = 0;
+                    let culledCount = 0;
+                    for (const [objectId, group] of objectVisualMeshes) {
+                        const status = applyObjectDistanceVisibility(objectId, group, camera.position);
+                        if (status.culled) culledCount++;
+                        else if (status.visible) visibleCount++;
+                        if (status.fading) fadingCount++;
                     }
-                    const status = applyObjectDistanceVisibility(objectId, group, camera.position);
-                    if (status.culled) culledCount++;
-                    else if (status.visible) visibleCount++;
-                    if (status.fading) fadingCount++;
+                    visibilityDirtyObjectIds.clear();
+                    visibilityNeedsFullUpdate = false;
+                    lastVisibilityCamX = camera.position.x;
+                    lastVisibilityCamY = camera.position.y;
+                    lastVisibilityCamZ = camera.position.z;
+                    lastVisibilityFogEnabled = FOG_CONFIG.enabled;
+                    lastVisibilityFadeStart = FOG_CONFIG.fadeStart;
+                    lastVisibilityCullDist = FOG_CONFIG.cullDistance;
+                    streamingRuntimeStats.visibleObjectCount = visibleCount;
+                    streamingRuntimeStats.fadingObjectCount = fadingCount;
+                    streamingRuntimeStats.culledObjectCount = culledCount;
+                } else if (visibilityDirtyObjectIds.size > 0) {
+                    let visibleCount = streamingRuntimeStats.visibleObjectCount;
+                    let fadingCount = streamingRuntimeStats.fadingObjectCount;
+                    let culledCount = streamingRuntimeStats.culledObjectCount;
+                    for (const objectId of visibilityDirtyObjectIds) {
+                        const group = objectVisualMeshes.get(objectId);
+                        if (!group) continue;
+                        const prev = group.userData._visState;
+                        if (prev) {
+                            if (prev.culled) culledCount--;
+                            else if (prev.visible) visibleCount--;
+                            if (prev.fading) fadingCount--;
+                        }
+                        const status = applyObjectDistanceVisibility(objectId, group, camera.position);
+                        if (status.culled) culledCount++;
+                        else if (status.visible) visibleCount++;
+                        if (status.fading) fadingCount++;
+                    }
+                    visibilityDirtyObjectIds.clear();
+                    streamingRuntimeStats.visibleObjectCount = Math.max(0, visibleCount);
+                    streamingRuntimeStats.fadingObjectCount = Math.max(0, fadingCount);
+                    streamingRuntimeStats.culledObjectCount = Math.max(0, culledCount);
                 }
-                streamingRuntimeStats.visibleObjectCount = visibleCount;
-                streamingRuntimeStats.fadingObjectCount = fadingCount;
-                streamingRuntimeStats.culledObjectCount = culledCount;
                 streamingRuntimeStats.lastVisibilityUpdateMs = Math.max(0, performance.now() - started);
             }
 
@@ -4755,6 +5037,7 @@ uniform float uShadowMaxDist;
                 if (definition.visual.kind === 'gltf') attachCustomObjectModel(group, definition);
                 else updateObjectWorldBounds(group);
                 applyObjectDistanceVisibility(object.id, group, camera.position);
+                visibilityDirtyObjectIds.add(object.id);
                 if (!optimistic) {
                     worldStreaming.trackObject(object.id, group.userData.plainBounds, { force: true, focus: camera.position });
                 }
@@ -4766,28 +5049,17 @@ uniform float uShadowMaxDist;
                     const center = definition.visual.center;
                     rayProxy.position.set(origin.x + center[0], origin.y + center[1], origin.z + center[2]);
                     rayProxy.userData = { objectId: object.id, isAnchorSurface: true };
-                    // Raycast-only collider: OutlinePass replaces materials
-                    // while building its depth mask, so keep this proxy out
-                    // of rendering or it becomes a fake occluding surface.
+                    // Raycast-only collider kept outside the scene graph so no
+                    // rendering pass has to traverse or cull it.
                     rayProxy.visible = false;
-                    scene.add(rayProxy);
+                    rayProxy.updateMatrix();
+                    rayProxy.updateMatrixWorld(true);
                     anchorSurfaceMeshes.push(rayProxy);
                 }
                 if (visualOnly) return;
                 for (const [dx, dy, dz] of getRotatedObjectCells(definition, rotation)) {
                     const x = object.gridX + dx, y = object.gridY + dy, z = object.gridZ + dz;
                     const key = blockKey(x, y, z);
-                    if (!definition.isAnchor) {
-                        const proxy = new THREE.Mesh(occupiedCellGeometry, occupiedCellMaterial);
-                        proxy.position.set(x * GRID_CELL_SIZE, y * GRID_CELL_SIZE, z * GRID_CELL_SIZE);
-                        proxy.userData = { objectId: object.id, cellX: x, cellY: y, cellZ: z };
-                        // Raycasting still tests invisible objects; keeping
-                        // these proxies hidden prevents post-process depth
-                        // passes from treating them as solid geometry.
-                        proxy.visible = false;
-                        scene.add(proxy);
-                        occupiedCellMeshes.set(key, proxy);
-                    }
                     occupiedCellToObject.set(key, object.id);
                 }
             }
@@ -4797,6 +5069,7 @@ uniform float uShadowMaxDist;
                 if (!object) return;
                 const group = objectVisualMeshes.get(objectId);
                 if (group) group.visible = !pending;
+                visibilityDirtyObjectIds.add(objectId);
             }
 
             function releaseObjectGridOccupancy(objectId) {
@@ -4807,13 +5080,10 @@ uniform float uShadowMaxDist;
                 for (const [dx, dy, dz] of getRotatedObjectCells(definition, object.rotation || 0)) {
                     const x = object.gridX + dx, y = object.gridY + dy, z = object.gridZ + dz;
                     const key = blockKey(x, y, z);
-                    const proxy = occupiedCellMeshes.get(key);
-                    if (proxy?.userData.objectId === objectId) {
-                        scene.remove(proxy);
-                        if (occupiedCellMeshes.get(key) === proxy) occupiedCellMeshes.delete(key);
-                        releasedCells.push({ key, x, y, z, proxy });
+                    if (occupiedCellToObject.get(key) === objectId) {
+                        occupiedCellToObject.delete(key);
+                        releasedCells.push({ key, x, y, z });
                     }
-                    if (occupiedCellToObject.get(key) === objectId) occupiedCellToObject.delete(key);
                 }
                 return releasedCells;
             }
@@ -4823,9 +5093,6 @@ uniform float uShadowMaxDist;
                 if (!object) return;
                 for (const cell of releasedCells || []) {
                     if (occupiedCellToObject.has(cell.key)) continue;
-                    cell.proxy.userData.objectId = objectId;
-                    scene.add(cell.proxy);
-                    occupiedCellMeshes.set(cell.key, cell.proxy);
                     occupiedCellToObject.set(cell.key, objectId);
                 }
                 setObjectPendingRemoval(objectId, false);
@@ -4965,26 +5232,28 @@ uniform float uShadowMaxDist;
                 const definition = objectDefinitions.get(object.type);
                 const group = objectVisualMeshes.get(objectId);
                 if (group) {
+                    const prev = group.userData._visState;
+                    if (prev) {
+                        if (prev.culled) streamingRuntimeStats.culledObjectCount = Math.max(0, streamingRuntimeStats.culledObjectCount - 1);
+                        else if (prev.visible) streamingRuntimeStats.visibleObjectCount = Math.max(0, streamingRuntimeStats.visibleObjectCount - 1);
+                        if (prev.fading) streamingRuntimeStats.fadingObjectCount = Math.max(0, streamingRuntimeStats.fadingObjectCount - 1);
+                    }
+                    activeAnimationGroups.delete(group);
                     group.userData.animationMixer?.stopAllAction();
                     scene.remove(group);
                     group.userData.customAssetLoadToken = null;
                     disposeVisualGroup(group);
                     objectVisualMeshes.delete(objectId);
                 }
+                visibilityDirtyObjectIds.delete(objectId);
                 for (let i = anchorSurfaceMeshes.length - 1; i >= 0; i--) {
                     const rayProxy = anchorSurfaceMeshes[i];
                     if (rayProxy.userData.objectId !== objectId) continue;
-                    scene.remove(rayProxy);
                     rayProxy.geometry.dispose();
                     anchorSurfaceMeshes.splice(i, 1);
                 }
                 for (const [dx, dy, dz] of getRotatedObjectCells(definition, object.rotation || 0)) {
                     const key = blockKey(object.gridX + dx, object.gridY + dy, object.gridZ + dz);
-                    const proxy = occupiedCellMeshes.get(key);
-                    if (proxy?.userData.objectId === objectId) {
-                        scene.remove(proxy);
-                        occupiedCellMeshes.delete(key);
-                    }
                     if (occupiedCellToObject.get(key) === objectId) occupiedCellToObject.delete(key);
                 }
                 objectsById.delete(objectId);
@@ -5141,6 +5410,7 @@ uniform float uShadowMaxDist;
                 opacityAttribute.needsUpdate = true;
                 seedAttribute.needsUpdate = true;
                 colorAttribute.needsUpdate = true;
+                syncRenderableLayers(mesh);
                 scene.add(mesh);
 
                 const effect = {
@@ -5163,6 +5433,7 @@ uniform float uShadowMaxDist;
                 if (accepted) return;
                 const activeIndex = dustEffects.indexOf(effect);
                 if (activeIndex === -1) return;
+                transparentRenderableObjects.delete(effect.mesh);
                 scene.remove(effect.mesh);
                 effect.mesh.geometry.dispose();
                 dustEffects.splice(activeIndex, 1);
@@ -5195,6 +5466,7 @@ uniform float uShadowMaxDist;
                     effect.mesh.instanceMatrix.needsUpdate = true;
                     opacityAttribute.needsUpdate = true;
                     if (effect.age >= effect.lifetime) {
+                        transparentRenderableObjects.delete(effect.mesh);
                         scene.remove(effect.mesh);
                         effect.mesh.geometry.dispose();
                         dustEffects.splice(i, 1);
@@ -5368,6 +5640,7 @@ uniform float uShadowMaxDist;
                     marker.material.color.copy(node.color || new THREE.Color(0xffffff));
                     marker.userData.excludeFromContours = true;
                     marker.renderOrder = 22;
+                    syncRenderableLayers(marker);
                     debugLightsGroup.add(marker);
                 });
             }
@@ -5380,6 +5653,7 @@ uniform float uShadowMaxDist;
                     updateDebugLightMarkers();
                     showToast('Showing catalog light positions (sun and moon excluded).');
                 } else {
+                    unregisterTransparentSubtree(debugLightsGroup);
                     debugLightsGroup.clear();
                     debugLightsGroup.visible = false;
                 }
@@ -5447,6 +5721,7 @@ uniform float uShadowMaxDist;
                 if (!force && now - streamingDebugLastUpdate < 120) return;
                 streamingDebugLastUpdate = now;
 
+                unregisterTransparentSubtree(streamingDebugGroup);
                 streamingDebugGroup.clear();
                 const groundY = Math.max(-5, localPos.y - 0.85);
                 const addRing = (radius, material) => {
@@ -5455,6 +5730,7 @@ uniform float uShadowMaxDist;
                     ring.scale.set(radius, 1, radius);
                     ring.userData.excludeFromContours = true;
                     ring.renderOrder = 19;
+                    syncRenderableLayers(ring);
                     streamingDebugGroup.add(ring);
                 };
                 addRing(FOG_CONFIG.fogStart, streamingDebugMats.ringFogStart);
@@ -5466,6 +5742,7 @@ uniform float uShadowMaxDist;
                 camMarker.position.copy(camera.position);
                 camMarker.userData.excludeFromContours = true;
                 camMarker.renderOrder = 21;
+                syncRenderableLayers(camMarker);
                 streamingDebugGroup.add(camMarker);
 
                 for (const region of worldStreaming.getDebugRegions()) {
@@ -5479,6 +5756,7 @@ uniform float uShadowMaxDist;
                     box.scale.set(b.maxX - b.minX, b.maxY - b.minY, b.maxZ - b.minZ);
                     box.userData.excludeFromContours = true;
                     box.renderOrder = 18;
+                    syncRenderableLayers(box);
                     streamingDebugGroup.add(box);
                 }
 
@@ -5494,6 +5772,7 @@ uniform float uShadowMaxDist;
                     box.scale.set(Math.max(0.05, b.max.x - b.min.x), Math.max(0.05, b.max.y - b.min.y), Math.max(0.05, b.max.z - b.min.z));
                     box.userData.excludeFromContours = true;
                     box.renderOrder = 19;
+                    syncRenderableLayers(box);
                     streamingDebugGroup.add(box);
 
                     if (fade < 0.999 && group.userData.nearestPoint) {
@@ -5501,6 +5780,7 @@ uniform float uShadowMaxDist;
                         marker.position.copy(group.userData.nearestPoint);
                         marker.userData.excludeFromContours = true;
                         marker.renderOrder = 21;
+                        syncRenderableLayers(marker);
                         streamingDebugGroup.add(marker);
                     }
                 }
@@ -5514,6 +5794,7 @@ uniform float uShadowMaxDist;
                     updateStreamingDebugVisuals(true);
                     showToast('Showing world streaming & fog debug visuals.');
                 } else {
+                    unregisterTransparentSubtree(streamingDebugGroup);
                     streamingDebugGroup.clear();
                     streamingDebugGroup.visible = false;
                     setDebugLightsEnabled(false);
@@ -5556,6 +5837,7 @@ uniform float uShadowMaxDist;
                     return dx * dx + dy * dy + dz * dz <= radius * radius;
                 });
 
+                unregisterTransparentSubtree(collisionDebugGroup);
                 collisionDebugGroup.clear();
                 for (const collider of nearby) {
                     let width, height, depth, x, y, z, yaw = 0;
@@ -5575,6 +5857,8 @@ uniform float uShadowMaxDist;
                     box.rotation.y = yaw;
                     box.scale.set(width, height, depth);
                     box.renderOrder = 20;
+                    box.userData.excludeFromContours = true;
+                    syncRenderableLayers(box);
                     collisionDebugGroup.add(box);
                 }
             }
@@ -5596,6 +5880,7 @@ uniform float uShadowMaxDist;
                     updateCollisionDebugBoxes(true);
                     showToast(`Showing collision boxes within ${collisionDebugRange} units.`);
                 } else {
+                    unregisterTransparentSubtree(collisionDebugGroup);
                     collisionDebugGroup.clear();
                     collisionDebugGroup.visible = false;
                     showToast('Hid collision boxes.');
@@ -5681,6 +5966,7 @@ uniform float uShadowMaxDist;
                 mesh.castShadow = true;
                 mesh.userData.socketId = playerData.id;
                 mesh.userData.uObjectFade = fadeUniform;
+                syncRenderableLayers(mesh);
                 scene.add(mesh);
                 const remote = {
                     mesh,
@@ -7277,6 +7563,8 @@ uniform float uShadowMaxDist;
             const statsFrame = document.getElementById('stats-frame');
             const statsDraws = document.getElementById('stats-draws');
             const statsClientStream = document.getElementById('stats-client-stream');
+            const statsRenderDetail = document.getElementById('stats-render-detail');
+            const statsPassDetail = document.getElementById('stats-pass-detail');
             const statsServerStream = document.getElementById('stats-server-stream');
             let statsVisible = false;
             let statsDetailed = false;
@@ -7327,10 +7615,64 @@ uniform float uShadowMaxDist;
                 publicTypingVisible = false;
             }
 
+            function sampleSceneNodeMetrics(force = false) {
+                const now = performance.now();
+                const sn = streamingRuntimeStats.sceneNodes;
+                if (!force && now - sn.lastSampleAt < 500) return sn;
+                sn.lastSampleAt = now;
+                let totalNodes = 0;
+                let visibleMeshes = 0;
+                let hiddenMeshes = 0;
+                const uniqueMats = new Set();
+                scene.traverse((node) => {
+                    totalNodes++;
+                    if (node.isMesh) {
+                        if (node.visible) visibleMeshes++;
+                        else hiddenMeshes++;
+                        const mats = Array.isArray(node.material) ? node.material : [node.material];
+                        for (const mat of mats) if (mat) uniqueMats.add(mat);
+                    }
+                });
+                let overlayNodes = 0;
+                foregroundOverlayScene.traverse(() => { overlayNodes++; });
+                textOverlayScene.traverse(() => { overlayNodes++; });
+                sn.totalNodes = totalNodes;
+                sn.visibleMeshes = visibleMeshes;
+                sn.hiddenMeshes = hiddenMeshes;
+                sn.occupiedProxyMeshes = anchorSurfaceMeshes.length;
+                sn.uniqueMaterials = uniqueMats.size;
+                sn.overlayNodes = overlayNodes;
+                return sn;
+            }
+
+            function recordFrameTimingStats(frameMs) {
+                streamingRuntimeStats.lastFrameMs = frameMs;
+                const recent = streamingRuntimeStats.recentFrameMs;
+                recent.push(frameMs);
+                if (recent.length > 60) recent.shift();
+                let sum = 0;
+                for (let i = 0; i < recent.length; i++) sum += recent[i];
+                streamingRuntimeStats.avgFrameMs = Math.round((sum / recent.length) * 100) / 100;
+                if (frameMs > streamingRuntimeStats.recentSpikeMaxMs) {
+                    streamingRuntimeStats.recentSpikeMaxMs = frameMs;
+                }
+                const now = performance.now();
+                if (now - streamingRuntimeStats.lastSpikeResetAt >= 2000) {
+                    streamingRuntimeStats.spikeFrameMs = Math.round(streamingRuntimeStats.recentSpikeMaxMs * 100) / 100;
+                    streamingRuntimeStats.recentSpikeMaxMs = frameMs;
+                    streamingRuntimeStats.lastSpikeResetAt = now;
+                } else {
+                    streamingRuntimeStats.spikeFrameMs = Math.round(
+                        Math.max(streamingRuntimeStats.spikeFrameMs, streamingRuntimeStats.recentSpikeMaxMs) * 100
+                    ) / 100;
+                }
+            }
+
             function getPerformanceMetrics() {
                 const streamMetrics = worldStreaming.getMetrics();
                 const renderInfo = renderer.info?.render || {};
                 const memoryInfo = renderer.info?.memory || {};
+                const sceneNodes = sampleSceneNodeMetrics(false);
                 const jsHeapMb = performance?.memory?.usedJSHeapSize
                     ? Math.round((performance.memory.usedJSHeapSize / (1024 * 1024)) * 10) / 10
                     : null;
@@ -7339,6 +7681,8 @@ uniform float uShadowMaxDist;
                         fps: statsFpsValue,
                         pingMs: statsPingValue,
                         frameTimeMs: Math.round(streamingRuntimeStats.lastFrameMs * 100) / 100,
+                        avgFrameTimeMs: streamingRuntimeStats.avgFrameMs,
+                        frameSpikeMs: streamingRuntimeStats.spikeFrameMs,
                         loadedObjectCount: objectsById.size,
                         visibleObjectCount: streamingRuntimeStats.visibleObjectCount,
                         fadingObjectCount: streamingRuntimeStats.fadingObjectCount,
@@ -7352,9 +7696,31 @@ uniform float uShadowMaxDist;
                         drawCalls: streamingRuntimeStats.lastRenderCalls || renderInfo.calls || 0,
                         triangles: streamingRuntimeStats.lastRenderTriangles || renderInfo.triangles || 0,
                         geometries: memoryInfo.geometries ?? 0,
+                        materials: sceneNodes.uniqueMaterials,
                         textures: memoryInfo.textures ?? 0,
+                        programs: renderer.info?.programs?.length ?? 0,
                         jsHeapMb,
+                        resolution: {
+                            viewportWidth: window.innerWidth,
+                            viewportHeight: window.innerHeight,
+                            renderWidth: canvas.width,
+                            renderHeight: canvas.height,
+                            nativeDpr: window.devicePixelRatio || 1,
+                            effectiveDpr: renderer.getPixelRatio(),
+                            maxPixelRatio: RENDER_DEBUG.maxPixelRatio,
+                        },
+                        sceneNodes: {
+                            total: sceneNodes.totalNodes,
+                            visibleMeshes: sceneNodes.visibleMeshes,
+                            hiddenMeshes: sceneNodes.hiddenMeshes,
+                            occupiedProxyMeshes: sceneNodes.occupiedProxyMeshes,
+                            overlayNodes: sceneNodes.overlayNodes,
+                        },
+                        passStats: Object.fromEntries(
+                            Object.entries(streamingRuntimeStats.passStats).map(([k, v]) => [k, { ...v }])
+                        ),
                     },
+                    renderDebug: { ...RENDER_DEBUG },
                     server: streamingRuntimeStats.lastServerMetrics,
                     fogConfig: { ...FOG_CONFIG },
                     streamingConfig: { ...STREAMING_CONFIG },
@@ -7369,13 +7735,31 @@ uniform float uShadowMaxDist;
                 statsFps.textContent = `FPS: ${c.fps || '--'}`;
                 statsPing.textContent = `Ping: ${c.pingMs == null ? '--' : `${c.pingMs} ms`}`;
                 if (!statsDetailed) return;
-                if (statsFrame) statsFrame.textContent = `Frame: ${c.frameTimeMs.toFixed(1)} ms`;
+                if (statsFrame) statsFrame.textContent = `Frame: ${c.avgFrameTimeMs.toFixed(1)}ms (spike ${c.frameSpikeMs.toFixed(1)}ms)`;
                 if (statsDraws) statsDraws.textContent = `Draws: ${c.drawCalls} (${c.triangles} tris)`;
                 if (statsClientStream) {
                     const memLabel = c.jsHeapMb != null ? `${c.jsHeapMb} MB` : `${c.geometries}G/${c.textures}T`;
                     statsClientStream.textContent =
                         `Objs: ${c.visibleObjectCount}/${c.loadedObjectCount} (Fade:${c.fadingObjectCount}) | ` +
                         `Regions: ${c.loadedRegionCount} (+${c.pendingRequestCount}) | Mem: ${memLabel}`;
+                }
+                if (statsRenderDetail) {
+                    const r = c.resolution;
+                    const n = c.sceneNodes;
+                    statsRenderDetail.textContent =
+                        `Res: ${r.renderWidth}x${r.renderHeight} (DPR ${r.effectiveDpr.toFixed(2)}/${r.nativeDpr.toFixed(2)}) | ` +
+                        `Nodes: ${n.total} (Vis:${n.visibleMeshes} Hid:${n.hiddenMeshes} Prox:${n.occupiedProxyMeshes}) | ` +
+                        `G/M/T/P: ${c.geometries}/${c.materials}/${c.textures}/${c.programs}`;
+                }
+                if (statsPassDetail) {
+                    const p = c.passStats;
+                    statsPassDetail.textContent =
+                        `Passes(c/ms): Opaque ${p.opaque?.calls ?? 0}/${p.opaque?.ms ?? 0} | ` +
+                        `Contour ${p.contour?.calls ?? 0}/${p.contour?.ms ?? 0} | ` +
+                        `Cloud ${p.clouds?.calls ?? 0}/${p.clouds?.ms ?? 0} | ` +
+                        `Trans ${p.transparent?.calls ?? 0}/${p.transparent?.ms ?? 0} | ` +
+                        `FG ${p.foreground?.calls ?? 0}/${p.foreground?.ms ?? 0} | ` +
+                        `Post ${(p.bloom?.calls ?? 0) + (p.smaa?.calls ?? 0)}/${((p.bloom?.ms ?? 0) + (p.smaa?.ms ?? 0)).toFixed(1)}`;
                 }
                 if (statsServerStream) {
                     if (s) {
@@ -7407,7 +7791,7 @@ uniform float uShadowMaxDist;
                 statsVisible = Boolean(visible);
                 statsDetailed = statsVisible && Boolean(detailed);
                 gameStats.hidden = !statsVisible;
-                for (const el of [statsFrame, statsDraws, statsClientStream, statsServerStream]) {
+                for (const el of [statsFrame, statsDraws, statsClientStream, statsRenderDetail, statsPassDetail, statsServerStream]) {
                     if (el) el.hidden = !statsDetailed;
                 }
                 if (statsPingInterval) {
@@ -8308,9 +8692,42 @@ uniform float uShadowMaxDist;
                     const buildCommand = explicitSubmit && /^place\b/i.test(commandText);
                     const repeatCommand = explicitSubmit && /^repeat\b/i.test(commandText);
                     const removeCommand = explicitSubmit && /^remove\b/i.test(commandText);
+                    const renderDebugMatch = explicitSubmit && commandText.match(/^render\s+([a-z]+)(?:\s+(on|off))?$/i);
                     if (showStatsMatch) {
                         clearPublicTyping();
                         setStatsVisible(true, { detailed: Boolean(showStatsMatch[1]) });
+                    } else if (renderDebugMatch) {
+                        clearPublicTyping();
+                        const arg = renderDebugMatch[1].toLowerCase();
+                        const mode = renderDebugMatch[2]?.toLowerCase();
+                        if (arg === 'reset') {
+                            setRenderDebug({ ...DEFAULT_RENDER_DEBUG, maxPixelRatio: RENDER_DEBUG.maxPixelRatio });
+                            showToast('Render debug toggles reset.');
+                        } else {
+                            const keyMap = {
+                                celestial: 'celestialShadows',
+                                artificial: 'artificialShadows',
+                                outlines: 'contourOutlines',
+                                contour: 'contourOutlines',
+                                clouds: 'clouds',
+                                godrays: 'godRays',
+                                bloom: 'bloom',
+                                aa: 'antialiasing',
+                                smaa: 'antialiasing',
+                                fade: 'distanceFading',
+                                fog: 'distanceFading',
+                                transparent: 'transparentPass',
+                                foreground: 'foregroundOverlay',
+                            };
+                            const mapped = keyMap[arg];
+                            if (mapped) {
+                                const nextVal = mode ? mode === 'on' : !RENDER_DEBUG[mapped];
+                                setRenderDebug({ [mapped]: nextVal });
+                                showToast(`${mapped}: ${nextVal ? 'ON' : 'OFF'}`);
+                            } else {
+                                showToast('Unknown render toggle.');
+                            }
+                        }
                     } else if (hideStatsCommand) {
                         clearPublicTyping();
                         setStatsVisible(false);
@@ -8852,6 +9269,7 @@ uniform float uShadowMaxDist;
             // Occupancy proxies provide the build ray targets; visible meshes are not raycast targets.
             const raycaster = new THREE.Raycaster();
             raycaster.far = 30;
+            raycaster.layers.enable(RENDER_LAYER_TRANSPARENT);
             const PLAYER_REACH = 15; // Build interactions reach twice as far as before.
             const PLAYER_INTERACTION_RANGE = 22.5; // Player profile targeting reach is three times the original range.
             const surfaceGridMaterial = new THREE.ShaderMaterial({
@@ -8911,40 +9329,97 @@ uniform float uShadowMaxDist;
                 }
             }
 
+            const _buildRayCenterNdc = new THREE.Vector2(0, 0);
+            const _buildRayPlayerPos = new THREE.Vector3();
             function getTargetBuildSurface() {
-                raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
-                const targets = [...occupiedCellMeshes.values(), ...anchorSurfaceMeshes];
-                for (const hit of raycaster.intersectObjects(targets, false)) {
-                    const distFromPlayer = hit.point.distanceTo(new THREE.Vector3(localPos.x, localPos.y, localPos.z));
-                    if (distFromPlayer > PLAYER_REACH) continue;
-                    const normal = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
-                    const axes = [normal.x, normal.y, normal.z];
-                    let axis = 0;
-                    if (Math.abs(axes[1]) > Math.abs(axes[axis])) axis = 1;
-                    if (Math.abs(axes[2]) > Math.abs(axes[axis])) axis = 2;
-                    normal.set(0, 0, 0);
-                    if (axis === 0) normal.x = Math.sign(axes[axis]);
-                    else if (axis === 1) normal.y = Math.sign(axes[axis]);
-                    else normal.z = Math.sign(axes[axis]);
-                    const ud = hit.object.userData;
-                    if (ud.isAnchorSurface) {
+                raycaster.setFromCamera(_buildRayCenterNdc, camera);
+                _buildRayPlayerPos.set(localPos.x, localPos.y, localPos.z);
+
+                let bestAnchorTarget = null;
+                if (anchorSurfaceMeshes.length > 0) {
+                    for (const hit of raycaster.intersectObjects(anchorSurfaceMeshes, false)) {
+                        if (hit.point.distanceTo(_buildRayPlayerPos) > PLAYER_REACH) continue;
+                        const normal = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+                        const axes = [normal.x, normal.y, normal.z];
+                        let axis = 0;
+                        if (Math.abs(axes[1]) > Math.abs(axes[axis])) axis = 1;
+                        if (Math.abs(axes[2]) > Math.abs(axes[axis])) axis = 2;
+                        normal.set(0, 0, 0);
+                        if (axis === 0) normal.x = Math.sign(axes[axis]);
+                        else if (axis === 1) normal.y = Math.sign(axes[axis]);
+                        else normal.z = Math.sign(axes[axis]);
+                        const ud = hit.object.userData;
                         const insidePoint = hit.point.clone().addScaledVector(normal, -0.001);
-                        const hitCell = new THREE.Vector3(
-                            Math.round(insidePoint.x / GRID_CELL_SIZE) * GRID_CELL_SIZE,
-                            Math.round(insidePoint.y / GRID_CELL_SIZE) * GRID_CELL_SIZE,
-                            Math.round(insidePoint.z / GRID_CELL_SIZE) * GRID_CELL_SIZE
+                        const anchorCellX = Math.round(insidePoint.x / GRID_CELL_SIZE);
+                        const anchorCellY = Math.round(insidePoint.y / GRID_CELL_SIZE);
+                        const anchorCellZ = Math.round(insidePoint.z / GRID_CELL_SIZE);
+                        const hitCellPos = new THREE.Vector3(
+                            anchorCellX * GRID_CELL_SIZE,
+                            anchorCellY * GRID_CELL_SIZE,
+                            anchorCellZ * GRID_CELL_SIZE
                         );
-                        return { hit, normal, objectId: ud.objectId, cell: {
-                            x: Math.round(insidePoint.x / GRID_CELL_SIZE) + normal.x,
-                            y: Math.round(insidePoint.y / GRID_CELL_SIZE) + normal.y,
-                            z: Math.round(insidePoint.z / GRID_CELL_SIZE) + normal.z,
-                        }, hitCellPosition: hitCell };
+                        bestAnchorTarget = {
+                            hit,
+                            normal,
+                            objectId: ud.objectId,
+                            cell: {
+                                x: anchorCellX + normal.x,
+                                y: anchorCellY + normal.y,
+                                z: anchorCellZ + normal.z,
+                            },
+                            hitCell: { cellX: anchorCellX, cellY: anchorCellY, cellZ: anchorCellZ },
+                            hitCellPosition: hitCellPos,
+                        };
+                        break;
                     }
-                    return { hit, normal, objectId: ud.objectId, cell: {
-                        x: ud.cellX + normal.x, y: ud.cellY + normal.y, z: ud.cellZ + normal.z,
-                    }, hitCellPosition: hit.object.position };
                 }
-                return null;
+
+                const maxDdaDist = Math.min(
+                    raycaster.far,
+                    raycaster.ray.origin.distanceTo(_buildRayPlayerPos) + PLAYER_REACH + 0.5,
+                    bestAnchorTarget ? bestAnchorTarget.hit.distance : Infinity
+                );
+                const gridHit = raycastOccupiedGrid({
+                    origin: raycaster.ray.origin,
+                    direction: raycaster.ray.direction,
+                    maxDistance: maxDdaDist,
+                    cellSize: GRID_CELL_SIZE,
+                    getCellObjectId: (gx, gy, gz) => occupiedCellToObject.get(blockKey(gx, gy, gz)) ?? null,
+                    acceptHit: (objectId, _gx, _gy, _gz, px, py, pz) => {
+                        const obj = objectsById.get(objectId);
+                        if (!obj || obj.type === 'world_anchor' || objectDefinitions.get(obj.type)?.isAnchor) {
+                            return false;
+                        }
+                        const dx = px - _buildRayPlayerPos.x;
+                        const dy = py - _buildRayPlayerPos.y;
+                        const dz = pz - _buildRayPlayerPos.z;
+                        return (dx * dx + dy * dy + dz * dz) <= PLAYER_REACH * PLAYER_REACH;
+                    },
+                });
+
+                if (gridHit && (!bestAnchorTarget || gridHit.distance <= bestAnchorTarget.hit.distance)) {
+                    const normal = new THREE.Vector3(gridHit.normal.x, gridHit.normal.y, gridHit.normal.z);
+                    return {
+                        hit: {
+                            distance: gridHit.distance,
+                            point: new THREE.Vector3(gridHit.point.x, gridHit.point.y, gridHit.point.z),
+                        },
+                        normal,
+                        objectId: gridHit.objectId,
+                        cell: {
+                            x: gridHit.cellX + gridHit.normal.x,
+                            y: gridHit.cellY + gridHit.normal.y,
+                            z: gridHit.cellZ + gridHit.normal.z,
+                        },
+                        hitCell: { cellX: gridHit.cellX, cellY: gridHit.cellY, cellZ: gridHit.cellZ },
+                        hitCellPosition: new THREE.Vector3(
+                            gridHit.cellCenter.x,
+                            gridHit.cellCenter.y,
+                            gridHit.cellCenter.z
+                        ),
+                    };
+                }
+                return bestAnchorTarget;
             }
 
             function getTargetPlayer() {
@@ -9136,6 +9611,8 @@ uniform float uShadowMaxDist;
                 group.userData.doorActiveAction = targetAction;
                 group.userData.doorActiveKind = isOpening ? 'open' : (closeClip ? 'close' : 'open');
                 group.userData.doorIsOpen = isOpening;
+                activeAnimationGroups.add(group);
+                visibilityDirtyObjectIds.add(object.id);
             }
 
             function rebaseDoorPrediction(object, queue, authoritativeOpen) {
@@ -9348,6 +9825,12 @@ uniform float uShadowMaxDist;
                 return { cell: requestedCell, valid: false, reason: original.reason, corrected: false };
             }
 
+            const _hlUnitZVec = new THREE.Vector3(0, 0, 1);
+            const _hlInvGridQuat = new THREE.Quaternion();
+            const _hlLocalHitVec = new THREE.Vector3();
+            const _hlSnappedGridVec = new THREE.Vector3();
+            const _hlGridPointPosVec = new THREE.Vector3();
+            const _hlCorrectionGridVec = new THREE.Vector3();
             function updateInteractionHighlights() {
                 const canTarget = pointerLocked && !chatMode;
                 const interactionTarget = canTarget && !buildMode ? getTargetInteractable() : null;
@@ -9372,23 +9855,23 @@ uniform float uShadowMaxDist;
                 updatePlacementGhost(surfaceWins && !removeMode && placement ? placement.cell : null, Boolean(placement?.valid));
                 if (surfaceWins) {
                     const normal = surface.normal;
-                    surfaceGrid.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
+                    surfaceGrid.quaternion.setFromUnitVectors(_hlUnitZVec, normal);
                     nearestGridPoint.quaternion.copy(surfaceGrid.quaternion);
                     const hitCell = surface.hitCellPosition || surface.hit.object.position;
                     surfaceGrid.position.copy(hitCell).addScaledVector(normal, GRID_CELL_SIZE / 2 + 0.006);
-                    const gridQuaternionInverse = surfaceGrid.quaternion.clone().invert();
-                    const localHit = surface.hit.point.clone().sub(surfaceGrid.position).applyQuaternion(gridQuaternionInverse);
-                    const snappedGridPoint = new THREE.Vector3(
+                    _hlInvGridQuat.copy(surfaceGrid.quaternion).invert();
+                    const localHit = _hlLocalHitVec.copy(surface.hit.point).sub(surfaceGrid.position).applyQuaternion(_hlInvGridQuat);
+                    _hlSnappedGridVec.set(
                         Math.round(localHit.x / GRID_CELL_SIZE) * GRID_CELL_SIZE,
                         Math.round(localHit.y / GRID_CELL_SIZE) * GRID_CELL_SIZE,
                         0.009
                     );
-                    const gridPointPosition = snappedGridPoint.clone()
+                    const gridPointPosition = _hlGridPointPosVec.copy(_hlSnappedGridVec)
                         .applyQuaternion(surfaceGrid.quaternion)
                         .add(surfaceGrid.position);
                     nearestGridPoint.position.copy(gridPointPosition);
                     if (placement) {
-                        const correctionOnGrid = new THREE.Vector3(
+                        _hlCorrectionGridVec.set(
                             (placement.cell.x - surface.cell.x) * GRID_CELL_SIZE,
                             (placement.cell.y - surface.cell.y) * GRID_CELL_SIZE,
                             (placement.cell.z - surface.cell.z) * GRID_CELL_SIZE
@@ -9396,7 +9879,7 @@ uniform float uShadowMaxDist;
                         // The sphere represents the corrected placement cell,
                         // so preserve the helper's full 3D cell offset even
                         // when it moves away from the visible grid plane.
-                        objectOriginPoint.position.copy(gridPointPosition).add(correctionOnGrid);
+                        objectOriginPoint.position.copy(gridPointPosition).add(_hlCorrectionGridVec);
                     }
                     surfaceGridMaterial.uniforms.uHit.value.set(localHit.x, localHit.y);
                 }
@@ -9437,16 +9920,15 @@ uniform float uShadowMaxDist;
                 if (!buildMode || !target) return;
                 e.preventDefault();
                 if (removeMode) {
-                    const hitCell = target.hit.object.userData;
-                    const object = objectsById.get(hitCell.objectId);
+                    const object = objectsById.get(target.objectId);
                     if (object?.type === 'world_anchor' || objectDefinitions.get(object?.type)?.isAnchor) {
                         showToast("The world anchor can't be removed.");
                         return;
                     }
                     requestObjectRemoval(object, {
-                        x: hitCell.cellX,
-                        y: hitCell.cellY,
-                        z: hitCell.cellZ,
+                        x: target.hitCell.cellX,
+                        y: target.hitCell.cellY,
+                        z: target.hitCell.cellZ,
                     });
                     return;
                 }
@@ -9655,6 +10137,37 @@ uniform float uShadowMaxDist;
 
             window.respawnPlayer = handlePlayerDeath;
 
+            function renderFrameWithStats(frameStartedAt) {
+                for (const [name, pass] of PASS_NAMES) {
+                    if (!pass.enabled) {
+                        const entry = passStats[name];
+                        entry.calls = 0;
+                        entry.triangles = 0;
+                        entry.ms = 0;
+                        entry.enabled = false;
+                    }
+                }
+                renderer.info.reset();
+                composer.render();
+                const previousAutoClear = renderer.autoClear;
+                renderer.autoClear = false;
+                renderer.clearDepth();
+                const textCallsBefore = renderer.info.render.calls;
+                const textTrisBefore = renderer.info.render.triangles;
+                const textStartedAt = performance.now();
+                renderer.render(textOverlayScene, camera);
+                passStats.textOverlay.calls = renderer.info.render.calls - textCallsBefore;
+                passStats.textOverlay.triangles = renderer.info.render.triangles - textTrisBefore;
+                passStats.textOverlay.ms = Math.round((performance.now() - textStartedAt) * 100) / 100;
+                renderer.autoClear = previousAutoClear;
+                streamingRuntimeStats.lastRenderCalls = renderer.info.render.calls;
+                streamingRuntimeStats.lastRenderTriangles = renderer.info.render.triangles;
+                recordFrameTimingStats(Math.max(0, performance.now() - frameStartedAt));
+            }
+
+            const hudCoordsEl = document.getElementById('hud-coords');
+            let lastHudCoordsText = '';
+
             function animate() {
                 requestAnimationFrame(animate);
                 const frameStartedAt = performance.now();
@@ -9670,8 +10183,19 @@ uniform float uShadowMaxDist;
                 }
 
                 const dt = clock.getDelta();
-                for (const group of objectVisualMeshes.values()) {
-                    group.userData.animationMixer?.update(dt);
+                for (const group of activeAnimationGroups) {
+                    const mixer = group.userData.animationMixer;
+                    if (!mixer) {
+                        activeAnimationGroups.delete(group);
+                        continue;
+                    }
+                    mixer.update(dt);
+                    group.userData.boundsDirty = true;
+                    if (group.userData.objectId) visibilityDirtyObjectIds.add(group.userData.objectId);
+                    const activeAction = group.userData.doorActiveAction;
+                    if (!activeAction || activeAction.paused) {
+                        activeAnimationGroups.delete(group);
+                    }
                 }
 
                 if (!isPlayableReady()) {
@@ -9696,16 +10220,7 @@ uniform float uShadowMaxDist;
                     updateStreamingDebugVisuals();
                     updateDebugLightMarkers();
                     if (directionDebugEnabled) directionDebugGroup.position.set(localPos.x, localPos.y, localPos.z);
-                    renderer.info.reset();
-                    composer.render();
-                    const previousAutoClear = renderer.autoClear;
-                    renderer.autoClear = false;
-                    renderer.clearDepth();
-                    renderer.render(textOverlayScene, camera);
-                    renderer.autoClear = previousAutoClear;
-                    streamingRuntimeStats.lastRenderCalls = renderer.info.render.calls;
-                    streamingRuntimeStats.lastRenderTriangles = renderer.info.render.triangles;
-                    streamingRuntimeStats.lastFrameMs = Math.max(0, performance.now() - frameStartedAt);
+                    renderFrameWithStats(frameStartedAt);
                     return;
                 }
 
@@ -9875,24 +10390,17 @@ uniform float uShadowMaxDist;
                 updateBuildMarkerScreenSize();
 
                 // --- UPDATE HUD ---
-                const hudCoords = document.getElementById('hud-coords');
-                if (hudCoords) {
-                    hudCoords.textContent =
-                        `x: ${localPos.x.toFixed(1)} | y: ${localPos.y.toFixed(1)} | z: ${localPos.z.toFixed(1)}`;
+                if (hudCoordsEl) {
+                    const nextCoordsText = `x: ${localPos.x.toFixed(1)} | y: ${localPos.y.toFixed(1)} | z: ${localPos.z.toFixed(1)}`;
+                    if (nextCoordsText !== lastHudCoordsText) {
+                        lastHudCoordsText = nextCoordsText;
+                        hudCoordsEl.textContent = nextCoordsText;
+                    }
                 }
 
                 syncCameraAndAtmosphereRenderState(dt);
 
-                renderer.info.reset();
-                composer.render();
-                const previousAutoClear = renderer.autoClear;
-                renderer.autoClear = false;
-                renderer.clearDepth();
-                renderer.render(textOverlayScene, camera);
-                renderer.autoClear = previousAutoClear;
-                streamingRuntimeStats.lastRenderCalls = renderer.info.render.calls;
-                streamingRuntimeStats.lastRenderTriangles = renderer.info.render.triangles;
-                streamingRuntimeStats.lastFrameMs = Math.max(0, performance.now() - frameStartedAt);
+                renderFrameWithStats(frameStartedAt);
             }
 
             animate();
@@ -9909,11 +10417,7 @@ uniform float uShadowMaxDist;
 
             // Handle window resize.
             window.addEventListener('resize', () => {
-                camera.aspect = window.innerWidth / window.innerHeight;
-                camera.updateProjectionMatrix();
-                csm.updateFrustums();
-                renderer.setSize(window.innerWidth, window.innerHeight);
-                composer.setSize(window.innerWidth, window.innerHeight);
+                applyRendererResolution();
             });
 
             }); // end return new Promise((resolveGameReady) =>
