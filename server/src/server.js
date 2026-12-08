@@ -94,7 +94,7 @@ app.get("/health", (req, res) => {
 
 const DEFAULT_WORLD_SLUG = "somewhere";
 const DEFAULT_WORLD_NAME = "Somewhere";
-const DEFAULT_WORLD_PROTECTED_RADIUS = 10;
+const DEFAULT_WORLD_PROTECTED_RADIUS = 50;
 const DEFAULT_SKY_COLOR = "#f5a3bf";
 const RESERVED_WORLD_NAMES = new Set(["center"]);
 const COLLISION_WARM_INTERVAL_MS = Number(process.env.WORLD_COLLISION_WARM_INTERVAL_MS) || 250;
@@ -161,6 +161,11 @@ async function ensureDefaultWorld() {
                 celShading: true,
                 outlines: true,
             },
+        });
+    } else if (record.protectedRadius !== DEFAULT_WORLD_PROTECTED_RADIUS) {
+        record = await prisma.world.update({
+            where: { id: record.id },
+            data: { protectedRadius: DEFAULT_WORLD_PROTECTED_RADIUS },
         });
     }
     defaultWorld = record;
@@ -322,6 +327,23 @@ async function saveWorldPosition(userId, worldId, position) {
         create: { userId, worldId, x: position.x, y: position.y, z: position.z },
         update: { x: position.x, y: position.y, z: position.z },
     });
+}
+
+async function persistPlayerPosition(player, position, sessionUser = null) {
+    const savedPosition = { x: position.x, y: position.y, z: position.z };
+    const userPosition = {
+        lastWorldId: player.worldId,
+        posX: savedPosition.x,
+        posY: savedPosition.y,
+        posZ: savedPosition.z,
+        hasSpawned: true,
+    };
+    await Promise.all([
+        saveWorldPosition(player.userId, player.worldId, savedPosition),
+        prisma.user.update({ where: { id: player.userId }, data: userPosition }),
+    ]);
+    if (sessionUser) Object.assign(sessionUser, userPosition);
+    return savedPosition;
 }
 
 // Map: userId -> Set of socketId (real-time presence)
@@ -1042,10 +1064,18 @@ io.on("connection", async (socket) => {
             console.error("[World chunks] respawn prefetch failed:", error.message);
         }
         revivePlayer(p, spawnPosition);
+        let saved = true;
+        try {
+            await persistPlayerPosition(p, p.position, socket.request.user);
+        } catch (err) {
+            saved = false;
+            console.error(`Failed to save respawn position for ${p.name}:`, err);
+        }
 
         socket.emit("player:respawn_confirmed", {
             position: { x: p.physics.position.x, y: p.physics.position.y, z: p.physics.position.z },
             velocity: { x: 0, y: 0, z: 0 },
+            saved,
         });
 
         console.log(`${p.name} respawned in ${currentWorld.name} at (${spawnPosition.x}, ${spawnPosition.y}, ${spawnPosition.z})`);
@@ -1063,12 +1093,20 @@ io.on("connection", async (socket) => {
             console.error("[World chunks] center prefetch failed:", error.message);
         }
         revivePlayer(p, spawnPosition);
+        let saved = true;
+        try {
+            await persistPlayerPosition(p, p.position, socket.request.user);
+        } catch (err) {
+            saved = false;
+            console.error(`Failed to save centered position for ${p.name}:`, err);
+        }
 
-        socket.emit("player:centered", {
-            position: spawnPosition,
+        socket.emit("player:respawn_confirmed", {
+            position: { x: p.physics.position.x, y: p.physics.position.y, z: p.physics.position.z },
             velocity: { x: 0, y: 0, z: 0 },
+            saved,
         });
-        console.log(`${p.name} centered in ${currentWorld.name} at (${spawnPosition.x}, ${spawnPosition.y}, ${spawnPosition.z})`);
+        console.log(`${p.name} respawned at the center of ${currentWorld.name} (${spawnPosition.x}, ${spawnPosition.y}, ${spawnPosition.z})`);
     });
 
     // --------------------------------------------------
@@ -1085,6 +1123,38 @@ io.on("connection", async (socket) => {
                 action: "movement_input",
                 reason: "Invalid movement input.",
             });
+        }
+    });
+
+    socket.on("player:save_position", async (data, acknowledge) => {
+        const p = players.get(socket.id);
+        if (!p) {
+            if (typeof acknowledge === "function") {
+                acknowledge({ success: false, message: "Player session is unavailable." });
+            }
+            return;
+        }
+
+        const inputSequence = Number.isSafeInteger(data?.inputSequence) ? data.inputSequence : -1;
+        const deadline = Date.now() + 2000;
+        while (inputSequence >= 0 && p.lastProcessedSeq < inputSequence && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        if (inputSequence >= 0 && p.lastProcessedSeq < inputSequence) {
+            if (typeof acknowledge === "function") {
+                acknowledge({ success: false, message: "Your position is still syncing. Try again." });
+            }
+            return;
+        }
+
+        try {
+            const position = await persistPlayerPosition(p, p.position, socket.request.user);
+            if (typeof acknowledge === "function") acknowledge({ success: true, position });
+        } catch (err) {
+            console.error(`Failed to save position for ${p.name}:`, err);
+            if (typeof acknowledge === "function") {
+                acknowledge({ success: false, message: "Couldn't save your position. Try again." });
+            }
         }
     });
 

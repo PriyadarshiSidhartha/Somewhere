@@ -2496,9 +2496,11 @@
                         type: THREE.UnsignedByteType,
                         minFilter: THREE.LinearFilter,
                         magFilter: THREE.LinearFilter,
-                        depthBuffer: false,
+                        depthBuffer: true,
                         stencilBuffer: false,
                     });
+                    this.cloudTarget.depthTexture = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
+                    this.cloudTarget.depthTexture.format = THREE.DepthFormat;
                     this.godRaySourceTarget = new THREE.WebGLRenderTarget(1, 1, {
                         format: THREE.RGBAFormat,
                         type: THREE.UnsignedByteType,
@@ -2538,6 +2540,7 @@
                             uCoverage: { value: 0.72 },
                             uCloudThickness: { value: 1.0 },
                             uTime: { value: 0 },
+                            uViewProjection: { value: new THREE.Matrix4() },
                         },
                         vertexShader: `
                             out vec2 vUv;
@@ -2549,7 +2552,7 @@
                         fragmentShader: CLOUDS_FRAGMENT_SHADER,
                         transparent: false,
                         depthTest: false,
-                        depthWrite: false,
+                        depthWrite: true,
                         toneMapped: false,
                     });
                     this.compositeMaterial = new THREE.ShaderMaterial({
@@ -2830,6 +2833,10 @@
                     this.inverseViewProjection.multiplyMatrices(this.camera.matrixWorld, this.camera.projectionMatrixInverse);
                     this.cloudMaterial.uniforms.uInverseViewProjection.value.copy(this.inverseViewProjection);
                     this.cloudMaterial.uniforms.uCameraPosition.value.copy(this.camera.position);
+                    this.cloudMaterial.uniforms.uViewProjection.value.multiplyMatrices(
+                        this.camera.projectionMatrix,
+                        this.camera.matrixWorldInverse
+                    );
 
                     const sunDirection = this.cloudMaterial.uniforms.uSunDirection.value;
                     const sunPoint = this.camera.position.clone().addScaledVector(sunDirection, 100);
@@ -2854,7 +2861,7 @@
                 render(renderingRenderer, writeBuffer, readBuffer) {
                     this.cloudMaterial.uniforms.tDepth.value = this.sceneDepthTexture;
                     renderingRenderer.setRenderTarget(this.cloudTarget);
-                    renderingRenderer.clear(true, false, false);
+                    renderingRenderer.clear(true, true, false);
                     this.cloudQuad.render(renderingRenderer);
 
                     const sunVisibility = this.godRayMaterial.uniforms.uSunVisibility.value;
@@ -2911,15 +2918,19 @@
             const cloudPass = new VolumetricCloudPass(camera, sceneContourPass.normalTarget.depthTexture);
             composer.addPass(cloudPass);
             class TransparentFadingScenePass extends Pass {
-                constructor(targetScene, targetCamera, sceneDepthPass) {
+                constructor(targetScene, targetCamera, sceneDepthPass, cloudPass) {
                     super();
                     this.scene = targetScene;
                     this.camera = targetCamera;
                     this.sceneDepthPass = sceneDepthPass;
+                    this.cloudPass = cloudPass;
                     this.needsSwap = true;
                     this.depthRestoreMaterial = new THREE.ShaderMaterial({
                         glslVersion: THREE.GLSL3,
-                        uniforms: { tSceneDepth: { value: sceneDepthPass.dustOcclusionDepthTexture } },
+                        uniforms: {
+                            tSceneDepth: { value: sceneDepthPass.dustOcclusionDepthTexture },
+                            tCloudDepth: { value: cloudPass.cloudTarget.depthTexture },
+                        },
                         vertexShader: `
                             out vec2 vUv;
                             void main() {
@@ -2929,10 +2940,13 @@
                         `,
                         fragmentShader: `
                             uniform sampler2D tSceneDepth;
+                            uniform sampler2D tCloudDepth;
                             in vec2 vUv;
                             out vec4 outputColor;
                             void main() {
-                                gl_FragDepth = texture(tSceneDepth, vUv).r;
+                                float sceneDepth = texture(tSceneDepth, vUv).r;
+                                float cloudDepth = texture(tCloudDepth, vUv).r;
+                                gl_FragDepth = min(sceneDepth, cloudDepth);
                                 outputColor = vec4(0.0);
                             }
                         `,
@@ -2973,6 +2987,8 @@
                     try {
                         this.depthRestoreMaterial.uniforms.tSceneDepth.value =
                             this.sceneDepthPass.dustOcclusionDepthTexture;
+                        this.depthRestoreMaterial.uniforms.tCloudDepth.value =
+                            this.cloudPass.cloudTarget.depthTexture;
                         renderingRenderer.autoClear = false;
                         renderingRenderer.shadowMap.autoUpdate = false;
                         renderingRenderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
@@ -2997,7 +3013,7 @@
                     this.copyQuad.dispose();
                 }
             }
-            composer.addPass(new TransparentFadingScenePass(scene, camera, sceneContourPass));
+            composer.addPass(new TransparentFadingScenePass(scene, camera, sceneContourPass, cloudPass));
             const removeOutlinePass = new OutlinePass(
                 new THREE.Vector2(window.innerWidth, window.innerHeight), scene, camera
             );
@@ -4116,11 +4132,150 @@ uniform float uShadowMaxDist;
             let nextObjectRequestId = 1;
             const buildCommandPlacementQueue = [];
             const buildCommandPlacementsInFlight = new Set();
+            const sessionBuildActionHistory = [];
+            const SESSION_BUILD_HISTORY_LIMIT = 16;
             const occupiedCellGeometry = new THREE.BoxGeometry(GRID_CELL_SIZE, GRID_CELL_SIZE, GRID_CELL_SIZE);
             const occupiedCellMaterial = new THREE.MeshBasicMaterial({
                 transparent: true, opacity: 0, colorWrite: false, depthWrite: false, side: THREE.DoubleSide,
             });
             function blockKey(x, y, z) { return `${x},${y},${z}`; }
+
+            function rememberSessionPlacement(objectId, requestId) {
+                rememberSessionBuildAction({ action: 'place', objectId, requestId });
+            }
+
+            function rememberSessionRemoval(object, requestId) {
+                rememberSessionBuildAction({
+                    action: 'remove',
+                    objectId: object.id,
+                    object: { ...object },
+                    requestId,
+                });
+            }
+
+            function rememberSessionBuildAction(action) {
+                sessionBuildActionHistory.push(action);
+                if (sessionBuildActionHistory.length > SESSION_BUILD_HISTORY_LIMIT) {
+                    sessionBuildActionHistory.shift();
+                }
+            }
+
+            function resolveSessionPlacement(requestId, objectId) {
+                for (const entry of sessionBuildActionHistory) {
+                    if (entry.action === 'place' && entry.requestId === requestId) {
+                        entry.objectId = objectId;
+                        return;
+                    }
+                }
+            }
+
+            function forgetSessionPlacement({ objectId, requestId }) {
+                for (let i = sessionBuildActionHistory.length - 1; i >= 0; i -= 1) {
+                    const entry = sessionBuildActionHistory[i];
+                    if ((objectId && entry.objectId === objectId) ||
+                        (requestId && entry.requestId === requestId)) {
+                        sessionBuildActionHistory.splice(i, 1);
+                    }
+                }
+            }
+
+            function restoreSessionPlacement(entry, index) {
+                if (!entry || sessionBuildActionHistory.some((item) =>
+                    item.action === entry.action && item.objectId === entry.objectId
+                )) return;
+                sessionBuildActionHistory.splice(Math.min(index, sessionBuildActionHistory.length), 0, entry);
+                if (sessionBuildActionHistory.length > SESSION_BUILD_HISTORY_LIMIT) {
+                    sessionBuildActionHistory.shift();
+                }
+            }
+
+            function undoLastBuildAction() {
+                const historyIndex = sessionBuildActionHistory.length - 1;
+                const entry = sessionBuildActionHistory.pop();
+                if (!entry) {
+                    showToast('Nothing built this session to undo.');
+                    return;
+                }
+                if (entry.action === 'remove') {
+                    if (!restoreRemovedObject(entry, historyIndex)) {
+                        restoreSessionPlacement(entry, historyIndex);
+                    }
+                    return;
+                }
+                const object = objectsById.get(entry.objectId);
+                const definition = objectDefinitions.get(object?.type);
+                if (pendingRemovalByObjectId.has(entry.objectId)) {
+                    restoreSessionPlacement(entry, historyIndex);
+                    showToast('That object is already being removed. Try undo again when it finishes.');
+                    return;
+                }
+                if (!object || !definition || definition.isAnchor) {
+                    showToast('That placement can no longer be undone.');
+                    return;
+                }
+                const [dx, dy, dz] = getRotatedObjectCells(definition, object.rotation || 0)[0] || [0, 0, 0];
+                const removed = requestObjectRemoval(object, {
+                    x: object.gridX + dx,
+                    y: object.gridY + dy,
+                    z: object.gridZ + dz,
+                }, { undoEntry: entry, historyIndex });
+                if (!removed) {
+                    restoreSessionPlacement(entry, historyIndex);
+                    showToast('Could not undo that placement.');
+                    return;
+                }
+                showToast(`Undid ${definition.name}.`);
+            }
+
+            function restoreRemovedObject(entry, historyIndex) {
+                const object = entry.object;
+                const definition = objectDefinitions.get(object?.type);
+                if (!canBuild || !object || !definition || definition.isAnchor) {
+                    showToast('That removal can no longer be undone here.');
+                    return false;
+                }
+                const rotation = object.rotation || 0;
+                const occupiedCells = getRotatedObjectCells(definition, rotation);
+                const occupiedKeys = new Set(occupiedCells.map(([dx, dy, dz]) =>
+                    blockKey(object.gridX + dx, object.gridY + dy, object.gridZ + dz)
+                ));
+                if ([...occupiedKeys].some((key) => occupiedCellToObject.has(key))) {
+                    showToast('The original spot is occupied, so that removal cannot be undone.');
+                    return false;
+                }
+
+                const requestId = `place-${socket.id || 'client'}-${nextObjectRequestId++}`;
+                const optimisticObjectId = `pending-${requestId}`;
+                const waitingForRemovals = new Set();
+                for (const [removalRequestId, removal] of pendingObjectRemovals) {
+                    if (removal.releasedCells.some((cell) => occupiedKeys.has(cell.key))) {
+                        waitingForRemovals.add(removalRequestId);
+                    }
+                }
+                pendingObjectPlacements.set(requestId, {
+                    objectId: optimisticObjectId,
+                    payload: {
+                        x: object.gridX,
+                        y: object.gridY,
+                        z: object.gridZ,
+                        type: object.type,
+                        rotation,
+                    },
+                    waitingForRemovals,
+                    sent: false,
+                    undoEntry: entry,
+                    historyIndex,
+                });
+                addObject({
+                    ...object,
+                    id: optimisticObjectId,
+                    rotation,
+                }, { optimistic: true });
+                pendingPlacementByObjectId.set(optimisticObjectId, requestId);
+                emitPendingObjectPlacement(requestId);
+                showToast(`Restoring ${definition.name}.`);
+                return true;
+            }
 
             function getObjectVisualOffset(definition) {
                 return definition?.visual?.offset || [0, 0, 0];
@@ -4171,6 +4326,8 @@ uniform float uShadowMaxDist;
                     }
                     if (light.isPointLight && catalogPointShadowsSupported) {
                         light.castShadow = true;
+                        const ownedShadowCameras = group.userData.catalogOwnedShadowCameras ||= new Set();
+                        ownedShadowCameras.add(light.shadow.camera);
                         light.shadow.mapSize.set(256, 256);
                         // Point shadows are packed into a 4x2 cube atlas. The
                         // PCF shader uses the atlas's vertical texel size for
@@ -4184,7 +4341,7 @@ uniform float uShadowMaxDist;
                         // Fixtures sit close to their mounting surface. The
                         // default 0.5 near plane clips that nearby ceiling/wall,
                         // making the point light leak through around the fixture.
-                        // The fixture meshes themselves do not cast shadows.
+                        // The fixture excludes its own meshes from this light's shadow map.
                         light.shadow.camera.near = 0.05;
                         light.shadow.camera.updateProjectionMatrix();
                         // PointLightShadow follows light.distance for its far plane.
@@ -4254,6 +4411,34 @@ uniform float uShadowMaxDist;
                 }
             }
 
+            function excludeMeshFromOwnedLightShadows(mesh, ownedShadowCameras) {
+                const previousOnBeforeShadow = mesh.onBeforeShadow;
+                const previousOnAfterShadow = mesh.onAfterShadow;
+                let savedShadowMaterialState = null;
+
+                mesh.onBeforeShadow = function (renderingRenderer, object, camera, shadowCamera, geometry, depthMaterial, group) {
+                    previousOnBeforeShadow?.call(this, renderingRenderer, object, camera, shadowCamera, geometry, depthMaterial, group);
+                    if (!ownedShadowCameras.has(shadowCamera) || !depthMaterial) return;
+
+                    savedShadowMaterialState = {
+                        material: depthMaterial,
+                        colorWrite: depthMaterial.colorWrite,
+                        depthWrite: depthMaterial.depthWrite,
+                    };
+                    depthMaterial.colorWrite = false;
+                    depthMaterial.depthWrite = false;
+                };
+
+                mesh.onAfterShadow = function (renderingRenderer, object, camera, shadowCamera, geometry, depthMaterial, group) {
+                    if (savedShadowMaterialState?.material === depthMaterial) {
+                        depthMaterial.colorWrite = savedShadowMaterialState.colorWrite;
+                        depthMaterial.depthWrite = savedShadowMaterialState.depthWrite;
+                        savedShadowMaterialState = null;
+                    }
+                    previousOnAfterShadow?.call(this, renderingRenderer, object, camera, shadowCamera, geometry, depthMaterial, group);
+                };
+            }
+
             function attachCustomObjectModel(group, definition, ghost = false) {
                 const loadToken = Symbol(definition.id);
                 group.userData.customAssetLoadToken = loadToken;
@@ -4273,14 +4458,16 @@ uniform float uShadowMaxDist;
                         }
                         model.position.y -= modelBounds.min.y;
                     }
-                    const modelCastsShadows = !ghost && !(definition.lights?.length);
+                    const modelCastsShadows = !ghost;
+                    const ownedShadowCameras = group.userData.catalogOwnedShadowCameras;
                     model.traverse((node) => {
                         if (!node.isMesh) return;
                         node.userData.sharedCustomAssetGeometry = true;
-                        // Fixture meshes should not throw a second silhouette;
-                        // their catalog light remains responsible for shadows.
                         node.castShadow = modelCastsShadows;
                         node.receiveShadow = !ghost;
+                        if (modelCastsShadows && ownedShadowCameras?.size) {
+                            excludeMeshFromOwnedLightShadows(node, ownedShadowCameras);
+                        }
                         const sourceMaterials = Array.isArray(node.material) ? node.material : [node.material];
                         const materials = sourceMaterials.map((sourceMaterial) => {
                             if (ghost) {
@@ -4687,6 +4874,9 @@ uniform float uShadowMaxDist;
                     pendingObjectPlacements.delete(placementRequestId);
                     pendingPlacementByObjectId.delete(objectId);
                     deleteObject(objectId);
+                    if (pending.undoEntry) {
+                        restoreSessionPlacement(pending.undoEntry, pending.historyIndex);
+                    }
                     settlePredictedObjectDust(placementRequestId, false);
                 }
             }
@@ -5038,6 +5228,9 @@ uniform float uShadowMaxDist;
                 highlightedObjectId = nextObjectId;
                 const group = nextObjectId ? objectVisualMeshes.get(nextObjectId) : null;
                 removeOutlinePass.selectedObjects = group ? [group] : [];
+                const outlineColor = group?.userData.isAnchorObject ? 0xff3333 : 0xffffff;
+                removeOutlinePass.visibleEdgeColor.setHex(outlineColor);
+                removeOutlinePass.hiddenEdgeColor.setHex(outlineColor);
                 if (!group) return;
                 group.traverse((node) => {
                     if (!node.isMesh) return;
@@ -5148,6 +5341,106 @@ uniform float uShadowMaxDist;
             };
             let streamingDebugEnabled = false;
             let streamingDebugLastUpdate = -Infinity;
+            let debugLightsEnabled = false;
+            const debugLightsGroup = new THREE.Group();
+            const debugLightMarkerGeometry = new THREE.SphereGeometry(0.12, 10, 8);
+            const debugLightMarkerMaterial = new THREE.MeshBasicMaterial({
+                color: 0xffffff, depthTest: false, toneMapped: false,
+            });
+            let debugLightsLastUpdate = -Infinity;
+            const directionDebugGroup = new THREE.Group();
+            let directionDebugEnabled = false;
+            let directionDebugGeneration = 0;
+            const directionDebugLength = 2.5;
+
+            function updateDebugLightMarkers() {
+                if (!debugLightsEnabled) return;
+                const now = performance.now();
+                if (now - debugLightsLastUpdate < 120) return;
+                debugLightsLastUpdate = now;
+                for (const marker of debugLightsGroup.children) marker.material?.dispose();
+                debugLightsGroup.clear();
+                scene.traverse((node) => {
+                    if (!node.isLight || !node.userData.catalogObjectLight) return;
+                    const marker = new THREE.Mesh(debugLightMarkerGeometry, debugLightMarkerMaterial);
+                    node.getWorldPosition(marker.position);
+                    marker.material = debugLightMarkerMaterial.clone();
+                    marker.material.color.copy(node.color || new THREE.Color(0xffffff));
+                    marker.userData.excludeFromContours = true;
+                    marker.renderOrder = 22;
+                    debugLightsGroup.add(marker);
+                });
+            }
+
+            function setDebugLightsEnabled(enabled) {
+                debugLightsEnabled = Boolean(enabled);
+                if (debugLightsEnabled) {
+                    if (!debugLightsGroup.parent) scene.add(debugLightsGroup);
+                    debugLightsGroup.visible = true;
+                    updateDebugLightMarkers();
+                    showToast('Showing catalog light positions (sun and moon excluded).');
+                } else {
+                    debugLightsGroup.clear();
+                    debugLightsGroup.visible = false;
+                }
+            }
+
+            function setDirectionDebugEnabled(enabled) {
+                directionDebugEnabled = Boolean(enabled);
+                const generation = ++directionDebugGeneration;
+                directionDebugGroup.clear();
+                if (directionDebugEnabled) {
+                    if (!directionDebugGroup.parent) textOverlayScene.add(directionDebugGroup);
+                    directionDebugGroup.visible = true;
+                    directionDebugGroup.position.set(localPos.x, localPos.y, localPos.z);
+                    CHAT_FONT_READY.then(() => {
+                        if (!directionDebugEnabled || generation !== directionDebugGeneration) return;
+                        const arrowLength = directionDebugLength * 0.5;
+                        const axes = [
+                            { label: 'X', direction: new THREE.Vector3(1, 0, 0), color: 0xff4444 },
+                            { label: 'Y', direction: new THREE.Vector3(0, 1, 0), color: 0x44ff66 },
+                            { label: 'Z', direction: new THREE.Vector3(0, 0, 1), color: 0x4488ff },
+                        ];
+                        for (const axis of axes) {
+                            const arrow = new THREE.ArrowHelper(axis.direction, new THREE.Vector3(), arrowLength, axis.color, 0.2, 0.11);
+                            arrow.traverse((node) => {
+                                const materials = Array.isArray(node.material) ? node.material : [node.material];
+                                for (const material of materials) {
+                                    if (!material) continue;
+                                    material.depthTest = false;
+                                    material.depthWrite = false;
+                                    material.fog = false;
+                                    material.toneMapped = false;
+                                }
+                                node.renderOrder = 10000;
+                            });
+                            arrow.userData.excludeFromContours = true;
+                            directionDebugGroup.add(arrow);
+                            const sprite = createTextSprite(axis.label, 120, {
+                                centered: true,
+                                depthTest: false,
+                                fog: false,
+                                toneMapped: false,
+                                fontSize: CHAT_FONT_SIZE,
+                                fontFamily: CHAT_FONT_FAMILY,
+                                fontWeight: CHAT_FONT_WEIGHT,
+                                fillColor: `#${axis.color.toString(16).padStart(6, '0')}`,
+                                spriteHeight: 0.24,
+                                padding: 3,
+                                outlineWidth: 3,
+                            });
+                            sprite.position.copy(axis.direction).multiplyScalar(arrowLength + 0.15);
+                            sprite.renderOrder = 10001;
+                            sprite.userData.excludeFromContours = true;
+                            directionDebugGroup.add(sprite);
+                        }
+                    });
+                    showToast('Showing global X, Y, and Z directions.');
+                } else {
+                    directionDebugGroup.visible = false;
+                }
+            }
+
             function updateStreamingDebugVisuals(force = false) {
                 if (!streamingDebugEnabled) return;
                 const now = performance.now();
@@ -5223,6 +5516,7 @@ uniform float uShadowMaxDist;
                 } else {
                     streamingDebugGroup.clear();
                     streamingDebugGroup.visible = false;
+                    setDebugLightsEnabled(false);
                     showToast('Hid streaming & fog debug visuals.');
                 }
             }
@@ -6628,6 +6922,8 @@ uniform float uShadowMaxDist;
             });
 
             socket.on('world:entered', (data) => {
+                // Undo history is world-local; don't replay stale edits after travel.
+                sessionBuildActionHistory.length = 0;
                 clearObjects();
                 for (const playerId of [...remotePlayers.keys()]) removeRemotePlayer(playerId);
                 for (const item of releasedChatSprites) textOverlayScene.remove(item.sprite);
@@ -6826,6 +7122,7 @@ uniform float uShadowMaxDist;
             socket.on('object:placed', (object) => {
                 if (object.id) worldStreaming.noteMutation(object.id);
                 if (object.requestId) {
+                    resolveSessionPlacement(object.requestId, object.id);
                     const pendingPlacement = pendingObjectPlacements.get(object.requestId);
                     if (pendingPlacement) {
                         const pendingObjectId = pendingPlacement.objectId;
@@ -6858,9 +7155,15 @@ uniform float uShadowMaxDist;
                 const localRequestId = pendingRemovalByObjectId.get(objectId);
                 const predictedDustRequestId = localRequestId || requestId;
                 const hadPredictedDust = predictedDustRequestId && predictedObjectDustRequests.has(predictedDustRequestId);
-                if (localRequestId) clearPendingObjectRemoval(objectId, false);
+                const confirmedRemoval = localRequestId
+                    ? clearPendingObjectRemoval(objectId, false)
+                    : null;
                 if (hadPredictedDust) settlePredictedObjectDust(predictedDustRequestId, true);
-                const object = objectsById.get(objectId);
+                const object = objectsById.get(objectId) || confirmedRemoval?.objectSnapshot;
+                forgetSessionPlacement({ objectId });
+                if (confirmedRemoval && object && !confirmedRemoval.undoEntry) {
+                    rememberSessionRemoval(object, localRequestId);
+                }
                 if (object && !hadPredictedDust) spawnObjectDust(object);
                 deleteObject(objectId);
                 if (localRequestId) flushPlacementsAfterRemoval(localRequestId);
@@ -6882,6 +7185,7 @@ uniform float uShadowMaxDist;
                 if (data.action === 'object:place' && data.requestId) {
                     const pendingPlacement = pendingObjectPlacements.get(data.requestId);
                     const pendingObjectId = pendingPlacement?.objectId;
+                    forgetSessionPlacement({ objectId: pendingObjectId, requestId: data.requestId });
                     if (pendingObjectId) {
                         const queuedRemovalRequestId = pendingRemovalByObjectId.get(pendingObjectId);
                         if (queuedRemovalRequestId) {
@@ -6894,6 +7198,9 @@ uniform float uShadowMaxDist;
                         deleteObject(pendingObjectId);
                     }
                     pendingObjectPlacements.delete(data.requestId);
+                    if (pendingPlacement?.undoEntry) {
+                        restoreSessionPlacement(pendingPlacement.undoEntry, pendingPlacement.historyIndex);
+                    }
                     settlePredictedObjectDust(data.requestId, false);
                     settleBuildCommandPlacement(data.requestId);
                 } else if (data.action === 'object:remove' && data.requestId) {
@@ -6902,6 +7209,9 @@ uniform float uShadowMaxDist;
                         clearPendingObjectRemoval(pending.objectId, false);
                         rollbackPlacementsAfterRemovalRejection(data.requestId);
                         restoreObjectGridOccupancy(pending.objectId, pending.releasedCells);
+                        if (pending.undoEntry) {
+                            restoreSessionPlacement(pending.undoEntry, pending.historyIndex);
+                        }
                     }
                     settlePredictedObjectDust(data.requestId, false);
                 }
@@ -7253,6 +7563,12 @@ uniform float uShadowMaxDist;
                 if (buildMode && e.key.toLowerCase() === 'q') {
                     e.preventDefault();
                     if (!e.repeat) openFavouritesSet();
+                    return;
+                }
+
+                if (buildMode && e.key.toLowerCase() === 'z') {
+                    e.preventDefault();
+                    if (!e.repeat) undoLastBuildAction();
                     return;
                 }
 
@@ -7645,6 +7961,31 @@ uniform float uShadowMaxDist;
                 });
             }
 
+            function enqueueBuildPlacements(definition, placements, rotation = 0) {
+                for (const cell of placements) {
+                    const requestId = `place-${socket.id || 'client'}-${nextObjectRequestId++}`;
+                    const optimisticObjectId = `pending-${requestId}`;
+                    pendingObjectPlacements.set(requestId, {
+                        objectId: optimisticObjectId,
+                        payload: { ...cell, type: definition.id, rotation, commandPlacement: true },
+                        waitingForRemovals: new Set(),
+                        sent: false,
+                    });
+                    addObject({
+                        id: optimisticObjectId,
+                        type: definition.id,
+                        gridX: cell.x,
+                        gridY: cell.y,
+                        gridZ: cell.z,
+                        rotation,
+                    }, { optimistic: true });
+                    pendingPlacementByObjectId.set(optimisticObjectId, requestId);
+                    buildCommandPlacementQueue.push(requestId);
+                    rememberSessionPlacement(optimisticObjectId, requestId);
+                }
+                dispatchBuildCommandPlacements();
+            }
+
             function runBuildCommand(commandText) {
                 const match = commandText.match(/^place\s+(.+?)\s+\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\)(?:\s+repeat\s+(.+))?$/i);
                 if (!match) {
@@ -7748,39 +8089,113 @@ uniform float uShadowMaxDist;
                     }
                 }
 
-                for (const cell of placements) {
-                    const requestId = `place-${socket.id || 'client'}-${nextObjectRequestId++}`;
-                    const optimisticObjectId = `pending-${requestId}`;
-                    pendingObjectPlacements.set(requestId, {
-                        objectId: optimisticObjectId,
-                        payload: { ...cell, type: definition.id, rotation: 0, commandPlacement: true },
-                        waitingForRemovals: new Set(),
-                        sent: false,
-                    });
-                    addObject({
-                        id: optimisticObjectId,
-                        type: definition.id,
-                        gridX: cell.x,
-                        gridY: cell.y,
-                        gridZ: cell.z,
-                        rotation: 0,
-                    }, { optimistic: true });
-                    pendingPlacementByObjectId.set(optimisticObjectId, requestId);
-                    buildCommandPlacementQueue.push(requestId);
-                }
-                dispatchBuildCommandPlacements();
+                enqueueBuildPlacements(definition, placements, 0);
                 showToast(`Placing ${placements.length} ${definition.name}${placements.length === 1 ? '' : 's'}.`);
             }
 
-            function requestObjectRemoval(object, cell) {
+            function runRepeatCommand(commandText) {
+                const match = commandText.match(/^repeat\s+(.+)$/i);
+                if (!match) {
+                    showToast('Use: repeat x z 10 10 (axes first, then one count per axis).');
+                    return;
+                }
+                if (!canBuild) {
+                    showToast("You can't build in this world.");
+                    return;
+                }
+                const lastPlacement = [...sessionBuildActionHistory].reverse().find((entry) =>
+                    entry.action === 'place' && objectsById.has(entry.objectId)
+                );
+                if (!lastPlacement) {
+                    showToast('Place an object this session before using repeat.');
+                    return;
+                }
+                const lastObject = lastPlacement && objectsById.get(lastPlacement.objectId);
+                const definition = objectDefinitions.get(lastObject?.type);
+                if (!lastObject || !definition || definition.buildable === false || definition.isAnchor) {
+                    showToast('Place a buildable object this session before using repeat.');
+                    return;
+                }
+
+                const tokens = match[1].trim().split(/\s+/);
+                let countStart = 0;
+                while (countStart < tokens.length && /^-?[xyz]$/i.test(tokens[countStart])) countStart += 1;
+                const axes = tokens.slice(0, countStart).map((axis) => axis.toLowerCase());
+                const countTokens = tokens.slice(countStart);
+                if (axes.length < 1 || axes.length > 3 || countTokens.length !== axes.length ||
+                    new Set(axes.map((axis) => axis.replace('-', ''))).size !== axes.length ||
+                    countTokens.some((count) => !/^\d+$/.test(count))) {
+                    showToast('Repeat needs matching directions and counts, e.g. repeat x z 10 10.');
+                    return;
+                }
+                const counts = countTokens.map(Number);
+                const total = counts.reduce((product, count) => product * count, 1);
+                if (counts.some((count) => !Number.isSafeInteger(count) || count < 1) ||
+                    !Number.isSafeInteger(total) || total > 1000) {
+                    showToast('Repeat counts must make a total of 1 to 1,000 objects.');
+                    return;
+                }
+                if (total === 1) {
+                    showToast('That repeat layout already contains only the last placed object.');
+                    return;
+                }
+
+                const rotation = lastObject.rotation || 0;
+                const occupiedCells = getRotatedObjectCells(definition, rotation);
+                const gridSize = ['x', 'y', 'z'].map((axis, index) => {
+                    if (!occupiedCells.length) return 1;
+                    const values = occupiedCells.map((cell) => cell[index]);
+                    return Math.max(...values) - Math.min(...values) + 1;
+                });
+                const axisCounts = { x: 1, y: 1, z: 1 };
+                const axisSigns = { x: 1, y: 1, z: 1 };
+                axes.forEach((axis, index) => {
+                    const name = axis.replace('-', '');
+                    axisCounts[name] = counts[index];
+                    axisSigns[name] = axis.startsWith('-') ? -1 : 1;
+                });
+                const placements = [];
+                const start = { x: lastObject.gridX, y: lastObject.gridY, z: lastObject.gridZ };
+                for (let ix = 0; ix < axisCounts.x; ix += 1) {
+                    for (let iy = 0; iy < axisCounts.y; iy += 1) {
+                        for (let iz = 0; iz < axisCounts.z; iz += 1) {
+                            if (ix === 0 && iy === 0 && iz === 0) continue;
+                            placements.push({
+                                x: start.x + axisSigns.x * gridSize[0] * ix,
+                                y: start.y + axisSigns.y * gridSize[1] * iy,
+                                z: start.z + axisSigns.z * gridSize[2] * iz,
+                            });
+                        }
+                    }
+                }
+
+                const reservedCells = new Set();
+                for (const cell of placements) {
+                    for (const [dx, dy, dz] of occupiedCells) {
+                        const key = blockKey(cell.x + dx, cell.y + dy, cell.z + dz);
+                        if (occupiedCellToObject.has(key) || reservedCells.has(key)) {
+                            showToast('That repeat layout overlaps an existing object.');
+                            return;
+                        }
+                        reservedCells.add(key);
+                    }
+                }
+                enqueueBuildPlacements(definition, placements, rotation);
+                showToast(`Repeating ${definition.name}: placed ${placements.length} more; the original counts as #1.`);
+            }
+
+            function requestObjectRemoval(object, cell, { undoEntry = null, historyIndex = -1 } = {}) {
                 if (!object || object.type === 'world_anchor' ||
                     objectDefinitions.get(object.type)?.isAnchor || pendingRemovalByObjectId.has(object.id)) return false;
                 const requestId = `remove-${socket.id || 'client'}-${nextObjectRequestId++}`;
                 const placementRequestId = pendingPlacementByObjectId.get(object.id);
                 const removal = {
                     objectId: object.id,
+                    objectSnapshot: { ...object },
                     cell: { x: cell.x, y: cell.y, z: cell.z },
                     waitingForPlacement: Boolean(placementRequestId),
+                    undoEntry,
+                    historyIndex,
                     releasedCells: releaseObjectGridOccupancy(object.id),
                 };
                 pendingObjectRemovals.set(requestId, removal);
@@ -7878,14 +8293,20 @@ uniform float uShadowMaxDist;
                     const commandText = isPrivate ? message.slice(1).trim() : message;
                     const showStatsMatch = explicitSubmit && commandText.match(/^show\s+stats(?:\s+(detailed))?$/i);
                     const hideStatsCommand = explicitSubmit && /^hide\s+stats$/i.test(commandText);
-                    const showDebugCommand = explicitSubmit && /^show\s+debug(?:\s+.*)?$/i.test(commandText);
+                    const showDebugCommand = explicitSubmit && /^show\s+debug$/i.test(commandText);
+                    const showDebugLightsCommand = explicitSubmit && /^show\s+debug\s+lights$/i.test(commandText);
                     const hideDebugCommand = explicitSubmit && /^hide\s+debug$/i.test(commandText);
+                    const showDirectionCommand = explicitSubmit && /^show\s+direction$/i.test(commandText);
+                    const hideDirectionCommand = explicitSubmit && /^hide\s+direction$/i.test(commandText);
+                    const showMyPositionCommand = explicitSubmit && /^show\s+my\s+position$/i.test(commandText);
                     const showCollisionMatch = explicitSubmit && commandText.match(/^show\s+collision(?:\s+(\d+(?:\.\d+)?))?$/i);
                     const hideCollisionCommand = explicitSubmit && /^hide\s+collision$/i.test(commandText);
                     const centerCommand = explicitSubmit && /^to\s+center$/i.test(commandText);
                     const homeCommand = explicitSubmit && /^to\s+home$/i.test(commandText);
+                    const savePositionCommand = explicitSubmit && /^save\s+position$/i.test(commandText);
                     const travelMatch = explicitSubmit && commandText.match(/^to\s+(.+)$/i);
                     const buildCommand = explicitSubmit && /^place\b/i.test(commandText);
+                    const repeatCommand = explicitSubmit && /^repeat\b/i.test(commandText);
                     const removeCommand = explicitSubmit && /^remove\b/i.test(commandText);
                     if (showStatsMatch) {
                         clearPublicTyping();
@@ -7893,9 +8314,19 @@ uniform float uShadowMaxDist;
                     } else if (hideStatsCommand) {
                         clearPublicTyping();
                         setStatsVisible(false);
+                    } else if (showDebugLightsCommand) {
+                        clearPublicTyping();
+                        setDebugLightsEnabled(true);
                     } else if (showDebugCommand || hideDebugCommand) {
                         clearPublicTyping();
+                        if (hideDebugCommand) setDebugLightsEnabled(false);
                         setStreamingDebugEnabled(Boolean(showDebugCommand));
+                    } else if (showDirectionCommand || hideDirectionCommand) {
+                        clearPublicTyping();
+                        setDirectionDebugEnabled(Boolean(showDirectionCommand));
+                    } else if (showMyPositionCommand) {
+                        clearPublicTyping();
+                        showToast(`Your position is (${localPos.x.toFixed(2)}, ${localPos.y.toFixed(2)}, ${localPos.z.toFixed(2)}).`);
                     } else if (showCollisionMatch || hideCollisionCommand) {
                         clearPublicTyping();
                         const range = showCollisionMatch?.[1] === undefined ? 25 : Number(showCollisionMatch[1]);
@@ -7903,9 +8334,30 @@ uniform float uShadowMaxDist;
                     } else if (buildCommand) {
                         clearPublicTyping();
                         runBuildCommand(commandText);
+                    } else if (repeatCommand) {
+                        clearPublicTyping();
+                        runRepeatCommand(commandText);
                     } else if (removeCommand) {
                         clearPublicTyping();
                         runRemoveCommand(commandText);
+                    } else if (savePositionCommand) {
+                        clearPublicTyping();
+                        socket.timeout(5000).emit('player:save_position', {
+                            inputSequence: inputSeq - 1,
+                        }, (error, result) => {
+                            if (error) {
+                                showToast("Couldn't save your position. Try again.");
+                                return;
+                            }
+                            if (!result?.success) {
+                                showToast(result?.message || "Couldn't save your position. Try again.");
+                                return;
+                            }
+                            const position = result.position;
+                            showToast(position
+                                ? `Position saved at (${position.x.toFixed(1)}, ${position.y.toFixed(1)}, ${position.z.toFixed(1)}).`
+                                : 'Position saved.');
+                        });
                     } else if (isPrivate) {
                         clearPublicTyping();
                         if (!explicitSubmit) {
@@ -7913,7 +8365,10 @@ uniform float uShadowMaxDist;
                         } else if (homeCommand) {
                             void travelWithScreenTransition({ home: true });
                         } else if (centerCommand) {
-                            socket.emit('player:center');
+                            void handlePlayerDeath({
+                                requestEvent: 'player:center',
+                                completionToast: 'Respawned at this world’s center.',
+                            });
                         } else if (travelMatch) {
                             void travelWithScreenTransition({ name: travelMatch[1].trim() });
                         } else {
@@ -7924,7 +8379,10 @@ uniform float uShadowMaxDist;
                         void travelWithScreenTransition({ home: true });
                     } else if (centerCommand) {
                         clearPublicTyping();
-                        socket.emit('player:center');
+                        void handlePlayerDeath({
+                            requestEvent: 'player:center',
+                            completionToast: 'Respawned at this world’s center.',
+                        });
                     } else if (travelMatch) {
                         clearPublicTyping();
                         void travelWithScreenTransition({ name: travelMatch[1].trim() });
@@ -9033,6 +9491,7 @@ uniform float uShadowMaxDist;
                     rotation: placementRotation,
                 }, { optimistic: true });
                 pendingPlacementByObjectId.set(optimisticObjectId, requestId);
+                rememberSessionPlacement(optimisticObjectId, requestId);
                 emitPendingObjectPlacement(requestId);
             });
 
@@ -9064,36 +9523,6 @@ uniform float uShadowMaxDist;
             // Client-side physics accumulator for frame-rate-independent stepping.
             let clientAccumulator = 0;
 
-            socket.on('player:centered', ({ position, velocity }) => {
-                if (!position) return;
-                const nextVelocity = velocity || { x: 0, y: 0, z: 0 };
-                for (const state of [predictedState, serverState]) {
-                    state.position.x = position.x;
-                    state.position.y = position.y;
-                    state.position.z = position.z;
-                    state.velocity.x = nextVelocity.x;
-                    state.velocity.y = nextVelocity.y;
-                    state.velocity.z = nextVelocity.z;
-                    state.grounded = false;
-                    state.lastGroundedTime = -Infinity;
-                    state.jumpBufferTime = -Infinity;
-                    state.jumpWasPressed = false;
-                }
-                prevPhysPos.x = localPos.x = position.x;
-                prevPhysPos.y = localPos.y = position.y;
-                prevPhysPos.z = localPos.z = position.z;
-                smoothOffsetX = smoothOffsetY = smoothOffsetZ = 0;
-                clientAccumulator = 0;
-                inputHistory.length = 0;
-                keys.w = keys.a = keys.s = keys.d = false;
-                jumpPressed = false;
-                currentPivotX = currentPivotY = currentPivotZ = null;
-                resetCameraArm();
-                if (localPlayerMesh) localPlayerMesh.position.set(position.x, position.y, position.z);
-                runStreamingTick(true, position);
-                showToast('Returned to this world’s spawn point.');
-            });
-
             // ================================================================
             // PLAYER DEATH & RESPAWN
             // ================================================================
@@ -9107,11 +9536,15 @@ uniform float uShadowMaxDist;
                 }
             });
 
-            async function handlePlayerDeath() {
+            async function handlePlayerDeath({
+                requestEvent = 'player:respawn',
+                completionToast = null,
+            } = {}) {
                 if (isRespawning) return;
                 isRespawning = true;
                 playerIsDead = true;
                 respawnCameraFrozen = true;
+                let respawnConfirmation = null;
 
                 // Close chat mode if currently typing
                 setChatMode(false);
@@ -9142,9 +9575,10 @@ uniform float uShadowMaxDist;
                             // Register before emitting: the server may confirm
                             // immediately, and that confirmation must gate reveal.
                             socket.once('player:respawn_confirmed', finish);
-                            timeoutId = setTimeout(() => finish(), 1500);
-                            socket.emit('player:respawn');
+                            timeoutId = setTimeout(() => finish(), 8000);
+                            socket.emit(requestEvent);
                         });
+                        respawnConfirmation = confirmation;
 
                         const spawnPosition = confirmation?.position || {
                             x: 0,
@@ -9208,6 +9642,15 @@ uniform float uShadowMaxDist;
                     isRespawning = false;
                     playerIsDead = false;
                 }
+                if (completionToast) {
+                    if (!respawnConfirmation?.position) {
+                        showToast("Couldn't respawn at the world center. Try again.");
+                    } else if (respawnConfirmation.saved === false) {
+                        showToast("Respawned at the world center, but couldn't save the position.");
+                    } else {
+                        showToast(completionToast);
+                    }
+                }
             }
 
             window.respawnPlayer = handlePlayerDeath;
@@ -9251,6 +9694,8 @@ uniform float uShadowMaxDist;
                     }
                     updateStreamedObjectVisibility();
                     updateStreamingDebugVisuals();
+                    updateDebugLightMarkers();
+                    if (directionDebugEnabled) directionDebugGroup.position.set(localPos.x, localPos.y, localPos.z);
                     renderer.info.reset();
                     composer.render();
                     const previousAutoClear = renderer.autoClear;
@@ -9321,6 +9766,8 @@ uniform float uShadowMaxDist;
                 runStreamingTick(false);
                 updateStreamedObjectVisibility();
                 updateStreamingDebugVisuals();
+                updateDebugLightMarkers();
+                if (directionDebugEnabled) directionDebugGroup.position.set(localPos.x, localPos.y, localPos.z);
                 updateDustEffects(dt);
 
                 // --- POSITION LOCAL CHAT SPRITE (follows player each frame) ---

@@ -10,7 +10,7 @@ const DEFAULT_WORLD = {
     name: "Somewhere",
     nameKey: "somewhere",
     isDefault: true,
-    protectedRadius: 10,
+    protectedRadius: 50,
     everyoneCanEdit: true,
     skyColor: "#f5a3bf",
     celShading: true,

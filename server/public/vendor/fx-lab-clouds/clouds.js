@@ -122,6 +122,7 @@ in vec2 vUv;
 uniform sampler2D tDepth;
 uniform sampler3D tCloudTex3D;
 uniform mat4 uInverseViewProjection;
+uniform mat4 uViewProjection;
 uniform vec3 uCameraPosition;
 uniform vec3 uSunDirection;
 uniform vec3 uMoonDirection;
@@ -317,7 +318,8 @@ float screenSpaceRayJitter() {
 }
 
 void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float height,
-               inout vec3 accumulatedLight, inout float transmittance) {
+               inout vec3 accumulatedLight, inout float transmittance,
+               inout float firstCloudDistance) {
   if (interval.y <= interval.x || transmittance < 0.015) return;
   float start = interval.x;
   const float CLOUD_DRAW_DISTANCE = 1000.0;
@@ -399,6 +401,9 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
       float rangeFade = 1.0 - smoothstep(400.0, CLOUD_DRAW_DISTANCE, sampleT);
       density *= rangeFade;
       if (density > 0.0015) {
+          if (firstCloudDistance < 0.0 && transmittance > 0.98) {
+            firstCloudDistance = sampleT;
+          }
           float lightDepth = marchCloudLight(p, uSunDirection, coverage, base, height, quality);
           float beer = exp(-lightDepth * 1.85);
           float powder = 1.0 - exp(-lightDepth * 2.4);
@@ -444,6 +449,7 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
 void main() {
   if (uCoverage <= 0.001) {
     cloudOutput = vec4(0.0);
+    gl_FragDepth = 1.0;
     return;
   }
   vec2 ndc = vUv * 2.0 - 1.0;
@@ -508,18 +514,28 @@ void main() {
 
   vec3 light = vec3(0.0);
   float transmittance = 1.0;
+  float firstCloudDistance = -1.0;
   for (int i = 0; i < 4; i++) {
     if (i >= intervalCount) break;
     if (intervalDecks[i] == 0) {
       marchDeck(uCameraPosition, rayDirection, intervals[i],
-        uLayerBase.x, uLayerHeight.x, light, transmittance);
+        uLayerBase.x, uLayerHeight.x, light, transmittance, firstCloudDistance);
     } else {
       marchDeck(uCameraPosition, rayDirection, intervals[i],
-        uLayerBase.y, uLayerHeight.y, light, transmittance);
+        uLayerBase.y, uLayerHeight.y, light, transmittance, firstCloudDistance);
     }
   }
 
   float alpha = 1.0 - transmittance;
   vec3 color = alpha > 0.001 ? light / alpha : vec3(0.0);
   cloudOutput = vec4(color, alpha);
+  // Store the first intersected cloud shell as a depth surface. The fading
+  // scene pass uses it alongside opaque scene depth so transparent geometry
+  // and clouds sort by actual camera distance rather than pass order.
+  gl_FragDepth = 1.0;
+  if (alpha > 0.02 && firstCloudDistance > 0.0) {
+    vec3 cloudFront = uCameraPosition + rayDirection * firstCloudDistance;
+    vec4 cloudClip = uViewProjection * vec4(cloudFront, 1.0);
+    gl_FragDepth = clamp(cloudClip.z / cloudClip.w * 0.5 + 0.5, 0.0, 1.0);
+  }
 }`;

@@ -799,10 +799,10 @@
           "color": "#fff1d6",
           "position": [
             0,
-            -0.35,
+            0.125,
             0
           ],
-          "distance": 10,
+          "distance": 20,
           "decay": 2
         }
       ]
@@ -829,10 +829,79 @@
           "color": "#fff1d6",
           "position": [
             0,
+            0.125,
+            0
+          ],
+          "distance": 20,
+          "decay": 2
+        }
+      ]
+    },
+    {
+      "id": "lamp",
+      "name": "Lamp",
+      "category": "Lighting",
+      "asset": "Lamp.glb",
+      "image": "Lamp.png",
+      "centerModel": true,
+      "size": [
+        1,
+        6,
+        1
+      ],
+      "hex": "#f2dfb5",
+      "colliders": [
+        {
+          "shape": "box",
+          "center": [
+            0,
             -0.2,
             0
           ],
-          "distance": 10,
+          "halfExtents": [
+            0.3,
+            0.04,
+            0.3
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0,
+            1.125,
+            0
+          ],
+          "halfExtents": [
+            0.055,
+            1.3,
+            0.055
+          ]
+        },
+        {
+          "shape": "box",
+          "center": [
+            0,
+            2.575,
+            0
+          ],
+          "halfExtents": [
+            0.3,
+            0.22,
+            0.3
+          ]
+        }
+      ],
+      "lights": [
+        {
+          "type": "point",
+          "intensity": 3,
+          "color": "#fff1d6",
+          "position": [
+            0,
+            2.675,
+            0
+          ],
+          "distance": 12,
           "decay": 2
         }
       ]
@@ -1037,6 +1106,68 @@
             0.1875,
             0.5,
             0.75
+          ]
+        }
+      ],
+      "lights": []
+    },
+    {
+      "id": "table",
+      "name": "Table",
+      "category": "Home",
+      "asset": "Table.glb",
+      "image": "Table.png",
+      "modelScale": 0.5,
+      "centerModel": false,
+      "size": [
+        4,
+        1,
+        4
+      ],
+      "hex": "#8b6848",
+      "colliders": [
+        {
+          "shape": "box",
+          "center": [
+            -0.25,
+            0.25,
+            -0.25
+          ],
+          "halfExtents": [
+            1,
+            0.25,
+            1
+          ]
+        }
+      ],
+      "lights": []
+    },
+    {
+      "id": "table-carpet",
+      "name": "Table with carpet",
+      "category": "Home",
+      "asset": "TableCarpet.glb",
+      "image": "TableCarpet.png",
+      "modelScale": 0.5,
+      "centerModel": false,
+      "size": [
+        4,
+        1,
+        4
+      ],
+      "hex": "#8b6848",
+      "colliders": [
+        {
+          "shape": "box",
+          "center": [
+            -0.25,
+            0.25,
+            -0.25
+          ],
+          "halfExtents": [
+            1,
+            0.25,
+            1
           ]
         }
       ],
