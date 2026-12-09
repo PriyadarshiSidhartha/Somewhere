@@ -1,5 +1,6 @@
 // Persistent world objects with bounded, on-demand spatial chunk residency.
 // MongoDB remains authoritative; cached chunks are read-through/write-through.
+const crypto = require('crypto');
 const prisma = require('./db');
 const objectCatalog = require('./objectCatalog');
 const { SpatialChunkCache } = require('./spatialChunkCache');
@@ -167,6 +168,10 @@ async function initializeWorld(worldId) {
     return { worldId: String(worldId), initialized: true, objectDataLoaded: false };
 }
 
+function newObjectIdHex() {
+    return crypto.randomBytes(12).toString('hex');
+}
+
 function getAbsoluteRotatedCells(type, gridX, gridY, gridZ, rotation = 0) {
     const definition = objectCatalog.getObject(type);
     if (!definition) return null;
@@ -204,13 +209,19 @@ async function ensureWorldAnchor(worldRecord) {
 
 async function findOccupiedCells(worldId, cells, ignoreObjectId = null) {
     if (!cells.length) return [];
-    // One indexed batch query (not one query per voxel); unique cell index is
-    // used for exact occupancy arbitration across concurrent server workers.
-    const where = { worldId, ...(ignoreObjectId ? { objectId: { not: ignoreObjectId } } : {}), OR: cells.map(([x, y, z]) => ({ x, y, z })) };
-    const rows = await prisma.worldObjectCell.findMany({
-        where,
-        select: { x: true, y: true, z: true, objectId: true },
-    });
+    // Query in bounded batches so bulk commands never build oversized OR arrays,
+    // while the unique [worldId, x, y, z] index enforces exact arbitration.
+    const rows = [];
+    const CHUNK_SIZE = 200;
+    for (let start = 0; start < cells.length; start += CHUNK_SIZE) {
+        const slice = cells.slice(start, start + CHUNK_SIZE);
+        const where = { worldId, ...(ignoreObjectId ? { objectId: { not: ignoreObjectId } } : {}), OR: slice.map(([x, y, z]) => ({ x, y, z })) };
+        const found = await prisma.worldObjectCell.findMany({
+            where,
+            select: { x: true, y: true, z: true, objectId: true },
+        });
+        rows.push(...found);
+    }
     if (!rows.length) return rows;
 
     // The catalog can change while a dimension is dormant. Clean only stale
@@ -218,17 +229,20 @@ async function findOccupiedCells(worldId, cells, ignoreObjectId = null) {
     // placement without requiring a full-world catalog sweep.
     const ids = [...new Set(rows.map((row) => row.objectId))];
     const objects = await prisma.worldObject.findMany({ where: { worldId, id: { in: ids } } });
-    const existingIds = new Set(objects.filter((row) => objectCatalog.getObject(row.type) &&
-        isValidGridPosition(row.gridX, row.gridY, row.gridZ)).map((row) => row.id));
-    const staleIds = ids.filter((id) => !existingIds.has(id));
+    const objectById = new Map(objects.filter((row) => objectCatalog.getObject(row.type) &&
+        isValidGridPosition(row.gridX, row.gridY, row.gridZ)).map((row) => [row.id, row]));
+    const staleIds = ids.filter((id) => !objectById.has(id));
     if (staleIds.length) {
         await prisma.$transaction(async (tx) => {
             await tx.worldObjectCell.deleteMany({ where: { worldId, objectId: { in: staleIds } } });
             await tx.worldObject.deleteMany({ where: { worldId, id: { in: staleIds } } });
         });
+        for (const staleId of staleIds) clearObjectFromCachedChunks(worldId, staleId);
         bumpWorldVersion(worldId);
     }
-    return rows.filter((row) => existingIds.has(row.objectId));
+    return rows
+        .filter((row) => objectById.has(row.objectId))
+        .map((row) => ({ ...row, object: objectRecord(objectById.get(row.objectId)) }));
 }
 
 function updateCachedCells(worldId, cells, objectId, object = null) {
@@ -240,6 +254,20 @@ function updateCachedCells(worldId, cells, objectId, object = null) {
         if (objectId) chunk.occupied.set(key, objectId); else chunk.occupied.delete(key);
         if (object) chunk.objects.set(object.id, object);
         if (!objectId && chunk.objects.has(object?.id)) chunk.objects.delete(object.id);
+    }
+}
+
+function clearObjectFromCachedChunks(worldId, objectId, knownCells = null) {
+    if (!worldId || !objectId) return;
+    if (Array.isArray(knownCells) && knownCells.length) {
+        updateCachedCells(worldId, knownCells, null, { id: objectId });
+    }
+    for (const chunk of CELL_CACHE.chunks.values()) {
+        if (chunk.worldId !== worldId) continue;
+        chunk.objects.delete(objectId);
+        for (const [key, occId] of chunk.occupied) {
+            if (occId === objectId) chunk.occupied.delete(key);
+        }
     }
 }
 
@@ -255,8 +283,8 @@ async function getObjectsInBounds(worldId, bounds, padding = 0) {
 }
 
 // Visual-only streaming read: reuses already-warmed chunks in CELL_CACHE, and on
-// a cold far region runs a single bounded indexed DB range query without
-// evicting active server collision chunks from the 256-chunk cache.
+// a cold far region runs a bounded indexed DB range query with version-retry
+// consistency so concurrent placements/removals cannot split cell and object reads.
 async function getVisualObjectsInBounds(worldId, bounds, padding = 0) {
     const coords = cellChunksForBounds(worldId, bounds, padding);
     if (coords.length > MAX_QUERY_CHUNKS) throw new RangeError(`Spatial query spans ${coords.length} chunks; maximum is ${MAX_QUERY_CHUNKS}.`);
@@ -275,22 +303,26 @@ async function getVisualObjectsInBounds(worldId, bounds, padding = 0) {
     const maxY = Math.floor(bounds.maxY / CELL_SIZE) + padding;
     const minZ = Math.floor(bounds.minZ / CELL_SIZE) - padding;
     const maxZ = Math.floor(bounds.maxZ / CELL_SIZE) + padding;
-    const queryStarted = performance.now();
-    const cells = await prisma.worldObjectCell.findMany({
-        where: {
-            worldId,
-            x: { gte: minX, lte: maxX },
-            y: { gte: minY, lte: maxY },
-            z: { gte: minZ, lte: maxZ },
-        },
-        select: { objectId: true },
-    });
-    const ids = [...new Set(cells.map((cell) => cell.objectId))];
-    const rows = ids.length ? await prisma.worldObject.findMany({ where: { worldId, id: { in: ids } } }) : [];
-    recordDbQuery(queryStarted);
-    return rows
-        .filter((row) => objectCatalog.getObject(row.type) && isValidGridPosition(row.gridX, row.gridY, row.gridZ))
-        .map((row) => objectRecord(row));
+    for (;;) {
+        const version = worldMutationVersions.get(worldId) || 0;
+        const queryStarted = performance.now();
+        const cells = await prisma.worldObjectCell.findMany({
+            where: {
+                worldId,
+                x: { gte: minX, lte: maxX },
+                y: { gte: minY, lte: maxY },
+                z: { gte: minZ, lte: maxZ },
+            },
+            select: { objectId: true },
+        });
+        const ids = [...new Set(cells.map((cell) => cell.objectId))];
+        const rows = ids.length ? await prisma.worldObject.findMany({ where: { worldId, id: { in: ids } } }) : [];
+        recordDbQuery(queryStarted);
+        if (version !== (worldMutationVersions.get(worldId) || 0)) continue;
+        return rows
+            .filter((row) => objectCatalog.getObject(row.type) && isValidGridPosition(row.gridX, row.gridY, row.gridZ))
+            .map((row) => objectRecord(row));
+    }
 }
 
 async function getAllObjects(worldId, center = { x: 0, y: 0, z: 0 }, radius = 50) {
@@ -318,18 +350,44 @@ async function getObject(worldId, objectId) {
     return objectRecord(await prisma.worldObject.findFirst({ where: { id: objectId, worldId } }));
 }
 
-async function placeObject(worldId, type, gridX, gridY, gridZ, rotation = 0) {
+function preparePlacementCandidate(worldId, type, gridX, gridY, gridZ, rotation = 0) {
     const definition = objectCatalog.getObject(type);
-    rotation = objectCatalog.normalizeRotation(rotation);
-    if (!definition || rotation === null || !isValidGridPosition(gridX, gridY, gridZ)) return null;
-    const cells = getAbsoluteRotatedCells(type, gridX, gridY, gridZ, rotation);
-    if (cells.some(([x, y, z]) => !isValidGridPosition(x, y, z))) return null;
+    const normRot = objectCatalog.normalizeRotation(rotation);
+    if (!definition || normRot === null || !isValidGridPosition(gridX, gridY, gridZ)) {
+        return { valid: false, reason: 'Invalid object placement.' };
+    }
+    const cells = getAbsoluteRotatedCells(type, gridX, gridY, gridZ, normRot);
+    if (!cells || cells.some(([x, y, z]) => !isValidGridPosition(x, y, z))) {
+        return { valid: false, reason: 'Placement coordinates must be whole grid positions.' };
+    }
+    return { valid: true, definition, rotation: normRot, cells };
+}
+
+async function placeObjectDetailed(worldId, type, gridX, gridY, gridZ, rotation = 0) {
+    const prep = preparePlacementCandidate(worldId, type, gridX, gridY, gridZ, rotation);
+    if (!prep.valid) return { placed: null, reason: prep.reason, conflict: null };
+    const { cells } = prep;
+    rotation = prep.rotation;
     const reservations = cells.map(([x, y, z]) => `${worldId}:${x},${y},${z}`);
-    if (reservations.some((key) => pendingCells.has(key))) return null;
+    if (reservations.some((key) => pendingCells.has(key))) {
+        return { placed: null, reason: 'That spot is currently being updated.', conflict: { reason: 'pending' } };
+    }
     reservations.forEach((key) => pendingCells.add(key));
     try {
         const persistStarted = performance.now();
-        if ((await findOccupiedCells(worldId, cells)).length) return null;
+        const occupied = await findOccupiedCells(worldId, cells);
+        if (occupied.length) {
+            const first = occupied[0];
+            return {
+                placed: null,
+                reason: 'That object overlaps something else.',
+                conflict: {
+                    cell: [first.x, first.y, first.z],
+                    blockingObjectId: first.objectId,
+                    blockingObject: first.object || null,
+                },
+            };
+        }
         const row = await prisma.$transaction(async (tx) => {
             const created = await tx.worldObject.create({ data: { worldId, type, gridX, gridY, gridZ, rotation, doorOpen: false } });
             await tx.worldObjectCell.createMany({ data: cells.map(([x, y, z]) => ({ worldId, objectId: created.id, x, y, z })) });
@@ -339,18 +397,246 @@ async function placeObject(worldId, type, gridX, gridY, gridZ, rotation = 0) {
         bumpWorldVersion(worldId);
         const object = objectRecord(row);
         updateCachedCells(worldId, cells, object.id, object);
-        return object;
+        return { placed: object, reason: null, conflict: null };
     } catch (error) {
-        if (error.code === 'P2002' || error.code === '11000') return null;
+        if (error.code === 'P2002' || error.code === '11000') {
+            return { placed: null, reason: 'That object overlaps something else.', conflict: { reason: 'unique_constraint' } };
+        }
         throw error;
     } finally { reservations.forEach((key) => pendingCells.delete(key)); }
+}
+
+async function placeObject(worldId, type, gridX, gridY, gridZ, rotation = 0) {
+    const result = await placeObjectDetailed(worldId, type, gridX, gridY, gridZ, rotation);
+    return result.placed;
+}
+
+/**
+ * Authoritative batched object placement with shared validation, per-cell
+ * concurrency reservation, chunked transactions, and clean partial-failure isolation.
+ */
+async function placeObjectsBatch(worldId, items = [], {
+    atomic = false,
+    chunkSize = 50,
+    validateItem = null,
+    shouldAbort = null,
+} = {}) {
+    const placed = [];
+    const rejected = [];
+    if (!worldId || !Array.isArray(items) || items.length === 0) {
+        return { placed, rejected, aborted: false };
+    }
+
+    const reservedInBatch = new Set();
+    const candidates = [];
+    const globalReservations = [];
+
+    for (let index = 0; index < items.length; index++) {
+        const item = items[index] || {};
+        const prep = preparePlacementCandidate(worldId, item.type, item.x, item.y, item.z, item.rotation ?? 0);
+        if (!prep.valid) {
+            rejected.push({ index, requestId: item.requestId ?? null, item, reason: prep.reason });
+            continue;
+        }
+        if (typeof validateItem === 'function') {
+            const customReason = validateItem(item, prep);
+            if (customReason) {
+                rejected.push({ index, requestId: item.requestId ?? null, item, reason: customReason });
+                continue;
+            }
+        }
+        const cellKeys = prep.cells.map(([x, y, z]) => `${worldId}:${x},${y},${z}`);
+        if (cellKeys.some((k) => pendingCells.has(k) || reservedInBatch.has(k))) {
+            rejected.push({
+                index,
+                requestId: item.requestId ?? null,
+                item,
+                reason: 'That spot overlaps another pending placement.',
+            });
+            continue;
+        }
+        cellKeys.forEach((k) => reservedInBatch.add(k));
+        candidates.push({ index, item, prep, cellKeys });
+    }
+
+    if (atomic && rejected.length > 0) {
+        return { placed: [], rejected, aborted: true };
+    }
+
+    for (const c of candidates) {
+        for (const k of c.cellKeys) {
+            pendingCells.add(k);
+            globalReservations.push(k);
+        }
+    }
+
+    try {
+        if (typeof shouldAbort === 'function' && shouldAbort()) {
+            for (const c of candidates) {
+                rejected.push({ index: c.index, requestId: c.item.requestId ?? null, item: c.item, reason: 'Operation cancelled.' });
+            }
+            return { placed, rejected, aborted: true };
+        }
+
+        const allCells = candidates.flatMap((c) => c.prep.cells);
+        const occupiedRows = await findOccupiedCells(worldId, allCells);
+        const occupiedByCellKey = new Map(occupiedRows.map((row) => [cellKey(row.x, row.y, row.z), row]));
+
+        const readyToPersist = [];
+        for (const c of candidates) {
+            let hit = null;
+            for (const [x, y, z] of c.prep.cells) {
+                const found = occupiedByCellKey.get(cellKey(x, y, z));
+                if (found) {
+                    hit = found;
+                    break;
+                }
+            }
+            if (hit) {
+                rejected.push({
+                    index: c.index,
+                    requestId: c.item.requestId ?? null,
+                    item: c.item,
+                    reason: 'That object overlaps something else.',
+                    conflict: {
+                        cell: [hit.x, hit.y, hit.z],
+                        blockingObjectId: hit.objectId,
+                        blockingObject: hit.object || null,
+                    },
+                });
+            } else {
+                readyToPersist.push(c);
+            }
+        }
+
+        if (atomic && rejected.length > 0) {
+            return { placed: [], rejected, aborted: true };
+        }
+
+        const effectiveChunkSize = Math.max(1, Math.min(100, chunkSize));
+        let aborted = false;
+        for (let start = 0; start < readyToPersist.length; start += effectiveChunkSize) {
+            if (typeof shouldAbort === 'function' && shouldAbort()) {
+                aborted = true;
+                for (let j = start; j < readyToPersist.length; j++) {
+                    const c = readyToPersist[j];
+                    rejected.push({ index: c.index, requestId: c.item.requestId ?? null, item: c.item, reason: 'Operation cancelled.' });
+                }
+                break;
+            }
+            const chunk = readyToPersist.slice(start, start + effectiveChunkSize);
+            const persistStarted = performance.now();
+            try {
+                const createdRows = await prisma.$transaction(async (tx) => {
+                    if (typeof tx.worldObject?.createMany === 'function') {
+                        const objectDocs = chunk.map((c) => ({
+                            id: newObjectIdHex(),
+                            worldId,
+                            type: c.item.type,
+                            gridX: c.item.x,
+                            gridY: c.item.y,
+                            gridZ: c.item.z,
+                            rotation: c.prep.rotation,
+                            doorOpen: false,
+                        }));
+                        const cellDocs = [];
+                        for (let i = 0; i < chunk.length; i++) {
+                            const objectId = objectDocs[i].id;
+                            for (const [x, y, z] of chunk[i].prep.cells) {
+                                cellDocs.push({ worldId, objectId, x, y, z });
+                            }
+                        }
+                        await tx.worldObject.createMany({ data: objectDocs });
+                        if (cellDocs.length) await tx.worldObjectCell.createMany({ data: cellDocs });
+                        return objectDocs;
+                    }
+                    const fallbackRows = [];
+                    for (const c of chunk) {
+                        const created = await tx.worldObject.create({
+                            data: {
+                                worldId,
+                                type: c.item.type,
+                                gridX: c.item.x,
+                                gridY: c.item.y,
+                                gridZ: c.item.z,
+                                rotation: c.prep.rotation,
+                                doorOpen: false,
+                            },
+                        });
+                        await tx.worldObjectCell.createMany({
+                            data: c.prep.cells.map(([x, y, z]) => ({ worldId, objectId: created.id, x, y, z })),
+                        });
+                        fallbackRows.push(created);
+                    }
+                    return fallbackRows;
+                });
+                recordPersistence(persistStarted);
+                bumpWorldVersion(worldId);
+                for (let i = 0; i < chunk.length; i++) {
+                    const object = objectRecord(createdRows[i]);
+                    updateCachedCells(worldId, chunk[i].prep.cells, object.id, object);
+                    placed.push({ ...object, requestId: chunk[i].item.requestId ?? null, index: chunk[i].index });
+                }
+            } catch (error) {
+                if (error.code !== 'P2002' && error.code !== '11000') throw error;
+                if (atomic) throw error;
+                // Sub-transaction rolled back cleanly; fall back per item to isolate concurrent conflicts.
+                for (const c of chunk) {
+                    if (typeof shouldAbort === 'function' && shouldAbort()) {
+                        aborted = true;
+                        rejected.push({ index: c.index, requestId: c.item.requestId ?? null, item: c.item, reason: 'Operation cancelled.' });
+                        continue;
+                    }
+                    const single = await prisma.$transaction(async (tx) => {
+                        const existing = await tx.worldObjectCell.findMany({
+                            where: { worldId, OR: c.prep.cells.map(([x, y, z]) => ({ x, y, z })) },
+                            select: { x: true, y: true, z: true, objectId: true },
+                        });
+                        if (existing.length) return { conflict: existing[0] };
+                        const created = await tx.worldObject.create({
+                            data: {
+                                worldId,
+                                type: c.item.type,
+                                gridX: c.item.x,
+                                gridY: c.item.y,
+                                gridZ: c.item.z,
+                                rotation: c.prep.rotation,
+                                doorOpen: false,
+                            },
+                        });
+                        await tx.worldObjectCell.createMany({
+                            data: c.prep.cells.map(([x, y, z]) => ({ worldId, objectId: created.id, x, y, z })),
+                        });
+                        return { created };
+                    }).catch((err) => ((err.code === 'P2002' || err.code === '11000') ? { conflict: { reason: 'unique_constraint' } } : Promise.reject(err)));
+                    if (single.created) {
+                        bumpWorldVersion(worldId);
+                        const object = objectRecord(single.created);
+                        updateCachedCells(worldId, c.prep.cells, object.id, object);
+                        placed.push({ ...object, requestId: c.item.requestId ?? null, index: c.index });
+                    } else {
+                        rejected.push({
+                            index: c.index,
+                            requestId: c.item.requestId ?? null,
+                            item: c.item,
+                            reason: 'That object overlaps something else.',
+                            conflict: single.conflict || null,
+                        });
+                    }
+                }
+            }
+        }
+        return { placed, rejected, aborted };
+    } finally {
+        for (const k of globalReservations) pendingCells.delete(k);
+    }
 }
 
 async function removeObject(worldId, objectId) {
     const object = await getObject(worldId, objectId);
     if (!object || object.type === ANCHOR_TYPE) return null;
     const persistStarted = performance.now();
-    const cells = getAbsoluteRotatedCells(object.type, object.gridX, object.gridY, object.gridZ, object.rotation);
+    const cells = getAbsoluteRotatedCells(object.type, object.gridX, object.gridY, object.gridZ, object.rotation) || [];
     await prisma.$transaction(async (tx) => {
         await tx.worldObjectCell.deleteMany({ where: { worldId, objectId } });
         await tx.worldObject.deleteMany({ where: { worldId, id: objectId } });
@@ -359,9 +645,55 @@ async function removeObject(worldId, objectId) {
     bumpWorldVersion(worldId);
     doorStates.delete(doorStateKey(worldId, objectId));
     doorTransitions.delete(doorStateKey(worldId, objectId));
-    updateCachedCells(worldId, cells, null, object);
-    for (const chunk of CELL_CACHE.chunks.values()) if (chunk.worldId === worldId) chunk.objects.delete(objectId);
+    clearObjectFromCachedChunks(worldId, objectId, cells);
     return object;
+}
+
+async function removeObjectsBatch(worldId, objectIds = [], { shouldAbort = null, chunkSize = 100 } = {}) {
+    const removed = [];
+    const skipped = [];
+    if (!worldId || !Array.isArray(objectIds) || !objectIds.length) return { removed, skipped };
+    const uniqueIds = [...new Set(objectIds.filter((id) => typeof id === 'string' && id.length > 0))];
+    if (!uniqueIds.length) return { removed, skipped };
+
+    const rows = await prisma.worldObject.findMany({ where: { worldId, id: { in: uniqueIds } } });
+    const rowById = new Map(rows.map((r) => [r.id, objectRecord(r)]));
+    const removable = [];
+    for (const id of uniqueIds) {
+        const obj = rowById.get(id);
+        if (!obj || obj.type === ANCHOR_TYPE) {
+            skipped.push({ objectId: id, reason: obj ? "The world anchor can't be removed." : 'No object found there.' });
+        } else {
+            removable.push(obj);
+        }
+    }
+
+    const effectiveChunk = Math.max(1, Math.min(200, chunkSize));
+    for (let start = 0; start < removable.length; start += effectiveChunk) {
+        if (typeof shouldAbort === 'function' && shouldAbort()) {
+            for (let j = start; j < removable.length; j++) {
+                skipped.push({ objectId: removable[j].id, reason: 'Operation cancelled.' });
+            }
+            break;
+        }
+        const chunk = removable.slice(start, start + effectiveChunk);
+        const ids = chunk.map((o) => o.id);
+        const persistStarted = performance.now();
+        await prisma.$transaction(async (tx) => {
+            await tx.worldObjectCell.deleteMany({ where: { worldId, objectId: { in: ids } } });
+            await tx.worldObject.deleteMany({ where: { worldId, id: { in: ids } } });
+        });
+        recordPersistence(persistStarted);
+        bumpWorldVersion(worldId);
+        for (const obj of chunk) {
+            const cells = getAbsoluteRotatedCells(obj.type, obj.gridX, obj.gridY, obj.gridZ, obj.rotation) || [];
+            doorStates.delete(doorStateKey(worldId, obj.id));
+            doorTransitions.delete(doorStateKey(worldId, obj.id));
+            clearObjectFromCachedChunks(worldId, obj.id, cells);
+            removed.push(obj);
+        }
+    }
+    return { removed, skipped };
 }
 
 function getDoorOpenAmount(worldId, object, now = Date.now()) {
@@ -532,6 +864,8 @@ function getMetrics() {
 module.exports = {
     CELL_SIZE, CHUNK_CELLS, COLLISION_DISCOVERY_PADDING_CELLS, ANCHOR_TYPE, ANCHOR_GRID_Y, ANCHOR_TOP_Y,
     isValidGridPosition, initializeWorld, ensureWorldAnchor, getAllObjects, getObjectsInBounds, getVisualObjectsInBounds,
-    ensureChunksForBounds, getObjectAtCell, getObject, placeObject, removeObject, toggleDoor, makeCollider,
+    ensureChunksForBounds, getObjectAtCell, getObject, placeObject, placeObjectDetailed, placeObjectsBatch,
+    removeObject, removeObjectsBatch, toggleDoor, makeCollider, getAbsoluteRotatedCells, clearObjectFromCachedChunks,
+    getChunkCache: () => CELL_CACHE,
     getCollisionSource, getMetrics, cellChunksForBounds, chunkCellBounds,
 };

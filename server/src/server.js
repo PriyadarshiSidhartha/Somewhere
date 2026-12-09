@@ -8,6 +8,8 @@
 require("dotenv").config();
 
 const express    = require("express");
+const compression = require("compression");
+const crypto     = require("crypto");
 const http       = require("http");
 const path       = require("path");
 const passport   = require("passport");
@@ -27,6 +29,7 @@ const {
     setWorldCollisionFn,
 } = require("./simulation");
 const objectWorld = require("./objectWorldState");
+const worldIntegrity = require("./worldIntegrity");
 const prisma = require("./db");
 const objectCatalog = require("./objectCatalog");
 
@@ -39,6 +42,7 @@ const INTERACTION_HANDLERS = new Map([
         const result = await objectWorld.toggleDoor(worldId, objectId);
         if (!result) return false;
         io.to(worldRoom(worldId)).emit('object:door-state', {
+            worldId,
             objectId,
             isOpen: result.isOpen,
             fromAmount: result.fromAmount,
@@ -59,12 +63,75 @@ app.use(express.json({ limit: "5mb" }));
 const sessionMiddleware = createSessionMiddleware();
 app.use(sessionMiddleware);
 
+app.use(compression({
+    filter: (req, res) => {
+        if (/\.(ktx2|png|jpe?g|webp|woff2?)(\?|$)/i.test(req.path)) return false;
+        if (/\.(glb|gltf|wasm|mjs|js|css|html|json)(\?|$)/i.test(req.path)) return true;
+        return compression.filter(req, res);
+    },
+}));
+
 // Passport authentication.
 app.use(passport.initialize());
 app.use(passport.session());
 
-// Serve static files from /public (the Three.js frontend).
-app.use(express.static(path.join(__dirname, "../public")));
+// Serve optimized content-addressed KTX2 textures and versioned GLBs as immutable.
+const PUBLIC_DIR = path.join(__dirname, "../public");
+app.use("/custom-objects-optimized/textures", express.static(path.join(PUBLIC_DIR, "custom-objects-optimized/textures"), {
+    maxAge: "365d",
+    immutable: true,
+    etag: true,
+    setHeaders: (res, filePath) => {
+        if (filePath.endsWith(".ktx2")) res.type("image/ktx2");
+    },
+}));
+app.use("/custom-objects-optimized", express.static(path.join(PUBLIC_DIR, "custom-objects-optimized"), {
+    etag: true,
+    lastModified: true,
+    setHeaders: (res, filePath, stat) => {
+        if (filePath.endsWith(".glb")) res.type("model/gltf-binary");
+        const reqUrl = res.req?.originalUrl || "";
+        if (reqUrl.includes("?v=") || reqUrl.includes("&v=")) {
+            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        } else {
+            res.setHeader("Cache-Control", "public, max-age=300");
+        }
+    },
+}));
+
+// Self-hosted Basis transcoder resources and vendor assets.
+app.use("/vendor", express.static(path.join(PUBLIC_DIR, "vendor"), {
+    maxAge: "30d",
+    etag: true,
+    setHeaders: (res, filePath) => {
+        if (filePath.endsWith(".wasm")) res.type("application/wasm");
+    },
+}));
+
+// Unmodified source assets and thumbnails: cached with ETag revalidation.
+app.use("/custom-objects", express.static(path.join(PUBLIC_DIR, "custom-objects"), {
+    maxAge: "1d",
+    etag: true,
+    lastModified: true,
+    setHeaders: (res, filePath) => {
+        if (filePath.endsWith(".glb")) res.type("model/gltf-binary");
+    },
+}));
+
+// Serve static files from /public (always revalidate HTML/scripts cleanly).
+app.use(express.static(PUBLIC_DIR, {
+    etag: true,
+    lastModified: true,
+    setHeaders: (res, filePath) => {
+        if (filePath.endsWith(".html") || filePath === PUBLIC_DIR) {
+            res.setHeader("Cache-Control", "no-cache");
+        } else if (/\.(mjs|js|css|json)$/i.test(filePath)) {
+            res.setHeader("Cache-Control", "no-cache");
+        } else if (/\.(jpg|jpeg|png|webp)$/i.test(filePath)) {
+            res.setHeader("Cache-Control", "public, max-age=86400");
+        }
+    },
+}));
 
 // Serve shared physics.js so the client can load it.
 app.get("/shared/physics.js", (req, res) => {
@@ -78,9 +145,29 @@ app.get("/shared/physics.js", (req, res) => {
 
 mountAuthRoutes(app);
 
-// Placeable object catalogue endpoint
+const PUBLIC_CATALOG_CACHE = {
+    optimized: buildCatalogPayload({ assetMode: "optimized" }),
+    source: buildCatalogPayload({ assetMode: "source" }),
+};
+
+function buildCatalogPayload(options = {}) {
+    const json = JSON.stringify({
+        objects: objectCatalog.getPublicCatalog(options),
+        ...objectCatalog.getStandaloneAssets(options),
+    });
+    const etag = `W/"${crypto.createHash("sha256").update(json).digest("hex").slice(0, 16)}"`;
+    return { buffer: Buffer.from(json, "utf8"), etag };
+}
+
+// Placeable object catalogue endpoint (pre-serialized + ETag)
 app.get("/api/objects", (req, res) => {
-    res.json({ objects: objectCatalog.getPublicCatalog() });
+    const entry = req.query.assetMode === "source" ? PUBLIC_CATALOG_CACHE.source : PUBLIC_CATALOG_CACHE.optimized;
+    res.setHeader("ETag", entry.etag);
+    res.setHeader("Cache-Control", "no-cache");
+    if (req.headers["if-none-match"] === entry.etag) {
+        return res.status(304).end();
+    }
+    res.type("application/json").send(entry.buffer);
 });
 
 // Health check
@@ -1238,13 +1325,13 @@ io.on("connection", async (socket) => {
             p.canBuild = Boolean(p.baseCanBuild && (p.isAdmin ||
                 isOutsideProtectedArea(targetWorld, p.position.x, p.position.z)));
             const destinationPlayers = [...players.values()].filter((other) => other.worldId === targetWorld.id);
+            socket.emit("world_state", { objects: [], replace: true, worldId: targetWorld.id });
             socket.emit("world:entered", {
                 worldInfo: serializeWorld(targetWorld, p.userId, p.canBuild, p.isAdmin),
                 worldName: targetWorld.name,
                 playerCount: destinationPlayers.length,
                 position: destination,
             });
-            socket.emit("world_state", { objects: [], replace: true });
             socket.emit("players_state", {
                 players: destinationPlayers.filter((other) => other.id !== p.id).map(getPublicPlayerState),
             });
@@ -1270,14 +1357,24 @@ io.on("connection", async (socket) => {
     // OBJECTS: AUTHORITATIVE PLACEMENT AND REMOVAL
     // --------------------------------------------------
 
+    const MAX_BATCH_COMMANDS = 1000;
+
     socket.on("object:place", async (data) => {
         if (!data) return;
         const { x, y, z, type, requestId } = data;
         const rotation = objectCatalog.normalizeRotation(data.rotation ?? 0);
-        const currentWorld = worldsById.get(player.worldId);
-        const reject = (reason) => socket.emit("request_rejected", { action: "object:place", reason, x, y, z, requestId });
-        if (!currentWorld || (!player.isAdmin && (!await canEditWorldBase(currentWorld, player.userId) ||
-            !isOutsideProtectedArea(currentWorld, player.position.x, player.position.z)))) {
+        const targetWorldId = player.worldId;
+        const currentWorld = worldsById.get(targetWorldId);
+        const reject = (reason, extra = {}) => socket.emit("request_rejected", {
+            action: "object:place", reason, x, y, z, requestId, worldId: targetWorldId, ...extra,
+        });
+        if (data.worldId && data.worldId !== targetWorldId) {
+            reject("You left that world before the placement completed.");
+            return;
+        }
+        const canEditBase = currentWorld && (player.isAdmin || await canEditWorldBase(currentWorld, player.userId));
+        if (!currentWorld || !canEditBase ||
+            (!player.isAdmin && !isOutsideProtectedArea(currentWorld, player.position.x, player.position.z))) {
             reject("You can't build there");
             return;
         }
@@ -1291,12 +1388,14 @@ io.on("connection", async (socket) => {
             return;
         }
         try {
-            const placed = await objectWorld.placeObject(currentWorld.id, type, x, y, z, rotation);
+            if (!socket.connected || player.worldId !== targetWorldId) return;
+            const { placed, reason, conflict } = await objectWorld.placeObjectDetailed(targetWorldId, type, x, y, z, rotation);
             if (!placed) {
-                reject("That object overlaps something else.");
+                reject(reason || "That object overlaps something else.", conflict ? { conflict } : {});
                 return;
             }
-            io.to(worldRoom(currentWorld.id)).emit("object:placed", { ...placed, requestId });
+            if (!socket.connected || player.worldId !== targetWorldId) return;
+            io.to(worldRoom(targetWorldId)).emit("object:placed", { ...placed, requestId });
             console.log(`${player.name} placed ${type} at grid (${x},${y},${z})`);
         } catch (err) {
             console.error("object:place error:", err);
@@ -1304,11 +1403,84 @@ io.on("connection", async (socket) => {
         }
     });
 
+    socket.on("object:place_batch", async (data) => {
+        if (!data || !Array.isArray(data.items)) return;
+        const targetWorldId = player.worldId;
+        const currentWorld = worldsById.get(targetWorldId);
+        const batchId = typeof data.batchId === 'string' && data.batchId.length <= 96 ? data.batchId : null;
+        const replyResult = (payload) => socket.emit("object:place_batch_result", {
+            worldId: targetWorldId,
+            batchId,
+            ...payload,
+        });
+        if (data.worldId && data.worldId !== targetWorldId) {
+            replyResult({ placed: [], rejected: data.items.map((item, index) => ({ index, requestId: item?.requestId ?? null, reason: 'World changed before batch started.' })), aborted: true });
+            return;
+        }
+        if (data.items.length === 0 || data.items.length > MAX_BATCH_COMMANDS) {
+            replyResult({ placed: [], rejected: [{ index: 0, requestId: null, reason: `Batch size must be between 1 and ${MAX_BATCH_COMMANDS}.` }], aborted: true });
+            return;
+        }
+        const canEditBase = currentWorld && (player.isAdmin || await canEditWorldBase(currentWorld, player.userId));
+        if (!currentWorld || !canEditBase ||
+            (!player.isAdmin && !isOutsideProtectedArea(currentWorld, player.position.x, player.position.z))) {
+            replyResult({
+                placed: [],
+                rejected: data.items.map((item, index) => ({ index, requestId: item?.requestId ?? null, reason: "You can't build there" })),
+                aborted: true,
+            });
+            return;
+        }
+        try {
+            const result = await objectWorld.placeObjectsBatch(targetWorldId, data.items, {
+                atomic: Boolean(data.atomic),
+                chunkSize: 50,
+                shouldAbort: () => !socket.connected || player.worldId !== targetWorldId,
+                validateItem: (item, prep) => {
+                    if (prep.definition.buildable === false) return 'Invalid object placement.';
+                    if (!player.isAdmin && !isObjectOutsideProtectedArea(currentWorld, item.type, item.x, item.z, prep.rotation)) {
+                        return "You can't build there";
+                    }
+                    return null;
+                },
+            });
+            if (result.placed.length > 0) {
+                io.to(worldRoom(targetWorldId)).emit("object:placed_batch", {
+                    worldId: targetWorldId,
+                    batchId,
+                    objects: result.placed,
+                });
+                console.log(`${player.name} placed batch of ${result.placed.length} objects (${result.rejected.length} rejected) in ${currentWorld.name}`);
+            }
+            if (socket.connected && player.worldId === targetWorldId) {
+                replyResult({
+                    placed: result.placed,
+                    rejected: result.rejected,
+                    aborted: result.aborted,
+                });
+            }
+        } catch (err) {
+            console.error("object:place_batch error:", err);
+            replyResult({
+                placed: [],
+                rejected: data.items.map((item, index) => ({ index, requestId: item?.requestId ?? null, reason: "Couldn't place those objects." })),
+                aborted: true,
+            });
+        }
+    });
+
     socket.on("object:remove", async (data) => {
         if (!data || !objectWorld.isValidGridPosition(data.x, data.y, data.z)) return;
-        const currentWorld = worldsById.get(player.worldId);
-        const object = await objectWorld.getObjectAtCell(player.worldId, data.x, data.y, data.z);
-        const reject = (reason) => socket.emit("request_rejected", { action: "object:remove", reason, requestId: data.requestId });
+        const targetWorldId = player.worldId;
+        const currentWorld = worldsById.get(targetWorldId);
+        const reject = (reason) => socket.emit("request_rejected", {
+            action: "object:remove", reason, requestId: data.requestId, worldId: targetWorldId,
+        });
+        if (data.worldId && data.worldId !== targetWorldId) {
+            reject("You left that world before the removal completed.");
+            return;
+        }
+        const object = await objectWorld.getObjectAtCell(targetWorldId, data.x, data.y, data.z);
         if (!object) {
             reject("No object found there.");
             return;
@@ -1319,21 +1491,134 @@ io.on("connection", async (socket) => {
         }
         if (!currentWorld || (!player.isAdmin && (!await canEditWorldBase(currentWorld, player.userId) ||
             !isOutsideProtectedArea(currentWorld, player.position.x, player.position.z) ||
-            !isObjectOutsideProtectedArea(currentWorld, object.type, object.gridX, object.gridZ)))) {
+            !isObjectOutsideProtectedArea(currentWorld, object.type, object.gridX, object.gridZ, object.rotation ?? 0)))) {
             reject("You can't build there");
             return;
         }
         try {
-            const removed = await objectWorld.removeObject(currentWorld.id, object.id);
+            if (!socket.connected || player.worldId !== targetWorldId) return;
+            const removed = await objectWorld.removeObject(targetWorldId, object.id);
             if (!removed) {
                 reject("That object is no longer there.");
                 return;
             }
-            io.to(worldRoom(currentWorld.id)).emit("object:removed", { objectId: removed.id, requestId: data.requestId });
+            io.to(worldRoom(targetWorldId)).emit("object:removed", { worldId: targetWorldId, objectId: removed.id, requestId: data.requestId });
             console.log(`${player.name} removed ${removed.type} at grid (${removed.gridX},${removed.gridY},${removed.gridZ})`);
         } catch (err) {
             console.error("object:remove error:", err);
             reject("Couldn't remove that object.");
+        }
+    });
+
+    socket.on("object:remove_batch", async (data) => {
+        if (!data || !Array.isArray(data.items)) return;
+        const targetWorldId = player.worldId;
+        const currentWorld = worldsById.get(targetWorldId);
+        const batchId = typeof data.batchId === 'string' && data.batchId.length <= 96 ? data.batchId : null;
+        const replyResult = (payload) => socket.emit("object:remove_batch_result", {
+            worldId: targetWorldId,
+            batchId,
+            ...payload,
+        });
+        if (data.worldId && data.worldId !== targetWorldId) {
+            replyResult({ removed: [], rejected: [{ reason: 'World changed before batch started.' }], aborted: true });
+            return;
+        }
+        if (data.items.length === 0 || data.items.length > MAX_BATCH_COMMANDS) {
+            replyResult({ removed: [], rejected: [{ reason: `Batch size must be between 1 and ${MAX_BATCH_COMMANDS}.` }], aborted: true });
+            return;
+        }
+        const canEditBase = currentWorld && (player.isAdmin || await canEditWorldBase(currentWorld, player.userId));
+        if (!currentWorld || !canEditBase ||
+            (!player.isAdmin && !isOutsideProtectedArea(currentWorld, player.position.x, player.position.z))) {
+            replyResult({
+                removed: [],
+                rejected: data.items.map((item) => ({ objectId: item?.objectId ?? null, requestId: item?.requestId ?? null, reason: "You can't build there" })),
+                aborted: true,
+            });
+            return;
+        }
+        try {
+            const candidateIds = [];
+            const rejected = [];
+            const requestIdByObjectId = new Map();
+            const explicitIds = [...new Set(data.items.map((it) => it?.objectId).filter((id) => typeof id === 'string' && id.length > 0))];
+            const loadedById = explicitIds.length
+                ? new Map((await prisma.worldObject.findMany({ where: { worldId: targetWorldId, id: { in: explicitIds } } })).map((o) => [o.id, o]))
+                : new Map();
+
+            for (const item of data.items) {
+                let obj = item?.objectId ? loadedById.get(item.objectId) || null : null;
+                if (!obj && objectWorld.isValidGridPosition(item?.x, item?.y, item?.z)) {
+                    obj = await objectWorld.getObjectAtCell(targetWorldId, item.x, item.y, item.z);
+                }
+                if (!obj) {
+                    rejected.push({ objectId: item?.objectId ?? null, requestId: item?.requestId ?? null, reason: 'No object found there.' });
+                    continue;
+                }
+                if (obj.type === objectWorld.ANCHOR_TYPE) {
+                    rejected.push({ objectId: obj.id, requestId: item?.requestId ?? null, reason: "The world anchor can't be removed." });
+                    continue;
+                }
+                if (!player.isAdmin && !isObjectOutsideProtectedArea(currentWorld, obj.type, obj.gridX, obj.gridZ, obj.rotation ?? 0)) {
+                    rejected.push({ objectId: obj.id, requestId: item?.requestId ?? null, reason: "You can't build there" });
+                    continue;
+                }
+                if (!requestIdByObjectId.has(obj.id)) {
+                    candidateIds.push(obj.id);
+                    requestIdByObjectId.set(obj.id, item?.requestId ?? null);
+                }
+            }
+
+            const result = await objectWorld.removeObjectsBatch(targetWorldId, candidateIds, {
+                shouldAbort: () => !socket.connected || player.worldId !== targetWorldId,
+            });
+            for (const skip of result.skipped) {
+                rejected.push({ objectId: skip.objectId, requestId: requestIdByObjectId.get(skip.objectId) ?? null, reason: skip.reason });
+            }
+            const removedEntries = result.removed.map((obj) => ({
+                objectId: obj.id,
+                requestId: requestIdByObjectId.get(obj.id) ?? null,
+            }));
+            if (removedEntries.length > 0) {
+                io.to(worldRoom(targetWorldId)).emit("object:removed_batch", {
+                    worldId: targetWorldId,
+                    batchId,
+                    items: removedEntries,
+                });
+                console.log(`${player.name} removed batch of ${removedEntries.length} objects in ${currentWorld.name}`);
+            }
+            if (socket.connected && player.worldId === targetWorldId) {
+                replyResult({ removed: removedEntries, rejected, aborted: false });
+            }
+        } catch (err) {
+            console.error("object:remove_batch error:", err);
+            replyResult({
+                removed: [],
+                rejected: data.items.map((item) => ({ objectId: item?.objectId ?? null, requestId: item?.requestId ?? null, reason: "Couldn't remove those objects." })),
+                aborted: true,
+            });
+        }
+    });
+
+    socket.on("world:inspect", async (data = {}, acknowledge) => {
+        if (typeof acknowledge !== 'function') return;
+        const p = players.get(socket.id);
+        if (!p) return acknowledge({ error: 'Not authenticated.' });
+        const currentWorld = worldsById.get(p.worldId);
+        const authorized = currentWorld && (p.isAdmin || await canEditWorldBase(currentWorld, p.userId));
+        if (!authorized) {
+            return acknowledge({ error: 'Insufficient permissions to inspect world state.' });
+        }
+        try {
+            const objectId = typeof data?.objectId === 'string' && data.objectId.length <= 64 ? data.objectId : null;
+            const x = Number.isInteger(data?.x) ? data.x : null;
+            const y = Number.isInteger(data?.y) ? data.y : null;
+            const z = Number.isInteger(data?.z) ? data.z : null;
+            const report = await worldIntegrity.inspectWorldTarget(currentWorld.id, { objectId, x, y, z });
+            acknowledge({ ok: true, report });
+        } catch (err) {
+            acknowledge({ error: err.message });
         }
     });
 
@@ -1349,6 +1634,10 @@ io.on("connection", async (socket) => {
             });
         };
         if (!p || !objectId) {
+            reject();
+            return;
+        }
+        if (data?.worldId && data.worldId !== p.worldId) {
             reject();
             return;
         }

@@ -56,6 +56,54 @@ function getRotatedOccupiedCells(definition, rotation = 0) {
     return rotations.get(rotation);
 }
 
+const CUSTOM_OBJECTS_DIR = path.join(__dirname, '../public/custom-objects');
+const CUSTOM_OBJECTS_MANIFEST = path.join(CUSTOM_OBJECTS_DIR, 'catalog.json');
+const OPTIMIZED_OBJECTS_DIR = path.join(__dirname, '../public/custom-objects-optimized');
+const OPTIMIZED_MANIFEST_PATH = path.join(OPTIMIZED_OBJECTS_DIR, 'asset-manifest.json');
+
+function loadOptimizationManifest() {
+    if (process.env.USE_OPTIMIZED_ASSETS === '0' || process.env.USE_OPTIMIZED_ASSETS === 'false') {
+        return null;
+    }
+    if (!fs.existsSync(OPTIMIZED_MANIFEST_PATH)) return null;
+    try {
+        return JSON.parse(fs.readFileSync(OPTIMIZED_MANIFEST_PATH, 'utf8'));
+    } catch {
+        return null;
+    }
+}
+
+const OPTIMIZATION_MANIFEST = loadOptimizationManifest();
+
+function resolveCatalogAssetUrls(assetName, manifest = OPTIMIZATION_MANIFEST) {
+    const encoded = encodeURIComponent(assetName);
+    const sourceAssetUrl = `/custom-objects/${encoded}`;
+    const entry = manifest?.assets?.[assetName];
+    if (entry && entry.hash) {
+        const optPath = path.resolve(OPTIMIZED_OBJECTS_DIR, assetName);
+        if (optPath.startsWith(`${path.resolve(OPTIMIZED_OBJECTS_DIR)}${path.sep}`) && fs.existsSync(optPath)) {
+            return {
+                assetUrl: `/custom-objects-optimized/${encoded}?v=${entry.hash}`,
+                fallbackAssetUrl: sourceAssetUrl,
+                sourceAssetUrl,
+                assetHash: entry.hash,
+                assetMode: 'optimized',
+                textureUris: Array.isArray(entry.textureUris) ? [...entry.textureUris] : [],
+            };
+        }
+    }
+    return {
+        assetUrl: sourceAssetUrl,
+        fallbackAssetUrl: sourceAssetUrl,
+        sourceAssetUrl,
+        assetHash: null,
+        assetMode: 'source',
+        textureUris: [],
+    };
+}
+
+const ANCHOR_URLS = resolveCatalogAssetUrls('AnchorStone.glb');
+
 const BUILTIN_OBJECTS = [
     {
         id: 'world_anchor',
@@ -67,7 +115,13 @@ const BUILTIN_OBJECTS = [
         hex: '#667866',
         lights: [],
         visual: {
-            kind: 'gltf', assetUrl: '/custom-objects/AnchorStone.glb', modelScale: GRID_CELL_SIZE,
+            kind: 'gltf',
+            assetUrl: ANCHOR_URLS.assetUrl,
+            fallbackAssetUrl: ANCHOR_URLS.fallbackAssetUrl,
+            sourceAssetUrl: ANCHOR_URLS.sourceAssetUrl,
+            assetHash: ANCHOR_URLS.assetHash,
+            assetMode: ANCHOR_URLS.assetMode,
+            modelScale: GRID_CELL_SIZE,
             centerModel: false, offset: [-HALF_CELL, -HALF_CELL, -HALF_CELL],
             center: [-HALF_CELL, 0, -HALF_CELL], size: [3, GRID_CELL_SIZE, 3],
         },
@@ -75,9 +129,6 @@ const BUILTIN_OBJECTS = [
         colliders: [{ shape: 'box', center: [-HALF_CELL, 0, -HALF_CELL], halfExtents: [1.5, HALF_CELL, 1.5] }],
     },
 ];
-
-const CUSTOM_OBJECTS_DIR = path.join(__dirname, '../public/custom-objects');
-const CUSTOM_OBJECTS_MANIFEST = path.join(CUSTOM_OBJECTS_DIR, 'catalog.json');
 
 function normalizeCatalogLights(lights, label) {
     if (lights === undefined) return [];
@@ -287,7 +338,7 @@ function loadCustomObjects() {
             } : null,
             visual: {
                 kind: 'gltf',
-                assetUrl: `/custom-objects/${encodeURIComponent(asset)}`,
+                ...resolveCatalogAssetUrls(asset),
                 size: worldSize,
                 modelScale,
                 centerModel: centerModel !== false,
@@ -331,10 +382,61 @@ function getObject(id) {
     return typeof id === 'string' ? OBJECT_MAP.get(id) || null : null;
 }
 
-function getPublicCatalog() {
+function getPublicCatalog(options = {}) {
+    const useSource = options?.assetMode === 'source';
     return OBJECT_CATALOG.map(({ id, name, category, buildable, isAnchor, color, hex, imageUrl, lights, interaction, visual, occupiedCells, colliders }) => ({
-        id, name, category, buildable, isAnchor, color, hex, imageUrl, lights: lights || [], interaction, visual, occupiedCells, colliders,
+        id,
+        name,
+        category,
+        buildable,
+        isAnchor,
+        color,
+        hex,
+        imageUrl,
+        lights: lights || [],
+        interaction,
+        visual: useSource && visual?.sourceAssetUrl
+            ? { ...visual, assetUrl: visual.sourceAssetUrl, assetMode: 'source' }
+            : visual,
+        occupiedCells,
+        colliders,
     }));
+}
+
+function getOptimizationManifest() {
+    return OPTIMIZATION_MANIFEST;
+}
+
+function getStandaloneAssets(options = {}) {
+    const useSource = options?.assetMode === 'source';
+    const moonExtra = OPTIMIZATION_MANIFEST?.extras?.moonTexture;
+    const fallbackUrl = '/assets/moon-lroc-2k.jpg';
+    if (!useSource && moonExtra?.uri && moonExtra?.url) {
+        const ktxAbs = path.resolve(OPTIMIZED_OBJECTS_DIR, moonExtra.uri);
+        if (ktxAbs.startsWith(`${path.resolve(OPTIMIZED_OBJECTS_DIR)}${path.sep}`) && fs.existsSync(ktxAbs)) {
+            return {
+                moonTexture: {
+                    url: moonExtra.url,
+                    fallbackUrl: moonExtra.fallbackUrl || fallbackUrl,
+                    assetMode: 'optimized',
+                    codec: moonExtra.codec || 'etc1s',
+                    width: moonExtra.width,
+                    height: moonExtra.height,
+                    bytes: moonExtra.bytes,
+                },
+            };
+        }
+    }
+    return {
+        moonTexture: {
+            url: fallbackUrl,
+            fallbackUrl,
+            assetMode: 'source',
+            codec: 'jpg',
+            width: 2048,
+            height: 1024,
+        },
+    };
 }
 
 function getPlaceableObjects() {
@@ -349,5 +451,8 @@ module.exports = {
     getRotatedOccupiedCells,
     getObject,
     getPublicCatalog,
+    getOptimizationManifest,
+    getStandaloneAssets,
+    resolveCatalogAssetUrls,
     getPlaceableObjects,
 };

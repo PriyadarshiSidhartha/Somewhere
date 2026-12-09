@@ -458,6 +458,21 @@
             line-height: 1.2;
         }
 
+        .graphics-select {
+            background: rgba(255, 255, 255, 0.1);
+            color: #f3f4f6;
+            border: 1px solid rgba(255, 255, 255, 0.22);
+            border-radius: 6px;
+            font-size: 0.72rem;
+            padding: 3px 6px;
+            outline: none;
+            cursor: pointer;
+        }
+        .graphics-select option {
+            background: #1b1e28;
+            color: #f3f4f6;
+        }
+
         .toggle-desc {
             font-size: 0.62rem;
             color: #888;
@@ -1527,6 +1542,20 @@
                             </div>
                         </div>
 
+                        <!-- Graphics Quality Preset -->
+                        <div class="expanded-section">
+                            <div class="expanded-label">GRAPHICS</div>
+                            <div class="toggle-setting">
+                                <label class="toggle-title" for="select-graphics-quality">Graphics quality</label>
+                                <select id="select-graphics-quality" class="graphics-select" aria-label="Graphics quality preset">
+                                    <option value="low">Low</option>
+                                    <option value="medium">Medium</option>
+                                    <option value="high">High</option>
+                                    <option value="ultra">Ultra</option>
+                                </select>
+                            </div>
+                        </div>
+
                         <!-- Friends List -->
                         <div class="expanded-section friends-section">
                             <div class="friends-header">
@@ -1670,8 +1699,17 @@
         import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
         import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
         import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+        import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
         import { CSM } from 'three/addons/csm/CSM.js';
         import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
+        import {
+            SharedTextureRegistry,
+            SharedMaterialRegistry,
+            wrapKtx2LoaderWithSharedCache,
+            disposeManagedMaterial,
+            disposeObjectResources,
+            estimateTexturesGpuMemoryBytes,
+        } from './resourceSharing.mjs';
         import { firstCameraSphereHit } from './cameraAvoidance.mjs';
         import { raycastOccupiedGrid } from './gridRaycast.mjs';
         import { ClientSpatialIndex } from './clientSpatialIndex.mjs';
@@ -1695,9 +1733,20 @@
             DEFAULT_SHADOW_SETTINGS,
             evaluateShadowTierAndFade,
             computeCascadeViewRanges,
+            evaluateCascadeShadowUpdates,
+            createCascadeShadowSnapshot,
+            captureCascadeShadowState,
+            restoreCascadeShadowState,
         } from './shadowTiers.mjs';
+        import {
+            GRAPHICS_PRESET_NAMES,
+            getGraphicsPresetConfig,
+            loadSavedGraphicsPreset,
+            saveGraphicsPreset,
+            isObjectEssentialForReveal,
+        } from './graphicsQuality.mjs';
         import { CLOUDS_COMMON_GLSL, VOL_RES } from './vendor/fx-lab-clouds/atmosphere.js';
-        import { bakeCloudNoiseVolume, CLOUDS_FRAGMENT_SHADER } from './vendor/fx-lab-clouds/clouds.js';
+        import { bakeCloudNoiseVolume, bakeCloudWeatherTextureData, CLOUDS_FRAGMENT_SHADER } from './vendor/fx-lab-clouds/clouds.js';
 
         RectAreaLightUniformsLib.init();
 
@@ -1740,21 +1789,31 @@
             collisionMargin: CAMERA_COLLISION_MARGIN,
             recoverySpeed: CAMERA_COLLISION_RECOVERY_SPEED,
         };
+        let currentGraphicsPreset = loadSavedGraphicsPreset();
+        const INITIAL_GRAPHICS_CONFIG = getGraphicsPresetConfig(currentGraphicsPreset);
         const DEFAULT_RENDER_DEBUG = {
-            celestialShadows: true,
+            celestialShadows: INITIAL_GRAPHICS_CONFIG.celestialShadows,
             artificialShadows: true,
-            contourOutlines: true,
-            clouds: true,
-            godRays: true,
-            bloom: true,
-            antialiasing: true,
+            contourOutlines: INITIAL_GRAPHICS_CONFIG.contourOutlines,
+            clouds: INITIAL_GRAPHICS_CONFIG.clouds,
+            godRays: INITIAL_GRAPHICS_CONFIG.godRays,
+            bloom: INITIAL_GRAPHICS_CONFIG.bloom,
+            antialiasing: INITIAL_GRAPHICS_CONFIG.antialiasing,
             distanceFading: true,
             transparentPass: true,
             foregroundOverlay: true,
             removeOutline: true,
             instancing: true,
+            profileGpuPasses: false,
             renderBatchCellSize: 32,
-            maxPixelRatio: 1.5,
+            maxPixelRatio: INITIAL_GRAPHICS_CONFIG.maxPixelRatio,
+            contourTapMode: INITIAL_GRAPHICS_CONFIG.contourTapMode,
+            shadowCascadeIntervals: [...INITIAL_GRAPHICS_CONFIG.shadowCascadeIntervals],
+            bloomResolutionScale: INITIAL_GRAPHICS_CONFIG.bloomResolutionScale,
+            cloudScale: INITIAL_GRAPHICS_CONFIG.cloudScale,
+            cloudStepScale: INITIAL_GRAPHICS_CONFIG.cloudStepScale,
+            godRayScale: INITIAL_GRAPHICS_CONFIG.godRayScale,
+            godRaySamples: INITIAL_GRAPHICS_CONFIG.godRaySamples,
         };
         const RENDER_DEBUG = window.RENDER_DEBUG = { ...DEFAULT_RENDER_DEBUG };
 
@@ -1954,10 +2013,13 @@
 
         let currentUser = null;
 
+        const assetModeParam = new URLSearchParams(window.location.search).get('assetMode');
+        const objectsCatalogEndpoint = assetModeParam === 'source' ? '/api/objects?assetMode=source' : '/api/objects';
+
         try {
             const [meRes, objectsRes] = await Promise.all([
                 fetch('/api/me').catch((e) => ({ ok: false, error: e })),
-                fetch('/api/objects').catch((e) => ({ ok: false, error: e })),
+                fetch(objectsCatalogEndpoint).catch((e) => ({ ok: false, error: e })),
             ]);
 
             let meData = { loggedIn: false };
@@ -1990,7 +2052,7 @@
                 if (hudName) hudName.textContent = currentUser.displayName;
 
                 // Wait until game session, world, and player are fully ready
-                const completeInitialReveal = await startGame(currentUser, blockCatalog);
+                const completeInitialReveal = await startGame(currentUser, blockCatalog, objectsData.moonTexture || null);
 
                 // Reveal the game world cleanly, then unlock player input
                 await ScreenTransition.fadeFromBlack(500);
@@ -2010,7 +2072,7 @@
         // STEP 2: THE GAME
         // ================================================================
 
-        function startGame(user, blockCatalog) {
+        function startGame(user, blockCatalog, moonTextureMeta = null) {
             return new Promise((resolveGameReady) => {
                 let isGameReady = false;
                 let worldLoadingLocked = true;
@@ -2031,6 +2093,9 @@
                     isGameReady = true;
                     resolveGameReady(() => {
                         worldLoadingLocked = false;
+                        if (typeof scheduleBackgroundCatalogPreload === 'function') {
+                            scheduleBackgroundCatalogPreload();
+                        }
                     });
                 }
 
@@ -2073,6 +2138,10 @@
             renderer.setSize(window.innerWidth, window.innerHeight);
             renderer.shadowMap.enabled = true;
             renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+            const ktx2Loader = wrapKtx2LoaderWithSharedCache(
+                new KTX2Loader().setTranscoderPath('/vendor/basis/').detectSupport(renderer),
+                THREE
+            );
 
             const scene = new THREE.Scene();
             const foregroundOverlayScene = new THREE.Scene();
@@ -2092,8 +2161,43 @@
                 uFadeStart: { value: FOG_CONFIG.fadeStart },
                 uCullDistance: { value: FOG_CONFIG.cullDistance },
             };
-            const moonSurfaceTexture = new THREE.TextureLoader().load('/assets/moon-lroc-2k.jpg');
-            moonSurfaceTexture.colorSpace = THREE.SRGBColorSpace;
+            let moonSurfaceTexture = null;
+            const loadFallbackMoonTexture = () => {
+                const fallbackUrl = moonTextureMeta?.fallbackUrl || '/assets/moon-lroc-2k.jpg';
+                const tex = new THREE.TextureLoader().load(fallbackUrl);
+                tex.colorSpace = THREE.SRGBColorSpace;
+                moonSurfaceTexture = tex;
+                if (typeof skyDome !== 'undefined' && skyDome?.material?.uniforms?.uMoonTexture) {
+                    skyDome.material.uniforms.uMoonTexture.value = tex;
+                }
+                return tex;
+            };
+            if (moonTextureMeta?.assetMode === 'optimized' && moonTextureMeta?.url) {
+                // Placeholder 1x1 dark texture until KTX2 finishes transcoding, then swap cleanly.
+                const placeholderTex = new THREE.DataTexture(new Uint8Array([120, 120, 120, 255]), 1, 1, THREE.RGBAFormat);
+                placeholderTex.colorSpace = THREE.SRGBColorSpace;
+                placeholderTex.needsUpdate = true;
+                moonSurfaceTexture = placeholderTex;
+                ktx2Loader.load(
+                    moonTextureMeta.url,
+                    (tex) => {
+                        tex.colorSpace = THREE.SRGBColorSpace;
+                        tex.needsUpdate = true;
+                        moonSurfaceTexture = tex;
+                        if (skyDome?.material?.uniforms?.uMoonTexture) {
+                            skyDome.material.uniforms.uMoonTexture.value = tex;
+                        }
+                        placeholderTex.dispose();
+                    },
+                    undefined,
+                    () => {
+                        loadFallbackMoonTexture();
+                        placeholderTex.dispose();
+                    }
+                );
+            } else {
+                loadFallbackMoonTexture();
+            }
             const skyUniforms = {
                 uSkyTint: { value: new THREE.Color('#f5a3bf') },
                 uStarTime: { value: 0 },
@@ -2197,20 +2301,23 @@
                         float stars = starVisibilityMask > 0.001
                             ? starField(rayDirection) * starVisibilityMask
                             : 0.0;
-                        float moonProximity = exp(-max(1.0 - moonAlignment, 0.0) * 52.0)
-                            * uMoonVisibility;
-                        float moonDiskMask = smoothstep(0.99825, 0.99865, moonAlignment)
-                            * uMoonVisibility;
-                        stars *= (1.0 - 0.82 * moonProximity) * (1.0 - moonDiskMask);
-                        sky += vec3(0.72, 0.82, 1.0) * stars * 0.42;
                         float moonHorizonFade = smoothstep(-0.02, 0.02, rayDirection.y);
-                        float moonGlowWide = exp(-max(1.0 - moonAlignment, 0.0) * 34.0);
-                        float moonGlowCore = exp(-max(1.0 - moonAlignment, 0.0) * 210.0);
-                        sky += (vec3(0.045, 0.060, 0.095) * moonGlowWide
-                            + vec3(0.070, 0.085, 0.12) * moonGlowCore)
-                            * moonHorizonFade * uMoonVisibility;
-                        float moonDisk = smoothstep(0.99845, 0.99865, moonAlignment)
-                            * moonHorizonFade;
+                        float moonDisk = 0.0;
+                        if (uMoonVisibility > 0.001 && uMoonDirection.y > -0.08) {
+                            float moonProximity = exp(-max(1.0 - moonAlignment, 0.0) * 52.0)
+                                * uMoonVisibility;
+                            float moonDiskMask = smoothstep(0.99825, 0.99865, moonAlignment)
+                                * uMoonVisibility;
+                            stars *= (1.0 - 0.82 * moonProximity) * (1.0 - moonDiskMask);
+                            float moonGlowWide = exp(-max(1.0 - moonAlignment, 0.0) * 34.0);
+                            float moonGlowCore = exp(-max(1.0 - moonAlignment, 0.0) * 210.0);
+                            sky += (vec3(0.045, 0.060, 0.095) * moonGlowWide
+                                + vec3(0.070, 0.085, 0.12) * moonGlowCore)
+                                * moonHorizonFade * uMoonVisibility;
+                            moonDisk = smoothstep(0.99845, 0.99865, moonAlignment)
+                                * moonHorizonFade;
+                        }
+                        sky += vec3(0.72, 0.82, 1.0) * stars * 0.42;
                         if (moonDisk > 0.001 && uMoonVisibility > 0.001) {
                             vec3 moonDirection = normalize(uMoonDirection);
                             vec3 referenceAxis = abs(moonDirection.y) < 0.95
@@ -2244,13 +2351,14 @@
                 `,
                 side: THREE.FrontSide,
                 depthWrite: false,
-                depthTest: false,
+                depthTest: true,
+                depthFunc: THREE.LessEqualDepth,
                 toneMapped: false,
             }));
             skyDome.frustumCulled = false;
             skyDome.material.customProgramCacheKey = () => 'fx-lab-physical-sky-nasa-moon-texture-v11';
             skyDome.userData.excludeFromContours = true;
-            skyDome.renderOrder = -100;
+            skyDome.renderOrder = 1000;
             scene.add(skyDome);
 
             const RENDER_LAYER_OPAQUE = 0;
@@ -2403,10 +2511,17 @@
                             tDepth: { value: this.normalTarget.depthTexture },
                             uResolution: { value: new THREE.Vector2(1, 1) },
                             uNearFar: { value: new THREE.Vector2(targetCamera.near, targetCamera.far) },
+                            uLinearDepthCoeff: {
+                                value: new THREE.Vector2(
+                                    (targetCamera.near * targetCamera.far) / Math.max(0.0001, targetCamera.far - targetCamera.near),
+                                    targetCamera.far / Math.max(0.0001, targetCamera.far - targetCamera.near)
+                                ),
+                            },
                             uNormalThreshold: { value: new THREE.Vector2(...CONTOUR_SETTINGS.normalThreshold) },
                             uDepthThreshold: { value: new THREE.Vector2(...CONTOUR_SETTINGS.depthThreshold) },
                             uContourOpacity: { value: CONTOUR_SETTINGS.opacity },
                             uContourWidth: { value: CONTOUR_SETTINGS.width },
+                            uContourTapMode: { value: 1 },
                             uTanHalfFovAspect: {
                                 value: new THREE.Vector2(
                                     Math.tan(THREE.MathUtils.degToRad(targetCamera.fov * 0.5)) * targetCamera.aspect,
@@ -2429,77 +2544,121 @@
                             uniform sampler2D tDepth;
                             uniform vec2 uResolution;
                             uniform vec2 uNearFar;
+                            uniform vec2 uLinearDepthCoeff;
                             uniform vec2 uNormalThreshold;
                             uniform vec2 uDepthThreshold;
                             uniform float uContourOpacity;
                             uniform float uContourWidth;
+                            uniform int uContourTapMode;
                             uniform vec2 uTanHalfFovAspect;
                             uniform float uOutlineFadeStart;
                             uniform float uOutlineFadeEnd;
                             varying vec2 vUv;
 
-                            float linearDepth(float depth) {
-                                float z = depth * 2.0 - 1.0;
-                                return (2.0 * uNearFar.x * uNearFar.y) /
-                                    (uNearFar.y + uNearFar.x - z * (uNearFar.y - uNearFar.x));
+                            float linearDepthFast(float depth) {
+                                return uLinearDepthCoeff.x / max(0.00001, uLinearDepthCoeff.y - depth);
+                            }
+
+                            void sampleEdgeTap(vec2 sampleUv, vec3 centerNormal, float centerDepth,
+                                               inout float minDepth, inout float normalEdge, inout float depthEdge) {
+                                vec3 sampleNormal = texture2D(tNormal, sampleUv).xyz * 2.0 - 1.0;
+                                float sampleDepth = linearDepthFast(texture2D(tDepth, sampleUv).x);
+                                minDepth = min(minDepth, sampleDepth);
+                                normalEdge = max(normalEdge, 1.0 - dot(centerNormal, sampleNormal));
+                                float relativeDepth = abs(centerDepth - sampleDepth) / max(min(centerDepth, sampleDepth), 0.1);
+                                depthEdge = max(depthEdge, relativeDepth);
                             }
 
                             void main() {
-                                vec3 centerNormal = normalize(texture2D(tNormal, vUv).xyz * 2.0 - 1.0);
-                                float centerDepth = linearDepth(texture2D(tDepth, vUv).x);
+                                vec4 color = texture2D(tDiffuse, vUv);
+                                if (uContourOpacity <= 0.001) {
+                                    gl_FragColor = color;
+                                    return;
+                                }
+                                float rawDepth = texture2D(tDepth, vUv).x;
+                                vec3 centerNormal = texture2D(tNormal, vUv).xyz * 2.0 - 1.0;
+                                float centerDepth = linearDepthFast(rawDepth);
                                 float minDepth = centerDepth;
                                 float normalEdge = 0.0;
                                 float depthEdge = 0.0;
                                 vec2 texel = uContourWidth / uResolution;
 
-                                for (int y = -1; y <= 1; y++) {
-                                    for (int x = -1; x <= 1; x++) {
-                                        if (x == 0 && y == 0) continue;
-                                        vec2 sampleUv = vUv + vec2(float(x), float(y)) * texel;
-                                        vec3 sampleNormal = normalize(texture2D(tNormal, sampleUv).xyz * 2.0 - 1.0);
-                                        float sampleDepth = linearDepth(texture2D(tDepth, sampleUv).x);
-                                        minDepth = min(minDepth, sampleDepth);
-                                        normalEdge = max(normalEdge, 1.0 - dot(centerNormal, sampleNormal));
-                                        float relativeDepth = abs(centerDepth - sampleDepth) / max(min(centerDepth, sampleDepth), 0.1);
-                                        depthEdge = max(depthEdge, relativeDepth);
-                                    }
+                                // 4 cardinal taps are always evaluated; diagonal taps add corner
+                                // completeness in High/Ultra quality mode without re-normalizing normals.
+                                sampleEdgeTap(vUv + vec2(texel.x, 0.0), centerNormal, centerDepth, minDepth, normalEdge, depthEdge);
+                                sampleEdgeTap(vUv - vec2(texel.x, 0.0), centerNormal, centerDepth, minDepth, normalEdge, depthEdge);
+                                sampleEdgeTap(vUv + vec2(0.0, texel.y), centerNormal, centerDepth, minDepth, normalEdge, depthEdge);
+                                sampleEdgeTap(vUv - vec2(0.0, texel.y), centerNormal, centerDepth, minDepth, normalEdge, depthEdge);
+                                if (uContourTapMode > 0) {
+                                    sampleEdgeTap(vUv + vec2(texel.x, texel.y), centerNormal, centerDepth, minDepth, normalEdge, depthEdge);
+                                    sampleEdgeTap(vUv + vec2(-texel.x, texel.y), centerNormal, centerDepth, minDepth, normalEdge, depthEdge);
+                                    sampleEdgeTap(vUv + vec2(texel.x, -texel.y), centerNormal, centerDepth, minDepth, normalEdge, depthEdge);
+                                    sampleEdgeTap(vUv - vec2(texel.x, texel.y), centerNormal, centerDepth, minDepth, normalEdge, depthEdge);
                                 }
 
+                                if (minDepth > uOutlineFadeEnd + 2.0) {
+                                    gl_FragColor = color;
+                                    return;
+                                }
                                 float contour = max(
                                     smoothstep(uNormalThreshold.x, uNormalThreshold.y, normalEdge),
                                     smoothstep(uDepthThreshold.x, uDepthThreshold.y, depthEdge)
                                 );
+                                if (contour <= 0.001) {
+                                    gl_FragColor = color;
+                                    return;
+                                }
                                 vec2 ndc = vUv * 2.0 - 1.0;
                                 float euclideanDistance = minDepth * length(vec3(ndc * uTanHalfFovAspect, -1.0));
                                 float outlineFade = 1.0 - smoothstep(uOutlineFadeStart, uOutlineFadeEnd, euclideanDistance);
-                                vec4 color = texture2D(tDiffuse, vUv);
                                 color.rgb = mix(color.rgb, vec3(0.0), contour * uContourOpacity * outlineFade);
                                 gl_FragColor = color;
                             }
                         `,
                     });
                     this.fsQuad = new FullScreenQuad(this.contourMaterial);
+                    this._lastFov = -1;
+                    this._lastAspect = -1;
+                    this._lastNear = -1;
+                    this._lastFar = -1;
                 }
 
                 setSize(width, height) {
                     this.normalTarget.setSize(width, height);
                     this.contourMaterial.uniforms.uResolution.value.set(width, height);
+                    this._syncProjectionUniforms();
+                }
+
+                _syncProjectionUniforms() {
+                    if (
+                        this._lastFov === this.camera.fov &&
+                        this._lastAspect === this.camera.aspect &&
+                        this._lastNear === this.camera.near &&
+                        this._lastFar === this.camera.far
+                    ) {
+                        return;
+                    }
+                    this._lastFov = this.camera.fov;
+                    this._lastAspect = this.camera.aspect;
+                    this._lastNear = this.camera.near;
+                    this._lastFar = this.camera.far;
                     const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
-                    const aspect = height > 0 ? width / height : 1;
+                    const aspect = this.camera.aspect || 1;
                     this.contourMaterial.uniforms.uTanHalfFovAspect.value.set(tanHalfFov * aspect, tanHalfFov);
+                    const near = this.camera.near;
+                    const far = this.camera.far;
+                    const span = Math.max(0.0001, far - near);
+                    this.contourMaterial.uniforms.uNearFar.value.set(near, far);
+                    this.contourMaterial.uniforms.uLinearDepthCoeff.value.set((near * far) / span, far / span);
                 }
 
                 render(renderingRenderer, writeBuffer, readBuffer) {
                     // Keep the per-pixel outline range in sync with the active
                     // camera so the 30–40 unit fade remains camera-relative.
-                    const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
-                    this.contourMaterial.uniforms.uNearFar.value.set(this.camera.near, this.camera.far);
-                    this.contourMaterial.uniforms.uTanHalfFovAspect.value.set(
-                        tanHalfFov * this.camera.aspect,
-                        tanHalfFov
-                    );
+                    this._syncProjectionUniforms();
                     this.contourMaterial.uniforms.uOutlineFadeStart.value = FOG_CONFIG.outlineFadeStart;
                     this.contourMaterial.uniforms.uOutlineFadeEnd.value = FOG_CONFIG.outlineFadeEnd;
+                    const outlinesActive = Boolean(outlinesEnabled && RENDER_DEBUG.contourOutlines);
                     const previousOverride = this.scene.overrideMaterial;
                     const previousBackground = this.scene.background;
                     if (!this._savedClearColor) this._savedClearColor = new THREE.Color();
@@ -2520,6 +2679,7 @@
                         }
                     }
 
+                    const gl = renderingRenderer.getContext();
                     try {
                         this.camera.layers.set(RENDER_LAYER_CONTOUR);
                         this.scene.overrideMaterial = this.normalMaterial;
@@ -2527,9 +2687,13 @@
                         renderingRenderer.shadowMap.autoUpdate = false;
                         renderingRenderer.setClearColor(0x000000, 1);
                         renderingRenderer.setRenderTarget(this.normalTarget);
-                        renderingRenderer.clear(true, true, true);
-                        renderingRenderer.render(this.scene, this.camera);
+                        renderingRenderer.clear(outlinesActive, true, true);
+                        if (!outlinesActive) gl.colorMask(false, false, false, false);
+                        runWithGpuProfileTag('contourNormal', () => {
+                            renderingRenderer.render(this.scene, this.camera);
+                        });
                     } finally {
+                        if (!outlinesActive) gl.colorMask(true, true, true, true);
                         this.camera.layers.mask = previousLayerMask;
                         renderingRenderer.shadowMap.autoUpdate = previousShadowAuto;
                         this.scene.overrideMaterial = previousOverride;
@@ -2543,11 +2707,14 @@
                     this.contourMaterial.uniforms.tDiffuse.value = readBuffer.texture;
                     this.contourMaterial.uniforms.uNormalThreshold.value.fromArray(CONTOUR_SETTINGS.normalThreshold);
                     this.contourMaterial.uniforms.uDepthThreshold.value.fromArray(CONTOUR_SETTINGS.depthThreshold);
-                    this.contourMaterial.uniforms.uContourOpacity.value = outlinesEnabled ? CONTOUR_SETTINGS.opacity : 0;
+                    this.contourMaterial.uniforms.uContourOpacity.value = outlinesActive ? CONTOUR_SETTINGS.opacity : 0;
                     this.contourMaterial.uniforms.uContourWidth.value = CONTOUR_SETTINGS.width;
+                    this.contourMaterial.uniforms.uContourTapMode.value = (Number(RENDER_DEBUG.contourTapMode) === 4) ? 0 : 1;
                     renderingRenderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
                     if (this.clear) renderingRenderer.clear();
-                    this.fsQuad.render(renderingRenderer);
+                    runWithGpuProfileTag('contourEdge', () => {
+                        this.fsQuad.render(renderingRenderer);
+                    });
                 }
 
                 dispose() {
@@ -2576,15 +2743,29 @@
                 return texture;
             }
 
+            function createCloudWeatherTexture() {
+                const { data, size } = bakeCloudWeatherTextureData(512);
+                const texture = new THREE.DataTexture(data, size, size, THREE.RGBAFormat, THREE.UnsignedByteType);
+                texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+                texture.minFilter = THREE.LinearFilter;
+                texture.magFilter = THREE.LinearFilter;
+                texture.generateMipmaps = false;
+                texture.unpackAlignment = 1;
+                texture.needsUpdate = true;
+                return texture;
+            }
+
             class VolumetricCloudPass extends Pass {
                 constructor(targetCamera, sceneDepthTexture) {
                     super();
                     this.camera = targetCamera;
                     this.sceneDepthTexture = sceneDepthTexture;
                     this.needsSwap = true;
-                    this.renderScale = 0.42;
+                    this.renderScale = INITIAL_GRAPHICS_CONFIG.cloudScale;
+                    this.godRayScale = INITIAL_GRAPHICS_CONFIG.godRayScale;
                     this.time = 0;
                     this.noiseTexture = createCloudNoiseTexture();
+                    this.weatherTexture = createCloudWeatherTexture();
                     this.cloudTarget = new THREE.WebGLRenderTarget(1, 1, {
                         format: THREE.RGBAFormat,
                         type: THREE.UnsignedByteType,
@@ -2623,6 +2804,7 @@
                         glslVersion: THREE.GLSL3,
                         uniforms: {
                             tDepth: { value: this.sceneDepthTexture },
+                            tWeatherTex: { value: this.weatherTexture },
                             tCloudTex3D: { value: this.noiseTexture },
                             uInverseViewProjection: { value: new THREE.Matrix4() },
                             uCameraPosition: { value: new THREE.Vector3() },
@@ -2633,6 +2815,7 @@
                             uLayerHeight: { value: new THREE.Vector2(14, 16) },
                             uCoverage: { value: 0.72 },
                             uCloudThickness: { value: 1.0 },
+                            uCloudStepScale: { value: INITIAL_GRAPHICS_CONFIG.cloudStepScale },
                             uTime: { value: 0 },
                             uViewProjection: { value: new THREE.Matrix4() },
                         },
@@ -2718,8 +2901,10 @@
                                     color = mix(color, clouds.rgb, clouds.a);
                                 }
 
-                                vec2 rays = texture2D(tGodRays, vUv).rg;
-                                color += vec3(1.0, 0.78, 0.60) * rays.r * uGodRayStrength;
+                                if (uGodRayStrength > 0.001) {
+                                    vec2 rays = texture2D(tGodRays, vUv).rg;
+                                    color += vec3(1.0, 0.78, 0.60) * rays.r * uGodRayStrength;
+                                }
                                 gl_FragColor = vec4(color, sceneColor.a);
                             }
                         `,
@@ -2734,6 +2919,7 @@
                             tSceneDepth: { value: this.sceneDepthTexture },
                             uSunScreenPosition: { value: new THREE.Vector2(0.5, 0.5) },
                             uSunVisibility: { value: 0 },
+                            uGodRaySamples: { value: INITIAL_GRAPHICS_CONFIG.godRaySamples },
                         },
                         vertexShader: `
                             varying vec2 vUv;
@@ -2748,37 +2934,53 @@
                             uniform sampler2D tSceneDepth;
                             uniform vec2 uSunScreenPosition;
                             uniform float uSunVisibility;
+                            uniform int uGodRaySamples;
                             varying vec2 vUv;
                             float pixelRandom(vec2 pixel) {
                                 return fract(sin(dot(pixel, vec2(127.1, 311.7))) * 43758.5453);
                             }
                             void main() {
-                                if (uSunVisibility < 0.01) {
+                                if (uSunVisibility < 0.01 || uGodRaySamples <= 0) {
                                     gl_FragColor = vec4(0.0);
                                     return;
                                 }
-                                const int SAMPLES = 32;
-                                vec2 deltaSun = (vUv - uSunScreenPosition) * (0.94 / float(SAMPLES));
+                                // Reject opaque geometry, thick cloud interiors, and out-of-range pixels
+                                // before running the radial raymarch loop.
+                                float localDepth = texture2D(tSceneDepth, vUv).x;
+                                if (localDepth < 0.999999) {
+                                    gl_FragColor = vec4(0.0);
+                                    return;
+                                }
+                                float localCloud = texture2D(tClouds, vUv).a;
+                                float localCloudGap = 1.0 - smoothstep(0.015, 0.18, localCloud);
+                                if (localCloudGap <= 0.001) {
+                                    gl_FragColor = vec4(0.0);
+                                    return;
+                                }
+                                float sunDistance = length((vUv - uSunScreenPosition) * vec2(1.0, 0.85));
+                                float sunFade = exp(-sunDistance * 1.35);
+                                if (sunFade * uSunVisibility < 0.004) {
+                                    gl_FragColor = vec4(0.0);
+                                    return;
+                                }
+                                const int MAX_SAMPLES = 32;
+                                int sampleCount = clamp(uGodRaySamples, 8, MAX_SAMPLES);
+                                float sampleScale = float(MAX_SAMPLES) / float(sampleCount);
+                                vec2 deltaSun = (vUv - uSunScreenPosition) * (0.94 / float(sampleCount));
                                 float jitter = pixelRandom(floor(gl_FragCoord.xy));
                                 vec2 uvSun = vUv - deltaSun * jitter;
-                                float decay = 0.952;
+                                float decay = pow(0.952, sampleScale);
                                 float weight = 1.0;
                                 float accumulation = 0.0;
-                                for (int i = 0; i < SAMPLES; i++) {
+                                for (int i = 0; i < MAX_SAMPLES; i++) {
+                                    if (i >= sampleCount) break;
                                     uvSun -= deltaSun;
                                     vec2 sampleSunUv = clamp(uvSun, vec2(0.002), vec2(0.998));
                                     accumulation += texture2D(tRaySource, sampleSunUv).r * weight;
                                     weight *= decay;
                                 }
-                                // Keep rays off visible opaque surfaces and cloud interiors.
-                                float localCloud = texture2D(tClouds, vUv).a;
-                                float localCloudGap = 1.0 - smoothstep(0.015, 0.18, localCloud);
-                                float localDepth = texture2D(tSceneDepth, vUv).x;
-                                float localWorldGap = step(0.999999, localDepth);
-                                float sunDistance = length((vUv - uSunScreenPosition) * vec2(1.0, 0.85));
-                                float sunFade = exp(-sunDistance * 1.35);
-                                float sunRays = accumulation * (0.017 * uSunVisibility * sunFade);
-                                gl_FragColor = vec4(sunRays * localWorldGap * localCloudGap, 0.0, 0.0, 1.0);
+                                float sunRays = accumulation * (0.017 * sampleScale * uSunVisibility * sunFade);
+                                gl_FragColor = vec4(sunRays * localCloudGap, 0.0, 0.0, 1.0);
                             }
                         `,
                         depthTest: false,
@@ -2814,6 +3016,17 @@
                                     gl_FragColor = vec4(0.0);
                                     return;
                                 }
+                                float depth = texture2D(tSceneDepth, vUv).x;
+                                if (depth < 0.999999) {
+                                    gl_FragColor = vec4(0.0);
+                                    return;
+                                }
+                                float cloudAlpha = texture2D(tClouds, vUv).a;
+                                float cloudGap = 1.0 - smoothstep(0.015, 0.18, cloudAlpha);
+                                if (cloudGap <= 0.001) {
+                                    gl_FragColor = vec4(0.0);
+                                    return;
+                                }
                                 vec2 ndc = vUv * 2.0 - 1.0;
                                 vec4 farPoint = uInverseViewProjection * vec4(ndc, 1.0, 1.0);
                                 farPoint.xyz /= farPoint.w;
@@ -2821,11 +3034,7 @@
                                 float sunAlignment = max(dot(viewDirection, normalize(uSunDirection)), 0.0);
                                 float sunCone = pow(sunAlignment, 14.0) * 0.72
                                     + pow(sunAlignment, 64.0) * 0.85;
-                                float cloudAlpha = texture2D(tClouds, vUv).a;
-                                float cloudGap = 1.0 - smoothstep(0.015, 0.18, cloudAlpha);
-                                float depth = texture2D(tSceneDepth, vUv).x;
-                                float worldGap = step(0.999999, depth);
-                                float sunSource = sunCone * cloudGap * worldGap;
+                                float sunSource = sunCone * cloudGap;
                                 gl_FragColor = vec4(sunSource, 0.0, 0.0, 1.0);
                             }
                         `,
@@ -2909,8 +3118,9 @@
                     const cloudWidth = Math.max(1, Math.round(width * this.renderScale));
                     const cloudHeight = Math.max(1, Math.round(height * this.renderScale));
                     this.cloudTarget.setSize(cloudWidth, cloudHeight);
-                    const rayWidth = Math.max(1, Math.round(width * 0.5));
-                    const rayHeight = Math.max(1, Math.round(height * 0.5));
+                    const rayScale = Math.max(0.15, Math.min(1.0, this.godRayScale ?? 0.42));
+                    const rayWidth = Math.max(1, Math.round(width * rayScale));
+                    const rayHeight = Math.max(1, Math.round(height * rayScale));
                     this.godRayTarget.setSize(rayWidth, rayHeight);
                     this.godRaySourceTarget.setSize(rayWidth, rayHeight);
                     this.godRayBlurTarget.setSize(rayWidth, rayHeight);
@@ -2959,7 +3169,9 @@
                     renderingRenderer.setRenderTarget(this.cloudTarget);
                     if (RENDER_DEBUG.clouds) {
                         renderingRenderer.clear(true, true, false);
-                        this.cloudQuad.render(renderingRenderer);
+                        runWithGpuProfileTag('cloudRaymarch', () => {
+                            this.cloudQuad.render(renderingRenderer);
+                        });
                     } else {
                         if (!this._savedClearColor) this._savedClearColor = new THREE.Color();
                         renderingRenderer.getClearColor(this._savedClearColor);
@@ -2973,32 +3185,36 @@
                     const godRaysEnabled = Boolean(RENDER_DEBUG.godRays) && sunVisibility > 0.001;
                     this.compositeMaterial.uniforms.uGodRayStrength.value = godRaysEnabled ? 1.0 : 0;
                     if (godRaysEnabled) {
-                        this.godRaySourceMaterial.uniforms.uSunVisibility.value = sunVisibility;
-                        renderingRenderer.setRenderTarget(this.godRaySourceTarget);
-                        renderingRenderer.clear(true, false, false);
-                        this.godRaySourceQuad.render(renderingRenderer);
+                        runWithGpuProfileTag('cloudGodRays', () => {
+                            this.godRaySourceMaterial.uniforms.uSunVisibility.value = sunVisibility;
+                            renderingRenderer.setRenderTarget(this.godRaySourceTarget);
+                            renderingRenderer.clear(true, false, false);
+                            this.godRaySourceQuad.render(renderingRenderer);
 
-                        renderingRenderer.setRenderTarget(this.godRayTarget);
-                        renderingRenderer.clear(true, false, false);
-                        this.godRayQuad.render(renderingRenderer);
+                            renderingRenderer.setRenderTarget(this.godRayTarget);
+                            renderingRenderer.clear(true, false, false);
+                            this.godRayQuad.render(renderingRenderer);
 
-                        this.godRayBlurMaterial.uniforms.tInput.value = this.godRayTarget.texture;
-                        this.godRayBlurMaterial.uniforms.uBlurDirection.value.set(1, 0);
-                        renderingRenderer.setRenderTarget(this.godRayBlurTarget);
-                        renderingRenderer.clear(true, false, false);
-                        this.godRayBlurQuad.render(renderingRenderer);
+                            this.godRayBlurMaterial.uniforms.tInput.value = this.godRayTarget.texture;
+                            this.godRayBlurMaterial.uniforms.uBlurDirection.value.set(1, 0);
+                            renderingRenderer.setRenderTarget(this.godRayBlurTarget);
+                            renderingRenderer.clear(true, false, false);
+                            this.godRayBlurQuad.render(renderingRenderer);
 
-                        this.godRayBlurMaterial.uniforms.tInput.value = this.godRayBlurTarget.texture;
-                        this.godRayBlurMaterial.uniforms.uBlurDirection.value.set(0, 1);
-                        renderingRenderer.setRenderTarget(this.godRayTarget);
-                        renderingRenderer.clear(true, false, false);
-                        this.godRayBlurQuad.render(renderingRenderer);
+                            this.godRayBlurMaterial.uniforms.tInput.value = this.godRayBlurTarget.texture;
+                            this.godRayBlurMaterial.uniforms.uBlurDirection.value.set(0, 1);
+                            renderingRenderer.setRenderTarget(this.godRayTarget);
+                            renderingRenderer.clear(true, false, false);
+                            this.godRayBlurQuad.render(renderingRenderer);
+                        });
                     }
 
                     this.compositeMaterial.uniforms.tDiffuse.value = readBuffer.texture;
                     renderingRenderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
                     if (this.clear) renderingRenderer.clear();
-                    this.compositeQuad.render(renderingRenderer);
+                    runWithGpuProfileTag('cloudComposite', () => {
+                        this.compositeQuad.render(renderingRenderer);
+                    });
                 }
 
                 dispose() {
@@ -3007,6 +3223,7 @@
                     this.godRayTarget.dispose();
                     this.godRayBlurTarget.dispose();
                     this.noiseTexture.dispose();
+                    this.weatherTexture.dispose();
                     this.cloudMaterial.dispose();
                     this.compositeMaterial.dispose();
                     this.godRayMaterial.dispose();
@@ -3138,6 +3355,12 @@
                 POST_PROCESS_SETTINGS.bloomRadius,
                 POST_PROCESS_SETTINGS.bloomThreshold
             );
+            const _origBloomSetSize = bloomPass.setSize.bind(bloomPass);
+            bloomPass.setSize = (w, h) => {
+                const scale = THREE.MathUtils.clamp(Number(RENDER_DEBUG.bloomResolutionScale) || 0.75, 0.25, 1.0);
+                _origBloomSetSize(Math.max(2, Math.round(w * scale)), Math.max(2, Math.round(h * scale)));
+            };
+            bloomPass.setSize(window.innerWidth * renderer.getPixelRatio(), window.innerHeight * renderer.getPixelRatio());
             bloomPass.enabled = POST_PROCESS_SETTINGS.bloomEnabled;
             composer.addPass(bloomPass);
             window.updatePostProcessSettings = (settings = {}) => {
@@ -3275,6 +3498,8 @@
                 foregroundOverlayScene, camera, sceneContourPass
             );
             composer.addPass(foregroundOverlayPass);
+            const outputPass = new OutputPass();
+            composer.addPass(outputPass);
             const PASS_NAMES = [
                 ['opaque', opaqueRenderPass],
                 ['contour', sceneContourPass],
@@ -3284,6 +3509,7 @@
                 ['bloom', bloomPass],
                 ['smaa', smaaPass],
                 ['foreground', foregroundOverlayPass],
+                ['output', outputPass],
             ];
             const passStats = {};
             function instrumentComposerPass(name, pass) {
@@ -3294,7 +3520,7 @@
                     const beforeTris = renderingRenderer.info.render.triangles;
                     const t0 = performance.now();
                     try {
-                        return originalRender(renderingRenderer, writeBuffer, readBuffer, deltaTime, maskActive);
+                        return runWithGpuProfileTag(name, () => originalRender(renderingRenderer, writeBuffer, readBuffer, deltaTime, maskActive));
                     } finally {
                         const dtMs = performance.now() - t0;
                         const entry = passStats[name];
@@ -3340,7 +3566,7 @@
 
             const SHADOW_SETTINGS = window.SHADOW_SETTINGS = {
                 ...DEFAULT_SHADOW_SETTINGS,
-                mapSizes: [...DEFAULT_SHADOW_SETTINGS.mapSizes],
+                mapSizes: [...INITIAL_GRAPHICS_CONFIG.shadowMapSizes],
             };
             const SHADOW_TIER_UNIFORMS = {
                 uShadowTier1End: { value: SHADOW_SETTINGS.nearQualityDistance },
@@ -3506,13 +3732,12 @@ uniform float uShadowMaxDist;
     getDirectionalLightInfo( directionalLight, directLight );
 
     #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 0
+        float tFullToHalf = smoothstep( uShadowTier1End, uShadowTier2Start, shadowDistance );
+        float tHalfToQuarter = smoothstep( uShadowTier2End, uShadowTier3Start, shadowDistance );
+        float w0 = 1.0 - tFullToHalf;
+        float w1 = tFullToHalf * ( 1.0 - tHalfToQuarter );
+        float w2 = tHalfToQuarter;
         if ( directLight.visible && receiveShadow && shadowFade > 0.0001 ) {
-            float tFullToHalf = smoothstep( uShadowTier1End, uShadowTier2Start, shadowDistance );
-            float tHalfToQuarter = smoothstep( uShadowTier2End, uShadowTier3Start, shadowDistance );
-            float w0 = 1.0 - tFullToHalf;
-            float w1 = tFullToHalf * ( 1.0 - tHalfToQuarter );
-            float w2 = tHalfToQuarter;
-
             float weightedShadow = 0.0;
             float totalValidWeight = 0.0;
             DirectionalLightShadow directionalLightShadow;
@@ -3561,60 +3786,58 @@ uniform float uShadowMaxDist;
     RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
 
     // The second three directional shadow maps belong to the lunar cascades.
-    // They share the same distance tiers and blend weights as the sun cascades.
+    // Reuse the distance tier weights computed for the sun and skip completely
+    // when moon intensity is near zero (e.g., daytime).
     #if ( NUM_DIR_LIGHTS > 3 )
         DirectionalLight moonDirectionalLight = directionalLights[ 3 ];
-        getDirectionalLightInfo( moonDirectionalLight, directLight );
-        float moonTierFullToHalf = smoothstep( uShadowTier1End, uShadowTier2Start, shadowDistance );
-        float moonTierHalfToQuarter = smoothstep( uShadowTier2End, uShadowTier3Start, shadowDistance );
-        float moonW0 = 1.0 - moonTierFullToHalf;
-        float moonW1 = moonTierFullToHalf * ( 1.0 - moonTierHalfToQuarter );
-        float moonW2 = moonTierHalfToQuarter;
-        #if defined( USE_SHADOWMAP ) && ( NUM_DIR_LIGHT_SHADOWS > 3 )
-            if ( directLight.visible && receiveShadow && shadowFade > 0.0001 ) {
-                float moonWeightedShadow = 0.0;
-                float moonTotalValidWeight = 0.0;
-                DirectionalLightShadow moonDirectionalLightShadow;
-                float moonWi;
-                float moonShadow;
-                vec4 moonSCoord;
-                vec3 moonProjCoord;
-                #pragma unroll_loop_start
-                for ( int i = 0; i < NUM_DIR_LIGHTS; i ++ ) {
-                    #if ( UNROLLED_LOOP_INDEX >= 3 ) && ( UNROLLED_LOOP_INDEX < 6 ) && ( UNROLLED_LOOP_INDEX < NUM_DIR_LIGHT_SHADOWS )
-                        moonWi = ( UNROLLED_LOOP_INDEX == 3 )
-                            ? moonW0
-                            : ( ( UNROLLED_LOOP_INDEX == 4 ) ? moonW1 : moonW2 );
-                        if ( moonWi > 0.0001 ) {
-                            moonSCoord = vDirectionalShadowCoord[ i ];
-                            moonProjCoord = moonSCoord.xyz / moonSCoord.w;
-                            if ( moonSCoord.w > 0.0 &&
-                                 moonProjCoord.x >= 0.0 && moonProjCoord.x <= 1.0 &&
-                                 moonProjCoord.y >= 0.0 && moonProjCoord.y <= 1.0 &&
-                                 moonProjCoord.z >= 0.0 && moonProjCoord.z <= 1.0 ) {
-                                moonDirectionalLightShadow = directionalLightShadows[ i ];
-                                moonShadow = getShadow(
-                                    directionalShadowMap[ i ],
-                                    moonDirectionalLightShadow.shadowMapSize,
-                                    moonDirectionalLightShadow.shadowIntensity,
-                                    moonDirectionalLightShadow.shadowBias,
-                                    moonDirectionalLightShadow.shadowRadius,
-                                    moonSCoord
-                                );
-                                moonWeightedShadow += moonShadow * moonWi;
-                                moonTotalValidWeight += moonWi;
+        if ( dot( moonDirectionalLight.color, vec3( 1.0 ) ) > 0.0005 ) {
+            getDirectionalLightInfo( moonDirectionalLight, directLight );
+            #if defined( USE_SHADOWMAP ) && ( NUM_DIR_LIGHT_SHADOWS > 3 )
+                if ( directLight.visible && receiveShadow && shadowFade > 0.0001 ) {
+                    float moonWeightedShadow = 0.0;
+                    float moonTotalValidWeight = 0.0;
+                    DirectionalLightShadow moonDirectionalLightShadow;
+                    float moonWi;
+                    float moonShadow;
+                    vec4 moonSCoord;
+                    vec3 moonProjCoord;
+                    #pragma unroll_loop_start
+                    for ( int i = 0; i < NUM_DIR_LIGHTS; i ++ ) {
+                        #if ( UNROLLED_LOOP_INDEX >= 3 ) && ( UNROLLED_LOOP_INDEX < 6 ) && ( UNROLLED_LOOP_INDEX < NUM_DIR_LIGHT_SHADOWS )
+                            moonWi = ( UNROLLED_LOOP_INDEX == 3 )
+                                ? w0
+                                : ( ( UNROLLED_LOOP_INDEX == 4 ) ? w1 : w2 );
+                            if ( moonWi > 0.0001 ) {
+                                moonSCoord = vDirectionalShadowCoord[ i ];
+                                moonProjCoord = moonSCoord.xyz / moonSCoord.w;
+                                if ( moonSCoord.w > 0.0 &&
+                                     moonProjCoord.x >= 0.0 && moonProjCoord.x <= 1.0 &&
+                                     moonProjCoord.y >= 0.0 && moonProjCoord.y <= 1.0 &&
+                                     moonProjCoord.z >= 0.0 && moonProjCoord.z <= 1.0 ) {
+                                    moonDirectionalLightShadow = directionalLightShadows[ i ];
+                                    moonShadow = getShadow(
+                                        directionalShadowMap[ i ],
+                                        moonDirectionalLightShadow.shadowMapSize,
+                                        moonDirectionalLightShadow.shadowIntensity,
+                                        moonDirectionalLightShadow.shadowBias,
+                                        moonDirectionalLightShadow.shadowRadius,
+                                        moonSCoord
+                                    );
+                                    moonWeightedShadow += moonShadow * moonWi;
+                                    moonTotalValidWeight += moonWi;
+                                }
                             }
-                        }
-                    #endif
+                        #endif
+                    }
+                    #pragma unroll_loop_end
+                    float moonCombinedShadow = moonTotalValidWeight > 0.0001
+                        ? ( moonWeightedShadow / moonTotalValidWeight )
+                        : 1.0;
+                    directLight.color *= mix( 1.0, moonCombinedShadow, shadowFade );
                 }
-                #pragma unroll_loop_end
-                float moonCombinedShadow = moonTotalValidWeight > 0.0001
-                    ? ( moonWeightedShadow / moonTotalValidWeight )
-                    : 1.0;
-                directLight.color *= mix( 1.0, moonCombinedShadow, shadowFade );
-            }
-        #endif
-        RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+            #endif
+            RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+        }
     #endif
 
     #if ( NUM_DIR_LIGHTS > NUM_DIR_LIGHT_SHADOWS )
@@ -3679,6 +3902,39 @@ uniform float uShadowMaxDist;
                         light.shadow.map = null;
                     }
                 });
+                shadowForceAllDirty = true;
+            }
+            let shadowWorldDirtyRevision = 1;
+            let shadowSunOrConfigDirty = true;
+            let shadowForceAllDirty = true;
+            let lastShadowWorldDirtyRevision = -1;
+            let lastShadowInstancingSum = -1;
+            let lastShadowVisualSum = -1;
+            let lastShadowRemoteSig = '';
+            let lastShadowPlayerX = NaN;
+            let lastShadowPlayerY = NaN;
+            let lastShadowPlayerZ = NaN;
+            const lastShadowCameraPos = new THREE.Vector3(NaN, NaN, NaN);
+            const lastShadowCameraDir = new THREE.Vector3(0, 0, -1);
+            const _shadowCurrDir = new THREE.Vector3();
+            const _shadowProjView = new THREE.Matrix4();
+            const lastCascadeProjView = [new Float32Array(16), new Float32Array(16), new Float32Array(16)];
+            const cascadeHasCachedSnapshot = [false, false, false];
+            const cachedCascadeSnapshots = [
+                createCascadeShadowSnapshot(),
+                createCascadeShadowSnapshot(),
+                createCascadeShadowSnapshot(),
+            ];
+            const cascadeFramesSinceUpdate = [0, 0, 0];
+            const celestialShadowCacheStats = {
+                fullCacheHitFrames: 0,
+                partialUpdateFrames: 0,
+                cascadeUpdates: [0, 0, 0],
+                cascadeSkips: [0, 0, 0],
+                lastReason: 'init',
+            };
+            function markShadowWorldDirty() {
+                shadowWorldDirtyRevision++;
             }
             updateShadowSettings();
             window.updateShadowSettings = updateShadowSettings;
@@ -3733,13 +3989,14 @@ uniform float uShadowMaxDist;
                 passStats.artificialShadows.ms = Math.round((passStats.artificialShadows.ms + (performance.now() - artT0)) * 100) / 100;
                 passStats.artificialShadows.enabled = Boolean(RENDER_DEBUG.artificialShadows);
             };
+            let staticInstancingManagerReady = false;
             function setRenderDebug(overrides = {}) {
                 const prevInstancing = Boolean(RENDER_DEBUG.instancing);
                 const prevCellSize = Number(RENDER_DEBUG.renderBatchCellSize) || 32;
                 if (overrides && typeof overrides === 'object') {
                     Object.assign(RENDER_DEBUG, overrides);
                 }
-                if (typeof staticInstancingManager !== 'undefined') {
+                if (staticInstancingManagerReady && staticInstancingManager) {
                     const nextCellSize = Math.max(4, Number(RENDER_DEBUG.renderBatchCellSize) || 32);
                     if (nextCellSize !== prevCellSize && RENDER_DEBUG.instancing) {
                         staticInstancingManager.setCellSize(nextCellSize);
@@ -3770,12 +4027,64 @@ uniform float uShadowMaxDist;
                 if (Boolean(RENDER_DEBUG.distanceFading) !== Boolean(FOG_CONFIG.enabled)) {
                     applyFogConfig({ enabled: Boolean(RENDER_DEBUG.distanceFading) });
                 }
-                if (overrides && 'maxPixelRatio' in overrides) {
+                if (overrides && ('maxPixelRatio' in overrides || 'bloomResolutionScale' in overrides || 'cloudScale' in overrides || 'godRayScale' in overrides)) {
+                    cloudPass.renderScale = THREE.MathUtils.clamp(Number(RENDER_DEBUG.cloudScale) || 0.42, 0.18, 1.0);
+                    cloudPass.godRayScale = THREE.MathUtils.clamp(Number(RENDER_DEBUG.godRayScale) || 0.42, 0.15, 1.0);
+                    cloudPass.cloudMaterial.uniforms.uCloudStepScale.value = THREE.MathUtils.clamp(Number(RENDER_DEBUG.cloudStepScale) || 1.0, 0.75, 2.0);
+                    cloudPass.godRayMaterial.uniforms.uGodRaySamples.value = Math.max(0, Math.min(32, Math.round(Number(RENDER_DEBUG.godRaySamples ?? 24))));
                     applyRendererResolution();
+                } else {
+                    cloudPass.cloudMaterial.uniforms.uCloudStepScale.value = THREE.MathUtils.clamp(Number(RENDER_DEBUG.cloudStepScale) || 1.0, 0.75, 2.0);
+                    cloudPass.godRayMaterial.uniforms.uGodRaySamples.value = Math.max(0, Math.min(32, Math.round(Number(RENDER_DEBUG.godRaySamples ?? 24))));
                 }
                 return { ...RENDER_DEBUG };
             }
             window.setRenderDebug = setRenderDebug;
+
+            function applyGraphicsPreset(presetName, { persist = true, notify = false } = {}) {
+                const cfg = getGraphicsPresetConfig(presetName);
+                currentGraphicsPreset = cfg.preset;
+                if (persist) saveGraphicsPreset(cfg.preset);
+                SHADOW_SETTINGS.mapSizes = [...cfg.shadowMapSizes];
+                updateShadowSettings();
+                setRenderDebug({
+                    maxPixelRatio: cfg.maxPixelRatio,
+                    clouds: cfg.clouds,
+                    cloudScale: cfg.cloudScale,
+                    cloudStepScale: cfg.cloudStepScale,
+                    godRays: cfg.godRays,
+                    godRayScale: cfg.godRayScale,
+                    godRaySamples: cfg.godRaySamples,
+                    celestialShadows: cfg.celestialShadows,
+                    shadowCascadeIntervals: [...cfg.shadowCascadeIntervals],
+                    contourOutlines: cfg.contourOutlines,
+                    contourTapMode: cfg.contourTapMode,
+                    bloom: cfg.bloom,
+                    bloomResolutionScale: cfg.bloomResolutionScale,
+                    antialiasing: cfg.antialiasing,
+                });
+                const selectEl = document.getElementById('select-graphics-quality');
+                if (selectEl && selectEl.value !== cfg.preset) {
+                    selectEl.value = cfg.preset;
+                }
+                if (notify && typeof showToast === 'function') {
+                    showToast(`Graphics quality: ${cfg.label}`);
+                }
+                return { preset: cfg.preset, config: cfg };
+            }
+            window.setGraphicsQuality = (name, opts) => applyGraphicsPreset(name, opts);
+            window.setGraphicsPreset = applyGraphicsPreset;
+            window.getGraphicsQuality = () => ({
+                preset: currentGraphicsPreset,
+                config: getGraphicsPresetConfig(currentGraphicsPreset),
+            });
+            const graphicsSelectEl = document.getElementById('select-graphics-quality');
+            if (graphicsSelectEl) {
+                graphicsSelectEl.value = currentGraphicsPreset;
+                graphicsSelectEl.addEventListener('change', (ev) => {
+                    applyGraphicsPreset(ev.target.value, { persist: true, notify: true });
+                });
+            }
 
             let activeDirectionalShadowSet = null;
             function updateActiveDirectionalShadows(force = false) {
@@ -3786,13 +4095,164 @@ uniform float uShadowMaxDist;
                     const active = celestialEnabled && setName === nextSet;
                     for (const light of lights) {
                         light.shadow.intensity = active ? 1 : 0;
-                        light.shadow.autoUpdate = active;
-                        if (active) light.shadow.needsUpdate = true;
+                        light.shadow.autoUpdate = false;
+                        light.shadow.needsUpdate = active;
                     }
                 }
                 activeDirectionalShadowSet = nextSet;
+                shadowForceAllDirty = true;
+                cascadeHasCachedSnapshot.fill(false);
+                for (let i = 0; i < 3; i++) cachedCascadeSnapshots[i].valid = false;
             }
             updateActiveDirectionalShadows();
+
+            function syncCelestialShadowUpdates(forceAll = false) {
+                const activeCsm = activeDirectionalShadowSet === 'moon' ? moonCsm : csm;
+                const inactiveCsm = activeDirectionalShadowSet === 'moon' ? csm : moonCsm;
+                for (let i = 0; i < inactiveCsm.lights.length; i++) {
+                    inactiveCsm.lights[i].shadow.needsUpdate = false;
+                }
+                const enabled = Boolean(RENDER_DEBUG.celestialShadows && renderer.shadowMap.enabled);
+                if (!enabled) {
+                    for (let i = 0; i < activeCsm.lights.length; i++) {
+                        activeCsm.lights[i].shadow.needsUpdate = false;
+                    }
+                    return;
+                }
+                if (shadowSunOrConfigDirty || forceAll || shadowForceAllDirty) {
+                    activeCsm.update();
+                } else {
+                    activeCsm.update();
+                }
+
+                const instSum = staticInstancingManagerReady && staticInstancingManager.stats
+                    ? (staticInstancingManager.stats.batchCreates + staticInstancingManager.stats.batchDisposals + staticInstancingManager.stats.instanceBufferUpdates)
+                    : 0;
+                const visSum = (typeof objectVisualMeshes !== 'undefined' ? objectVisualMeshes.size : 0)
+                    + (typeof externalObjectProxies !== 'undefined' ? externalObjectProxies.size : 0);
+                let remoteSig = '';
+                if (typeof remotePlayers !== 'undefined' && remotePlayers.size > 0) {
+                    for (const [rid, remote] of remotePlayers) {
+                        const mp = remote.mesh?.position;
+                        if (mp) remoteSig += `${rid}:${mp.x.toFixed(2)},${mp.y.toFixed(2)},${mp.z.toFixed(2)};`;
+                    }
+                }
+                const hasAnimations = typeof activeAnimationGroups !== 'undefined' && activeAnimationGroups.size > 0;
+                const hasVisDirty = typeof visibilityDirtyObjectIds !== 'undefined' && visibilityDirtyObjectIds.size > 0;
+                const worldGeometryDirty =
+                    shadowWorldDirtyRevision !== lastShadowWorldDirtyRevision ||
+                    instSum !== lastShadowInstancingSum ||
+                    visSum !== lastShadowVisualSum ||
+                    remoteSig !== lastShadowRemoteSig ||
+                    hasAnimations ||
+                    hasVisDirty;
+
+                const px = localPlayerMesh?.position?.x ?? 0;
+                const py = localPlayerMesh?.position?.y ?? 0;
+                const pz = localPlayerMesh?.position?.z ?? 0;
+                const localPlayerMoved = Number.isNaN(lastShadowPlayerX) ||
+                    Math.abs(px - lastShadowPlayerX) > 0.005 ||
+                    Math.abs(py - lastShadowPlayerY) > 0.005 ||
+                    Math.abs(pz - lastShadowPlayerZ) > 0.005;
+
+                camera.getWorldDirection(_shadowCurrDir);
+                const cameraMoveDist = Number.isNaN(lastShadowCameraPos.x)
+                    ? 999
+                    : lastShadowCameraPos.distanceTo(camera.position);
+                const cameraAngleDeltaRad = Number.isNaN(lastShadowCameraPos.x)
+                    ? Math.PI
+                    : Math.acos(THREE.MathUtils.clamp(lastShadowCameraDir.dot(_shadowCurrDir), -1, 1));
+
+                const matricesDirty = [true, true, true];
+                for (let i = 0; i < 3; i++) {
+                    const light = activeCsm.lights[i];
+                    if (!light || light.shadow.intensity <= 0.0001) {
+                        matricesDirty[i] = false;
+                        continue;
+                    }
+                    light.updateMatrixWorld();
+                    light.target?.updateMatrixWorld?.();
+                    light.shadow.updateMatrices(light);
+                    const sc = light.shadow.camera;
+                    _shadowProjView.multiplyMatrices(sc.projectionMatrix, sc.matrixWorldInverse);
+                    if (!cascadeHasCachedSnapshot[i]) {
+                        matricesDirty[i] = true;
+                    } else {
+                        const prev = lastCascadeProjView[i];
+                        const cur = _shadowProjView.elements;
+                        let maxDiff = 0;
+                        for (let k = 0; k < 16; k++) {
+                            const d = Math.abs(cur[k] - prev[k]);
+                            if (d > maxDiff) maxDiff = d;
+                        }
+                        matricesDirty[i] = maxDiff >= 1e-4;
+                    }
+                }
+
+                const forced = Boolean(forceAll || shadowForceAllDirty || !cascadeHasCachedSnapshot[0] || !cascadeHasCachedSnapshot[1] || !cascadeHasCachedSnapshot[2]);
+                celestialShadowCacheStats.lastReason = forced
+                    ? 'forced'
+                    : worldGeometryDirty
+                        ? `world(rev:${shadowWorldDirtyRevision !== lastShadowWorldDirtyRevision},inst:${instSum !== lastShadowInstancingSum},vis:${visSum !== lastShadowVisualSum},anim:${hasAnimations},vdir:${hasVisDirty})`
+                        : shadowSunOrConfigDirty
+                            ? 'sunConfig'
+                            : localPlayerMoved
+                                ? 'player'
+                                : (matricesDirty[0] || matricesDirty[1] || matricesDirty[2])
+                                    ? `matrix(${matricesDirty.map(Number).join(',')})`
+                                    : 'cached';
+
+                const updates = evaluateCascadeShadowUpdates({
+                    enabled: true,
+                    forceAll: forced,
+                    worldGeometryDirty,
+                    localPlayerMoved,
+                    sunOrConfigDirty: shadowSunOrConfigDirty,
+                    matricesDirty,
+                    cascadeFramesSinceUpdate,
+                    cascadeUpdateIntervals: RENDER_DEBUG.shadowCascadeIntervals || [1, 2, 3],
+                    cameraMoveDist,
+                    cameraAngleDeltaRad,
+                });
+
+                let anyUpdated = false;
+                for (let i = 0; i < 3; i++) {
+                    const light = activeCsm.lights[i];
+                    if (!light) continue;
+                    const shouldRender = Boolean(updates[i]) && light.shadow.intensity > 0.0001;
+                    light.shadow.needsUpdate = shouldRender;
+                    if (shouldRender) {
+                        anyUpdated = true;
+                        const sc = light.shadow.camera;
+                        _shadowProjView.multiplyMatrices(sc.projectionMatrix, sc.matrixWorldInverse);
+                        lastCascadeProjView[i].set(_shadowProjView.elements);
+                        captureCascadeShadowState(light, cachedCascadeSnapshots[i]);
+                        cascadeHasCachedSnapshot[i] = true;
+                        cascadeFramesSinceUpdate[i] = 0;
+                        celestialShadowCacheStats.cascadeUpdates[i]++;
+                    } else {
+                        if (cachedCascadeSnapshots[i].valid) {
+                            restoreCascadeShadowState(light, cachedCascadeSnapshots[i]);
+                        }
+                        cascadeFramesSinceUpdate[i]++;
+                        celestialShadowCacheStats.cascadeSkips[i]++;
+                    }
+                }
+                if (anyUpdated) celestialShadowCacheStats.partialUpdateFrames++;
+                else celestialShadowCacheStats.fullCacheHitFrames++;
+
+                lastShadowWorldDirtyRevision = shadowWorldDirtyRevision;
+                lastShadowInstancingSum = instSum;
+                lastShadowVisualSum = visSum;
+                lastShadowRemoteSig = remoteSig;
+                lastShadowPlayerX = px;
+                lastShadowPlayerY = py;
+                lastShadowPlayerZ = pz;
+                lastShadowCameraPos.copy(camera.position);
+                lastShadowCameraDir.copy(_shadowCurrDir);
+                shadowSunOrConfigDirty = false;
+                shadowForceAllDirty = false;
+            }
 
             function computeAutoHorizonFogColor(accent, elevationDeg) {
                 const daylight = THREE.MathUtils.smoothstep(elevationDeg, 3, 50);
@@ -3855,10 +4315,12 @@ uniform float uShadowMaxDist;
                     0.42
                 );
                 skyUniforms.uMoonVisibility.value = 0.05 + 0.95 * moonRise * moonRise;
+                const moonLightIntensity = moonRise > 0.001 ? 0.06 * skyUniforms.uMoonVisibility.value : 0;
                 moonCsm.lights.forEach((light) => {
-                    light.intensity = 0.06 * skyUniforms.uMoonVisibility.value;
+                    light.intensity = moonLightIntensity;
                     light.color.set('#b8ccff');
                 });
+                shadowSunOrConfigDirty = true;
                 skyFill.color.set('#f5ad9a').lerp(new THREE.Color('#79a9ef'), daylight)
                     .lerp(new THREE.Color('#7384aa'), night);
                 skyFill.groundColor.set('#a06d64').lerp(new THREE.Color('#746783'), daylight)
@@ -3957,7 +4419,7 @@ uniform float uShadowMaxDist;
             toonGradient.generateMipmaps = false;
             toonGradient.needsUpdate = true;
 
-            const cartoonMaterialPairs = new Map();
+            const cartoonMaterialPairs = new WeakMap();
 
             function makeToonMaterial(options = {}) {
                 const { fadeUniform = null, ...materialOptions } = options;
@@ -4311,8 +4773,7 @@ uniform float uShadowMaxDist;
 
             function syncCameraAndAtmosphereRenderState(dt = 0) {
                 camera.updateMatrixWorld();
-                csm.update();
-                moonCsm.update();
+                syncCelestialShadowUpdates();
                 skyUniforms.uInverseProjectionMatrix.value.copy(camera.projectionMatrixInverse);
                 skyUniforms.uCameraWorldMatrix.value.copy(camera.matrixWorld);
                 skyUniforms.uStarTime.value = performance.now() * 0.001;
@@ -4343,6 +4804,7 @@ uniform float uShadowMaxDist;
                 if (typeof updateStreamedObjectVisibility === 'function') {
                     updateStreamedObjectVisibility();
                 }
+                markShadowWorldDirty();
                 updateCamera(0);
                 syncCameraAndAtmosphereRenderState(0);
             }
@@ -4355,10 +4817,14 @@ uniform float uShadowMaxDist;
             // The catalogue includes the hidden world anchor so it can be
             // displayed and raycast, but only buildable entries enter the picker.
             const objectDefinitions = new Map(blockCatalog.map((definition) => [definition.id, definition]));
-            const customObjectLoader = new GLTFLoader();
+            const sharedTextureRegistry = new SharedTextureRegistry(THREE);
+            const sharedMaterialRegistry = new SharedMaterialRegistry();
+            const placeholderGeoCache = new Map();
+            const customObjectLoader = new GLTFLoader().setKTX2Loader(ktx2Loader);
             const customObjectModels = new Map();
             const objectsById = new Map();
             const occupiedCellToObject = new Map();
+            const objectCellKeysById = new Map();
             const collisionSpatialIndex = new ClientSpatialIndex({ cellSize: 4 });
             const _spatialQueryOut = [];
             const interactableSpatialIndex = new ClientSpatialIndex({ cellSize: 4 });
@@ -4366,7 +4832,8 @@ uniform float uShadowMaxDist;
             const _interactableQueryBounds = { minX: 0, maxX: 0, minY: 0, maxY: 0, minZ: 0, maxZ: 0 };
             const objectVisualMeshes = new Map();
             const SHARED_OPAQUE_FADE_UNIFORM = { value: 1.0 };
-            const MAX_PROXY_POOL_PER_TYPE = 64;
+            const MAX_PROXY_POOL_PER_TYPE = 48;
+            const MAX_TOTAL_POOLED_PROXIES = 256;
             const staticAssetTemplates = new Map();
             const resolvedGltfScenes = new Map();
             const pendingInstancingRegistrations = new Map();
@@ -4385,6 +4852,8 @@ uniform float uShadowMaxDist;
                 getObjectOffset: getObjectVisualOffset,
             });
             window.staticInstancingManager = staticInstancingManager;
+            staticInstancingManagerReady = true;
+            applyGraphicsPreset(currentGraphicsPreset, { persist: false, notify: false });
             const worldStreaming = new WorldStreamingManager({
                 regionSize: STREAMING_CONFIG.regionSize,
                 verticalSliceHeight: STREAMING_CONFIG.verticalSliceHeight,
@@ -4423,10 +4892,30 @@ uniform float uShadowMaxDist;
                 lastUsedHeapBytes: 0,
                 recentFrameMs: [],
                 recentFrameHistory: [],
+                recentCpuMs: [],
+                recentCpuHistory: [],
+                recentCpuSimMs: [],
+                recentCpuRenderMs: [],
+                lastCpuFrameMs: 0,
+                avgCpuFrameMs: 0,
+                p95CpuFrameMs: 0,
+                p99CpuFrameMs: 0,
+                avgCpuSimMs: 0,
+                avgCpuRenderSubmitMs: 0,
+                recentGpuMs: [],
+                recentGpuHistory: [],
+                lastGpuMs: null,
+                avgGpuMs: null,
+                p95GpuMs: null,
+                gpuDisjointDrops: 0,
                 recentSpikeMaxMs: 0,
                 lastSpikeResetAt: performance.now(),
                 lastRenderCalls: 0,
                 lastRenderTriangles: 0,
+                assetLoadCount: 0,
+                assetFallbackCount: 0,
+                totalAssetLoadMs: 0,
+                maxAssetLoadMs: 0,
                 passStats,
                 instancing: {
                     enabled: Boolean(RENDER_DEBUG.instancing),
@@ -4546,9 +5035,12 @@ uniform float uShadowMaxDist;
             const anchorSurfaceMeshes = [];
             const pendingObjectPlacements = new Map();
             const pendingPlacementByObjectId = new Map();
+            const pendingPlaceBatches = new Map();
             const pendingObjectRemovals = new Map();
             const pendingRemovalByObjectId = new Map();
+            const pendingRemoveBatches = new Map();
             let nextObjectRequestId = 1;
+            let nextBatchRequestId = 1;
             const buildCommandPlacementQueue = [];
             const buildCommandPlacementsInFlight = new Set();
             const sessionBuildActionHistory = [];
@@ -4795,23 +5287,37 @@ uniform float uShadowMaxDist;
             let lastVisibilityCullDist = NaN;
 
             function disposeVisualGroup(group) {
-                activeAnimationGroups.delete(group);
-                unregisterTransparentSubtree(group);
-                group.traverse((node) => {
-                    if (!node.isMesh) return;
-                    if (!node.userData.sharedCustomAssetGeometry) node.geometry?.dispose();
-                    const materials = Array.isArray(node.material) ? node.material : [node.material];
-                    for (const material of materials) material?.dispose();
+                disposeObjectResources(group, {
+                    cartoonMaterialPairs,
+                    activeAnimationGroups,
+                    unregisterTransparentSubtree,
                 });
             }
 
             function loadCustomObjectModel(definition) {
                 const assetUrl = definition.visual.assetUrl;
+                const fallbackUrl = definition.visual.fallbackAssetUrl;
                 if (!customObjectModels.has(assetUrl)) {
-                    const modelPromise = customObjectLoader.loadAsync(assetUrl).then((gltf) => {
-                        resolvedGltfScenes.set(assetUrl, gltf);
-                        return gltf;
-                    });
+                    const startedAt = performance.now();
+                    const modelPromise = customObjectLoader.loadAsync(assetUrl)
+                        .catch((err) => {
+                            if (fallbackUrl && fallbackUrl !== assetUrl) {
+                                streamingRuntimeStats.assetFallbackCount++;
+                                return customObjectLoader.loadAsync(fallbackUrl);
+                            }
+                            throw err;
+                        })
+                        .then((gltf) => {
+                            sharedTextureRegistry.canonicalizeGltfScene(gltf);
+                            const elapsedMs = Math.max(0, performance.now() - startedAt);
+                            streamingRuntimeStats.assetLoadCount++;
+                            streamingRuntimeStats.totalAssetLoadMs += elapsedMs;
+                            if (elapsedMs > streamingRuntimeStats.maxAssetLoadMs) {
+                                streamingRuntimeStats.maxAssetLoadMs = elapsedMs;
+                            }
+                            resolvedGltfScenes.set(assetUrl, gltf);
+                            return gltf;
+                        });
                     customObjectModels.set(assetUrl, modelPromise);
                     modelPromise.catch(() => {
                         if (customObjectModels.get(assetUrl) === modelPromise) customObjectModels.delete(assetUrl);
@@ -4821,19 +5327,68 @@ uniform float uShadowMaxDist;
             }
 
             const pendingAssetLoads = new Set();
-            function trackPendingAssetLoad(promise) {
+            const essentialPendingAssetLoads = new Set();
+            const staticTemplateInFlightPromises = new Map();
+            let activeRevealFocus = null;
+            let activeRevealRadius = 26;
+            let backgroundPreloadScheduled = false;
+
+            function trackPendingAssetLoad(promise, essential = true) {
                 pendingAssetLoads.add(promise);
-                return promise.finally(() => pendingAssetLoads.delete(promise));
+                if (essential) essentialPendingAssetLoads.add(promise);
+                return promise.finally(() => {
+                    pendingAssetLoads.delete(promise);
+                    essentialPendingAssetLoads.delete(promise);
+                });
             }
-            async function waitForPendingAssets(timeoutMs = 2000) {
+            async function waitForPendingAssets(timeoutMs = 2000, { essentialOnly = false } = {}) {
+                const targetSet = essentialOnly ? essentialPendingAssetLoads : pendingAssetLoads;
                 const deadline = performance.now() + Math.max(0, timeoutMs);
-                while (pendingAssetLoads.size > 0) {
+                while (targetSet.size > 0) {
                     const remaining = deadline - performance.now();
                     if (remaining <= 0) break;
                     await Promise.race([
-                        Promise.allSettled([...pendingAssetLoads]),
+                        Promise.allSettled([...targetSet]),
                         new Promise((resolve) => setTimeout(resolve, remaining)),
                     ]);
+                }
+            }
+            function scheduleBackgroundCatalogPreload() {
+                if (backgroundPreloadScheduled) return;
+                backgroundPreloadScheduled = true;
+                const defsToWarm = blockCatalog.filter((d) =>
+                    d?.visual?.kind === 'gltf' &&
+                    d.visual.assetUrl &&
+                    !staticAssetTemplates.has(d.visual.assetUrl) &&
+                    !staticTemplateInFlightPromises.has(d.visual.assetUrl)
+                );
+                let idx = 0;
+                const step = () => {
+                    while (idx < defsToWarm.length) {
+                        const def = defsToWarm[idx++];
+                        if (def?.visual?.assetUrl && !staticAssetTemplates.has(def.visual.assetUrl)) {
+                            const p = isCatalogInstancingEligible(def)
+                                ? ensureStaticTemplateForDefinition(def, { essential: false })
+                                : trackPendingAssetLoad(loadCustomObjectModel(def).catch(() => null), false);
+                            Promise.resolve(p).finally(() => {
+                                if (idx < defsToWarm.length) {
+                                    if (typeof requestIdleCallback === 'function') {
+                                        requestIdleCallback(() => step(), { timeout: 1200 });
+                                    } else {
+                                        setTimeout(step, 120);
+                                    }
+                                }
+                            });
+                            return;
+                        }
+                    }
+                };
+                if (defsToWarm.length > 0) {
+                    if (typeof requestIdleCallback === 'function') {
+                        requestIdleCallback(() => step(), { timeout: 1200 });
+                    } else {
+                        setTimeout(step, 250);
+                    }
                 }
             }
 
@@ -4874,25 +5429,38 @@ uniform float uShadowMaxDist;
                 );
             }
 
-            function ensureStaticTemplateForDefinition(definition) {
+            function ensureStaticTemplateForDefinition(definition, { essential = true } = {}) {
                 const assetUrl = definition?.visual?.assetUrl;
                 if (!assetUrl) return Promise.resolve(false);
                 if (staticAssetTemplates.has(assetUrl)) {
                     return Promise.resolve(staticAssetTemplates.get(assetUrl));
                 }
-                return trackPendingAssetLoad(
+                const existing = staticTemplateInFlightPromises.get(assetUrl);
+                if (existing) {
+                    if (essential && !essentialPendingAssetLoads.has(existing)) {
+                        essentialPendingAssetLoads.add(existing);
+                    }
+                    return existing;
+                }
+                const loadPromise = trackPendingAssetLoad(
                     loadCustomObjectModel(definition).then((gltf) => {
                         resolvedGltfScenes.set(assetUrl, gltf);
                         if (!staticAssetTemplates.has(assetUrl)) {
                             const tpl = extractStaticAssetTemplate(THREE, gltf, definition, {
                                 setupMaterial: setupCsmShadowMaterial,
                                 sharedOpaqueFadeUniform: SHARED_OPAQUE_FADE_UNIFORM,
+                                getSharedMaterial: (src, factory, extra) => sharedMaterialRegistry.getOrCreate(src, factory, extra),
                             });
                             staticAssetTemplates.set(assetUrl, tpl || false);
                         }
                         return staticAssetTemplates.get(assetUrl);
-                    }).catch(() => false)
+                    }).catch(() => false).finally(() => {
+                        staticTemplateInFlightPromises.delete(assetUrl);
+                    }),
+                    essential
                 );
+                staticTemplateInFlightPromises.set(assetUrl, loadPromise);
+                return loadPromise;
             }
 
             function applyVisualGroupTransform(group, object, definition, rotation) {
@@ -4979,6 +5547,12 @@ uniform float uShadowMaxDist;
                 return group;
             }
 
+            function getTotalPooledProxyCount() {
+                let total = 0;
+                for (const pool of externalProxyPool.values()) total += pool.length;
+                return total;
+            }
+
             function releaseExternalProxy(objectId) {
                 const group = externalObjectProxies.get(objectId);
                 if (!group) return;
@@ -4990,7 +5564,7 @@ uniform float uShadowMaxDist;
                 group.userData.objectId = null;
                 const defId = group.userData.definitionId;
                 let pool = defId ? externalProxyPool.get(defId) : null;
-                if (defId && (!pool || pool.length < MAX_PROXY_POOL_PER_TYPE)) {
+                if (defId && (!pool || pool.length < MAX_PROXY_POOL_PER_TYPE) && getTotalPooledProxyCount() < MAX_TOTAL_POOLED_PROXIES) {
                     if (!pool) {
                         pool = [];
                         externalProxyPool.set(defId, pool);
@@ -5001,7 +5575,7 @@ uniform float uShadowMaxDist;
                 }
             }
 
-            function attachCustomObjectModel(group, definition, ghost = false) {
+            function attachCustomObjectModel(group, definition, ghost = false, { essential = true } = {}) {
                 const loadToken = Symbol(definition.id);
                 group.userData.customAssetLoadToken = loadToken;
                 const loadPromise = loadCustomObjectModel(definition).then((gltf) => {
@@ -5075,12 +5649,7 @@ uniform float uShadowMaxDist;
                             continue;
                         }
                         unregisterTransparentSubtree(child);
-                        child.traverse((node) => {
-                            if (!node.isMesh) return;
-                            if (!node.userData.sharedCustomAssetGeometry) node.geometry?.dispose();
-                            const materials = Array.isArray(node.material) ? node.material : [node.material];
-                            for (const material of materials) material?.dispose();
-                        });
+                        disposeVisualGroup(child);
                     }
                     syncSubtreeRenderableLayers(model);
                     group.add(model);
@@ -5122,7 +5691,7 @@ uniform float uShadowMaxDist;
                 }).catch((error) => {
                     console.error(`[Custom object] Could not load ${definition.name}:`, error);
                 });
-                if (!ghost) trackPendingAssetLoad(loadPromise);
+                if (!ghost) trackPendingAssetLoad(loadPromise, essential);
             }
 
             function computeObjectCatalogWorldBounds(object, definition, targetBox = new THREE.Box3()) {
@@ -5298,7 +5867,9 @@ uniform float uShadowMaxDist;
                         const materials = Array.isArray(node.material) ? node.material : [node.material];
                         for (const material of materials) {
                             const paired = cartoonMaterialPairs.get(material);
-                            for (const candidate of (paired ? [material, paired] : [material])) {
+                            const targets = paired ? [paired.toon, paired.smooth] : [material];
+                            for (const candidate of targets) {
+                                if (!candidate) continue;
                                 const targetTransparent = isFading || Boolean(candidate.userData.baseTransparent);
                                 if (candidate.transparent !== targetTransparent) {
                                     candidate.transparent = targetTransparent;
@@ -5379,14 +5950,27 @@ uniform float uShadowMaxDist;
                 streamingRuntimeStats.lastVisibilityUpdateMs = Math.max(0, performance.now() - started);
             }
 
-            function makePlaceholderObject(definition, fadeUniform = { value: 1.0 }) {
+            function getSharedPlaceholderGeometry(size) {
+                const key = `${size[0]}_${size[1]}_${size[2]}`;
+                let geo = placeholderGeoCache.get(key);
+                if (!geo) {
+                    geo = new THREE.BoxGeometry(size[0], size[1], size[2]);
+                    placeholderGeoCache.set(key, geo);
+                }
+                return geo;
+            }
+
+            function makePlaceholderObject(definition, fadeUniform = { value: 1.0 }, ghost = false) {
                 const group = new THREE.Group();
                 group.userData.uObjectFade = fadeUniform;
-                const mat = (color) => makeToonMaterial({ color, fadeUniform });
+                const mat = (color) => ghost
+                    ? new THREE.MeshBasicMaterial({ color })
+                    : makeToonMaterial({ color, fadeUniform });
                 const addBox = (size, position, color) => {
-                    const mesh = new THREE.Mesh(new THREE.BoxGeometry(...size), mat(color));
+                    const mesh = new THREE.Mesh(getSharedPlaceholderGeometry(size), mat(color));
+                    mesh.userData.sharedCustomAssetGeometry = true;
                     mesh.position.set(...position);
-                    mesh.castShadow = true; mesh.receiveShadow = true; group.add(mesh);
+                    mesh.castShadow = !ghost; mesh.receiveShadow = !ghost; group.add(mesh);
                 };
                 if (definition.visual.kind === 'box') {
                     addBox(definition.visual.size, definition.visual.center, definition.visual.color);
@@ -5414,7 +5998,8 @@ uniform float uShadowMaxDist;
                     group.userData.interactionPromptPosition = group.localToWorld(new THREE.Vector3(...promptOffset));
                 }
                 objectVisualMeshes.set(storedObject.id, group);
-                if (definition.visual.kind === 'gltf') attachCustomObjectModel(group, definition);
+                const isEssential = !activeRevealFocus || isObjectEssentialForReveal(plainBounds, activeRevealFocus, activeRevealRadius);
+                if (definition.visual.kind === 'gltf') attachCustomObjectModel(group, definition, false, { essential: isEssential });
                 else updateObjectWorldBounds(group);
                 return group;
             }
@@ -5500,9 +6085,45 @@ uniform float uShadowMaxDist;
                 updateStreamedObjectVisibility();
             }
 
+            function computeObjectInteractionPoints(object, definition, rotation = 0) {
+                if (!definition?.interaction) return null;
+                const originX = object.gridX * GRID_CELL_SIZE;
+                const originY = object.gridY * GRID_CELL_SIZE;
+                const originZ = object.gridZ * GRID_CELL_SIZE;
+                const visOffset = rotateHorizontalOffset(getObjectVisualOffset(definition), rotation);
+                const targetOffset = definition.interaction.targetOffset || definition.interaction.promptOffset || [0, 0, 0];
+                const promptOffset = definition.interaction.promptOffset || (object.type === 'door' ? [0, 0.95, 0] : [0, 1, 0]);
+                const rotTarget = rotateHorizontalOffset(targetOffset, rotation);
+                const rotPrompt = rotateHorizontalOffset(promptOffset, rotation);
+                return {
+                    targetPoint: new THREE.Vector3(
+                        originX + visOffset[0] + rotTarget[0],
+                        originY + visOffset[1] + rotTarget[1],
+                        originZ + visOffset[2] + rotTarget[2]
+                    ),
+                    promptPosition: new THREE.Vector3(
+                        originX + visOffset[0] + rotPrompt[0],
+                        originY + visOffset[1] + rotPrompt[1],
+                        originZ + visOffset[2] + rotPrompt[2]
+                    ),
+                };
+            }
+
             function addObject(object, { optimistic = false, visualOnly = false } = {}) {
                 const definition = objectDefinitions.get(object.type);
-                if (!definition || objectsById.has(object.id)) return;
+                if (!definition) return;
+                const existing = objectsById.get(object.id);
+                if (existing) {
+                    if (hasDoorBehavior(existing) && !pendingDoorInteractions.has(object.id) &&
+                        Boolean(object.doorOpen) !== Boolean(existing.doorOpen)) {
+                        applyAuthoritativeDoorState({
+                            objectId: object.id,
+                            isOpen: Boolean(object.doorOpen),
+                            worldId: object.worldId || currentWorldInfo?.id || null,
+                        });
+                    }
+                    return;
+                }
                 const rotation = Number.isInteger(object.rotation) ? ((object.rotation % 8) + 8) % 8 : 0;
                 const origin = new THREE.Vector3(object.gridX * GRID_CELL_SIZE, object.gridY * GRID_CELL_SIZE, object.gridZ * GRID_CELL_SIZE);
                 const worldBounds = computeObjectCatalogWorldBounds(object, definition);
@@ -5521,8 +6142,10 @@ uniform float uShadowMaxDist;
                 });
                 const storedObject = { ...object, rotation, doorOpen: Boolean(object.doorOpen) };
                 objectsById.set(object.id, storedObject);
+                markShadowWorldDirty();
                 registerObjectCollisionSpatial(storedObject, definition);
 
+                const isEssentialForLoad = !activeRevealFocus || isObjectEssentialForReveal(plainBounds, activeRevealFocus, activeRevealRadius);
                 let group = null;
                 if (isCatalogInstancingEligible(definition)) {
                     const assetUrl = definition.visual.assetUrl;
@@ -5536,9 +6159,11 @@ uniform float uShadowMaxDist;
                         if (!waitingSet) {
                             waitingSet = new Set();
                             pendingInstancingRegistrations.set(assetUrl, waitingSet);
-                            ensureStaticTemplateForDefinition(definition).then((tpl) => {
+                            ensureStaticTemplateForDefinition(definition, { essential: isEssentialForLoad }).then((tpl) => {
                                 flushPendingInstancingTemplateForUrl(assetUrl, tpl);
                             });
+                        } else if (isEssentialForLoad) {
+                            ensureStaticTemplateForDefinition(definition, { essential: true });
                         }
                         waitingSet.add(object.id);
                     }
@@ -5546,8 +6171,11 @@ uniform float uShadowMaxDist;
                     group = createConventionalObjectVisualGroup(storedObject, definition, worldBounds, plainBounds);
                 }
 
-                if (group && definition.interaction && getInteractable(storedObject) && group.userData.interactionTargetPoint) {
-                    const tp = group.userData.interactionTargetPoint;
+                const interactionPoints = definition.interaction
+                    ? computeObjectInteractionPoints(storedObject, definition, rotation)
+                    : null;
+                if (interactionPoints && getInteractable(storedObject)) {
+                    const tp = interactionPoints.targetPoint;
                     interactableSpatialIndex.upsert(
                         object.id,
                         {
@@ -5558,7 +6186,12 @@ uniform float uShadowMaxDist;
                             minZ: tp.z - 0.05,
                             maxZ: tp.z + 0.05,
                         },
-                        { object: storedObject, group }
+                        {
+                            object: storedObject,
+                            group,
+                            targetPoint: tp,
+                            promptPosition: interactionPoints.promptPosition,
+                        }
                     );
                 }
                 applyObjectDistanceVisibility(object.id, group, camera.position);
@@ -5582,11 +6215,14 @@ uniform float uShadowMaxDist;
                     anchorSurfaceMeshes.push(rayProxy);
                 }
                 if (visualOnly) return;
+                const cellKeys = [];
                 for (const [dx, dy, dz] of getRotatedObjectCells(definition, rotation)) {
                     const x = object.gridX + dx, y = object.gridY + dy, z = object.gridZ + dz;
                     const key = blockKey(x, y, z);
                     occupiedCellToObject.set(key, object.id);
+                    cellKeys.push({ key, x, y, z });
                 }
+                objectCellKeysById.set(object.id, cellKeys);
             }
 
             function setObjectPendingRemoval(objectId, pending) {
@@ -5606,12 +6242,15 @@ uniform float uShadowMaxDist;
                 if (!object) return [];
                 const definition = objectDefinitions.get(object.type);
                 const releasedCells = [];
-                for (const [dx, dy, dz] of getRotatedObjectCells(definition, object.rotation || 0)) {
+                const trackedCells = objectCellKeysById.get(objectId);
+                const cells = trackedCells || getRotatedObjectCells(definition, object.rotation || 0).map(([dx, dy, dz]) => {
                     const x = object.gridX + dx, y = object.gridY + dy, z = object.gridZ + dz;
-                    const key = blockKey(x, y, z);
-                    if (occupiedCellToObject.get(key) === objectId) {
-                        occupiedCellToObject.delete(key);
-                        releasedCells.push({ key, x, y, z });
+                    return { key: blockKey(x, y, z), x, y, z };
+                });
+                for (const cell of cells) {
+                    if (occupiedCellToObject.get(cell.key) === objectId) {
+                        occupiedCellToObject.delete(cell.key);
+                        releasedCells.push({ key: cell.key, x: cell.x, y: cell.y, z: cell.z });
                     }
                 }
                 return releasedCells;
@@ -5620,10 +6259,18 @@ uniform float uShadowMaxDist;
             function restoreObjectGridOccupancy(objectId, releasedCells) {
                 const object = objectsById.get(objectId);
                 if (!object) return;
+                const existingTracked = objectCellKeysById.get(objectId) || [];
+                const seenKeys = new Set(existingTracked.map((c) => c.key));
                 for (const cell of releasedCells || []) {
-                    if (occupiedCellToObject.has(cell.key)) continue;
-                    occupiedCellToObject.set(cell.key, objectId);
+                    if (!occupiedCellToObject.has(cell.key)) {
+                        occupiedCellToObject.set(cell.key, objectId);
+                    }
+                    if (!seenKeys.has(cell.key)) {
+                        seenKeys.add(cell.key);
+                        existingTracked.push({ key: cell.key, x: cell.x, y: cell.y, z: cell.z });
+                    }
                 }
+                if (existingTracked.length) objectCellKeysById.set(objectId, existingTracked);
                 setObjectPendingRemoval(objectId, false);
             }
 
@@ -5631,7 +6278,11 @@ uniform float uShadowMaxDist;
                 const pending = pendingObjectPlacements.get(requestId);
                 if (!pending || pending.sent || pending.waitingForRemovals.size) return;
                 pending.sent = true;
-                socket.emit('object:place', { ...pending.payload, requestId });
+                socket.emit('object:place', {
+                    ...pending.payload,
+                    worldId: pending.worldId ?? pending.payload.worldId ?? currentWorldInfo?.id ?? null,
+                    requestId,
+                });
             }
 
             function dispatchBuildCommandPlacements() {
@@ -5702,7 +6353,7 @@ uniform float uShadowMaxDist;
                 placementGhostType = type;
                 const definition = objectDefinitions.get(type);
                 if (!definition || definition.buildable === false) return;
-                placementGhost = makePlaceholderObject(definition);
+                placementGhost = makePlaceholderObject(definition, { value: 1.0 }, true);
                 placementGhost.traverse((node) => {
                     if (!node.isMesh) return;
                     node.userData.excludeFromContours = true;
@@ -5788,13 +6439,23 @@ uniform float uShadowMaxDist;
                     rayProxy.geometry.dispose();
                     anchorSurfaceMeshes.splice(i, 1);
                 }
-                for (const [dx, dy, dz] of getRotatedObjectCells(definition, object.rotation || 0)) {
-                    const key = blockKey(object.gridX + dx, object.gridY + dy, object.gridZ + dz);
-                    if (occupiedCellToObject.get(key) === objectId) occupiedCellToObject.delete(key);
+                const trackedKeys = objectCellKeysById.get(objectId);
+                if (trackedKeys) {
+                    for (const cell of trackedKeys) {
+                        if (occupiedCellToObject.get(cell.key) === objectId) occupiedCellToObject.delete(cell.key);
+                    }
+                    objectCellKeysById.delete(objectId);
+                }
+                if (definition) {
+                    for (const [dx, dy, dz] of getRotatedObjectCells(definition, object.rotation || 0)) {
+                        const key = blockKey(object.gridX + dx, object.gridY + dy, object.gridZ + dz);
+                        if (occupiedCellToObject.get(key) === objectId) occupiedCellToObject.delete(key);
+                    }
                 }
                 collisionSpatialIndex.remove(objectId);
                 interactableSpatialIndex.remove(objectId);
                 objectsById.delete(objectId);
+                markShadowWorldDirty();
             }
 
             const dustEffects = [];
@@ -6033,8 +6694,14 @@ uniform float uShadowMaxDist;
                 pendingDoorInteractions.clear();
                 pendingObjectPlacements.clear();
                 pendingPlacementByObjectId.clear();
+                pendingPlaceBatches.clear();
                 pendingObjectRemovals.clear();
                 pendingRemovalByObjectId.clear();
+                pendingRemoveBatches.clear();
+                buildCommandPlacementQueue.length = 0;
+                buildCommandPlacementsInFlight.clear();
+                objectCellKeysById.clear();
+                occupiedCellToObject.clear();
             }
 
             let highlightedObjectId = null;
@@ -6094,9 +6761,30 @@ uniform float uShadowMaxDist;
                 const w = streamingRuntimeStats.cpu.window;
                 for (const key of Object.keys(w)) w[key] = 0;
                 streamingRuntimeStats.gcSpikeCount = 0;
+                streamingRuntimeStats.recentFrameMs.length = 0;
                 streamingRuntimeStats.recentFrameHistory.length = 0;
+                streamingRuntimeStats.recentCpuMs.length = 0;
+                streamingRuntimeStats.recentCpuHistory.length = 0;
+                streamingRuntimeStats.recentCpuSimMs.length = 0;
+                streamingRuntimeStats.recentCpuRenderMs.length = 0;
+                streamingRuntimeStats.recentGpuMs.length = 0;
+                streamingRuntimeStats.recentGpuHistory.length = 0;
+                streamingRuntimeStats.recentSpikeMaxMs = 0;
+                streamingRuntimeStats.spikeFrameMs = 0;
+                streamingRuntimeStats.lastSpikeResetAt = performance.now();
                 streamingRuntimeStats.p95FrameMs = 0;
                 streamingRuntimeStats.p99FrameMs = 0;
+                streamingRuntimeStats.avgGpuMs = null;
+                streamingRuntimeStats.p95GpuMs = null;
+                if (typeof gpuPassTimings !== 'undefined') {
+                    for (const k of Object.keys(gpuPassTimings)) delete gpuPassTimings[k];
+                }
+                if (typeof celestialShadowCacheStats !== 'undefined') {
+                    celestialShadowCacheStats.fullCacheHitFrames = 0;
+                    celestialShadowCacheStats.partialUpdateFrames = 0;
+                    celestialShadowCacheStats.cascadeUpdates.fill(0);
+                    celestialShadowCacheStats.cascadeSkips.fill(0);
+                }
             }
             window.resetCpuProfileWindow = resetCpuProfileWindow;
 
@@ -6562,17 +7250,17 @@ uniform float uShadowMaxDist;
                 const data = remotePlayers.get(socketId);
                 if (data) {
                     scene.remove(data.mesh);
-                    const paired = cartoonMaterialPairs.get(data.material);
-                    cartoonMaterialPairs.delete(data.material);
-                    if (paired) cartoonMaterialPairs.delete(paired);
-                    data.material?.dispose();
-                    paired?.dispose();
+                    disposeManagedMaterial(data.material, cartoonMaterialPairs);
                     if (data.nameTag) {
                         textOverlayScene.remove(data.nameTag);
                         data.nameTag.material.map.dispose();
                         data.nameTag.material.dispose();
                     }
-                    if (data.chatSprite) textOverlayScene.remove(data.chatSprite);
+                    if (data.chatSprite) {
+                        textOverlayScene.remove(data.chatSprite);
+                        data.chatSprite.material?.map?.dispose?.();
+                        data.chatSprite.material?.dispose?.();
+                    }
                     remotePlayers.delete(socketId);
                 }
             }
@@ -7318,34 +8006,40 @@ uniform float uShadowMaxDist;
 
             async function waitForInitialStreamingAt(position, timeoutMs = 4500, { radiusXZ = 16, radiusY = 6, epoch = worldStreaming.epoch, worldId = worldStreaming.worldId } = {}) {
                 const startedAt = performance.now();
-                if (worldStreaming.worldId && socket.connected &&
-                    worldStreaming.epoch === epoch && worldStreaming.worldId === worldId &&
-                    !worldStreaming.areRegionsReadyForRadius(position, radiusXZ, radiusY)) {
-                    runStreamingTick(true, position);
-                    await new Promise((resolve) => {
-                        const waiter = {
-                            position: { x: position.x, y: position.y, z: position.z },
-                            radiusXZ,
-                            radiusY,
-                            epoch,
-                            worldId,
-                            resolve,
-                            timerId: null,
-                        };
-                        waiter.timerId = setTimeout(() => {
-                            const idx = streamReadyWaiters.indexOf(waiter);
-                            if (idx >= 0) streamReadyWaiters.splice(idx, 1);
-                            resolve();
-                        }, timeoutMs);
-                        streamReadyWaiters.push(waiter);
-                        notifyStreamReadyWaiters();
-                    });
-                }
-                if (worldStreaming.epoch === epoch && worldStreaming.worldId === worldId) {
-                    const remaining = Math.max(0, timeoutMs - (performance.now() - startedAt));
-                    await waitForPendingAssets(Math.min(2000, remaining));
-                    snapCameraAndVisibilityAfterLoad();
-                    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                activeRevealFocus = position ? { x: position.x, y: position.y, z: position.z } : null;
+                activeRevealRadius = Math.max(24, radiusXZ + 10);
+                try {
+                    if (worldStreaming.worldId && socket.connected &&
+                        worldStreaming.epoch === epoch && worldStreaming.worldId === worldId &&
+                        !worldStreaming.areRegionsReadyForRadius(position, radiusXZ, radiusY)) {
+                        runStreamingTick(true, position);
+                        await new Promise((resolve) => {
+                            const waiter = {
+                                position: { x: position.x, y: position.y, z: position.z },
+                                radiusXZ,
+                                radiusY,
+                                epoch,
+                                worldId,
+                                resolve,
+                                timerId: null,
+                            };
+                            waiter.timerId = setTimeout(() => {
+                                const idx = streamReadyWaiters.indexOf(waiter);
+                                if (idx >= 0) streamReadyWaiters.splice(idx, 1);
+                                resolve();
+                            }, timeoutMs);
+                            streamReadyWaiters.push(waiter);
+                            notifyStreamReadyWaiters();
+                        });
+                    }
+                    if (worldStreaming.epoch === epoch && worldStreaming.worldId === worldId) {
+                        const remaining = Math.max(0, timeoutMs - (performance.now() - startedAt));
+                        await waitForPendingAssets(Math.min(2000, remaining), { essentialOnly: true });
+                        snapCameraAndVisibilityAfterLoad();
+                        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                    }
+                } finally {
+                    activeRevealFocus = null;
                 }
             }
 
@@ -7381,9 +8075,44 @@ uniform float uShadowMaxDist;
                 }
             });
 
+            function isPayloadForCurrentWorld(payload) {
+                if (payload?.worldId && currentWorldInfo?.id && payload.worldId !== currentWorldInfo.id) {
+                    return false;
+                }
+                return true;
+            }
+
+            function resyncRegionsForCells(cells = []) {
+                if (!cells || !cells.length || !worldStreaming.worldId) return [];
+                let minX = Infinity, maxX = -Infinity;
+                let minY = Infinity, maxY = -Infinity;
+                let minZ = Infinity, maxZ = -Infinity;
+                for (const cell of cells) {
+                    if (!cell || !Number.isFinite(cell.x) || !Number.isFinite(cell.y) || !Number.isFinite(cell.z)) continue;
+                    const cx = cell.x * GRID_CELL_SIZE;
+                    const cy = cell.y * GRID_CELL_SIZE;
+                    const cz = cell.z * GRID_CELL_SIZE;
+                    const half = GRID_CELL_SIZE * 0.5;
+                    if (cx - half < minX) minX = cx - half;
+                    if (cx + half > maxX) maxX = cx + half;
+                    if (cy - half < minY) minY = cy - half;
+                    if (cy + half > maxY) maxY = cy + half;
+                    if (cz - half < minZ) minZ = cz - half;
+                    if (cz + half > maxZ) maxZ = cz + half;
+                }
+                if (!Number.isFinite(minX)) return [];
+                const marked = worldStreaming.markRegionsForResync({ minX, maxX, minY, maxY, minZ, maxZ });
+                if (marked.length) runStreamingTick(true);
+                return marked;
+            }
+
             socket.on('world:objects:result', (payload) => {
                 const accepted = worldStreaming.acceptResponse(payload);
                 if (accepted) {
+                    for (const removedId of (accepted.objectsToRemove || [])) {
+                        if (pendingPlacementByObjectId.has(removedId) || pendingRemovalByObjectId.has(removedId)) continue;
+                        deleteObject(removedId);
+                    }
                     for (const object of accepted.objectsToAdd) {
                         addObject(object);
                     }
@@ -7766,7 +8495,12 @@ uniform float uShadowMaxDist;
             socket.on('world_state', (data) => {
                 if (data.replace) {
                     clearObjects();
-                    worldStreaming.reset();
+                    if (data.worldId) {
+                        if (worldStreaming.worldId === data.worldId) worldStreaming.reset();
+                        else worldStreaming.setWorld(data.worldId);
+                    } else {
+                        worldStreaming.reset();
+                    }
                 }
                 for (const object of (data.objects || [])) addObject(object);
                 console.log(`Loaded ${(data.objects || []).length} initial objects.`);
@@ -8056,12 +8790,12 @@ uniform float uShadowMaxDist;
                 }
             });
 
-            // --- Authoritative object events ---
-            socket.on('object:placed', (object) => {
+            function applyConfirmedPlacement(object, requestId = object?.requestId) {
+                if (!object || !isPayloadForCurrentWorld(object)) return;
                 if (object.id) worldStreaming.noteMutation(object.id);
-                if (object.requestId) {
-                    resolveSessionPlacement(object.requestId, object.id);
-                    const pendingPlacement = pendingObjectPlacements.get(object.requestId);
+                if (requestId) {
+                    resolveSessionPlacement(requestId, object.id);
+                    const pendingPlacement = pendingObjectPlacements.get(requestId);
                     if (pendingPlacement) {
                         const pendingObjectId = pendingPlacement.objectId;
                         const queuedRemovalRequestId = pendingRemovalByObjectId.get(pendingObjectId);
@@ -8070,7 +8804,7 @@ uniform float uShadowMaxDist;
                             : null;
                         deleteObject(pendingObjectId);
                         pendingPlacementByObjectId.delete(pendingObjectId);
-                        pendingObjectPlacements.delete(object.requestId);
+                        pendingObjectPlacements.delete(requestId);
                         addObject(object, { visualOnly: Boolean(queuedRemoval) });
                         if (queuedRemoval && queuedRemovalRequestId) {
                             pendingRemovalByObjectId.delete(pendingObjectId);
@@ -8078,17 +8812,23 @@ uniform float uShadowMaxDist;
                             queuedRemoval.waitingForPlacement = false;
                             pendingRemovalByObjectId.set(object.id, queuedRemovalRequestId);
                             setObjectPendingRemoval(object.id, true);
-                            socket.emit('object:remove', { ...queuedRemoval.cell, requestId: queuedRemovalRequestId });
+                            socket.emit('object:remove', {
+                                ...queuedRemoval.cell,
+                                worldId: queuedRemoval.worldId ?? currentWorldInfo?.id ?? null,
+                                requestId: queuedRemovalRequestId,
+                            });
                         }
                     } else {
                         addObject(object);
                     }
+                    settleBuildCommandPlacement(requestId);
                 } else {
                     addObject(object);
                 }
-                if (object.requestId) settleBuildCommandPlacement(object.requestId);
-            });
-            socket.on('object:removed', ({ objectId, requestId }) => {
+            }
+
+            function applyConfirmedRemoval(objectId, requestId) {
+                if (!objectId) return;
                 worldStreaming.removeObject(objectId);
                 const localRequestId = pendingRemovalByObjectId.get(objectId);
                 const predictedDustRequestId = localRequestId || requestId;
@@ -8099,20 +8839,135 @@ uniform float uShadowMaxDist;
                 if (hadPredictedDust) settlePredictedObjectDust(predictedDustRequestId, true);
                 const object = objectsById.get(objectId) || confirmedRemoval?.objectSnapshot;
                 forgetSessionPlacement({ objectId });
-                if (confirmedRemoval && object && !confirmedRemoval.undoEntry) {
+                if (confirmedRemoval && object && !confirmedRemoval.undoEntry && !confirmedRemoval.suppressUndoHistory) {
                     rememberSessionRemoval(object, localRequestId);
                 }
                 if (object && !hadPredictedDust) spawnObjectDust(object);
                 deleteObject(objectId);
                 if (localRequestId) flushPlacementsAfterRemoval(localRequestId);
+            }
+
+            function rollbackPendingPlacement(requestId, data = null) {
+                if (!requestId) return null;
+                const pendingPlacement = pendingObjectPlacements.get(requestId);
+                const pendingObjectId = pendingPlacement?.objectId;
+                forgetSessionPlacement({ objectId: pendingObjectId, requestId });
+                if (pendingObjectId) {
+                    const queuedRemovalRequestId = pendingRemovalByObjectId.get(pendingObjectId);
+                    if (queuedRemovalRequestId) {
+                        pendingObjectRemovals.delete(queuedRemovalRequestId);
+                        pendingRemovalByObjectId.delete(pendingObjectId);
+                        settlePredictedObjectDust(queuedRemovalRequestId, false);
+                        flushPlacementsAfterRemoval(queuedRemovalRequestId);
+                    }
+                    pendingPlacementByObjectId.delete(pendingObjectId);
+                    deleteObject(pendingObjectId);
+                }
+                pendingObjectPlacements.delete(requestId);
+                if (pendingPlacement?.undoEntry) {
+                    restoreSessionPlacement(pendingPlacement.undoEntry, pendingPlacement.historyIndex);
+                }
+                settlePredictedObjectDust(requestId, false);
+                settleBuildCommandPlacement(requestId);
+                if (data?.conflict?.cell) {
+                    resyncRegionsForCells([data.conflict.cell]);
+                } else if (pendingPlacement?.payload && /overlap/i.test(data?.reason || '')) {
+                    resyncRegionsForCells([{
+                        x: pendingPlacement.payload.x,
+                        y: pendingPlacement.payload.y,
+                        z: pendingPlacement.payload.z,
+                    }]);
+                }
+                return pendingPlacement;
+            }
+
+            function rollbackPendingRemoval(requestId) {
+                if (!requestId) return null;
+                const pending = pendingObjectRemovals.get(requestId);
+                if (pending) {
+                    clearPendingObjectRemoval(pending.objectId, false);
+                    rollbackPlacementsAfterRemovalRejection(requestId);
+                    restoreObjectGridOccupancy(pending.objectId, pending.releasedCells);
+                    if (pending.undoEntry) {
+                        restoreSessionPlacement(pending.undoEntry, pending.historyIndex);
+                    }
+                }
+                settlePredictedObjectDust(requestId, false);
+                return pending;
+            }
+
+            // --- Authoritative object events ---
+            socket.on('object:placed', (object) => {
+                applyConfirmedPlacement(object, object?.requestId);
             });
-            socket.on('object:door-state', applyAuthoritativeDoorState);
+            socket.on('object:placed_batch', (payload) => {
+                if (!payload || !isPayloadForCurrentWorld(payload)) return;
+                for (const object of (payload.objects || [])) {
+                    applyConfirmedPlacement(object, object.requestId);
+                }
+                updateStreamedObjectVisibility();
+            });
+            socket.on('object:place_batch_result', (result) => {
+                if (!result || !isPayloadForCurrentWorld(result)) return;
+                pendingPlaceBatches.delete(result.batchId);
+                const rejected = Array.isArray(result.rejected) ? result.rejected : [];
+                if (!rejected.length) return;
+                const resyncCells = [];
+                for (const rej of rejected) {
+                    const pendingPlacement = rollbackPendingPlacement(rej.requestId, null);
+                    if (rej?.conflict?.cell) resyncCells.push(rej.conflict.cell);
+                    else if (pendingPlacement?.payload && /overlap/i.test(rej?.reason || '')) {
+                        resyncCells.push({
+                            x: pendingPlacement.payload.x,
+                            y: pendingPlacement.payload.y,
+                            z: pendingPlacement.payload.z,
+                        });
+                    }
+                }
+                if (resyncCells.length) resyncRegionsForCells(resyncCells);
+                updateStreamedObjectVisibility();
+                const firstReason = rejected[0]?.reason || "You can't build there.";
+                showToast(rejected.length === 1
+                    ? firstReason
+                    : `${rejected.length} objects could not be placed (${firstReason}).`);
+            });
+            socket.on('object:removed', (payload) => {
+                if (!payload || !isPayloadForCurrentWorld(payload)) return;
+                applyConfirmedRemoval(payload.objectId, payload.requestId);
+            });
+            socket.on('object:removed_batch', (payload) => {
+                if (!payload || !isPayloadForCurrentWorld(payload)) return;
+                for (const item of (payload.items || [])) {
+                    applyConfirmedRemoval(item.objectId, item.requestId);
+                }
+                updateStreamedObjectVisibility();
+            });
+            socket.on('object:remove_batch_result', (result) => {
+                if (!result || !isPayloadForCurrentWorld(result)) return;
+                pendingRemoveBatches.delete(result.batchId);
+                const rejected = Array.isArray(result.rejected) ? result.rejected : [];
+                if (!rejected.length) return;
+                for (const rej of rejected) {
+                    rollbackPendingRemoval(rej.requestId);
+                }
+                updateStreamedObjectVisibility();
+                const firstReason = rejected[0]?.reason || "Could not remove object.";
+                showToast(rejected.length === 1
+                    ? firstReason
+                    : `${rejected.length} objects could not be removed (${firstReason}).`);
+            });
+            socket.on('object:door-state', (payload) => {
+                if (!payload || !isPayloadForCurrentWorld(payload)) return;
+                applyAuthoritativeDoorState(payload);
+            });
             socket.on('object:interact:result', (result) => {
+                if (!isPayloadForCurrentWorld(result)) return;
                 if (!result?.accepted) rejectDoorInteraction(result || {});
             });
 
             // --- Rejected actions ---
             socket.on('request_rejected', (data) => {
+                if (!isPayloadForCurrentWorld(data)) return;
                 console.warn(`[Rejected] ${data.action}: ${data.reason}`);
                 if (data.action === 'world:travel') {
                     if (!resolvePendingWorldTravel({ success: false, message: data.reason || "Couldn't enter that world." })) {
@@ -8121,37 +8976,9 @@ uniform float uShadowMaxDist;
                     return;
                 }
                 if (data.action === 'object:place' && data.requestId) {
-                    const pendingPlacement = pendingObjectPlacements.get(data.requestId);
-                    const pendingObjectId = pendingPlacement?.objectId;
-                    forgetSessionPlacement({ objectId: pendingObjectId, requestId: data.requestId });
-                    if (pendingObjectId) {
-                        const queuedRemovalRequestId = pendingRemovalByObjectId.get(pendingObjectId);
-                        if (queuedRemovalRequestId) {
-                            pendingObjectRemovals.delete(queuedRemovalRequestId);
-                            pendingRemovalByObjectId.delete(pendingObjectId);
-                            settlePredictedObjectDust(queuedRemovalRequestId, false);
-                            flushPlacementsAfterRemoval(queuedRemovalRequestId);
-                        }
-                        pendingPlacementByObjectId.delete(pendingObjectId);
-                        deleteObject(pendingObjectId);
-                    }
-                    pendingObjectPlacements.delete(data.requestId);
-                    if (pendingPlacement?.undoEntry) {
-                        restoreSessionPlacement(pendingPlacement.undoEntry, pendingPlacement.historyIndex);
-                    }
-                    settlePredictedObjectDust(data.requestId, false);
-                    settleBuildCommandPlacement(data.requestId);
+                    rollbackPendingPlacement(data.requestId, data);
                 } else if (data.action === 'object:remove' && data.requestId) {
-                    const pending = pendingObjectRemovals.get(data.requestId);
-                    if (pending) {
-                        clearPendingObjectRemoval(pending.objectId, false);
-                        rollbackPlacementsAfterRemovalRejection(data.requestId);
-                        restoreObjectGridOccupancy(pending.objectId, pending.releasedCells);
-                        if (pending.undoEntry) {
-                            restoreSessionPlacement(pending.undoEntry, pending.historyIndex);
-                        }
-                    }
-                    settlePredictedObjectDust(data.requestId, false);
+                    rollbackPendingRemoval(data.requestId);
                 }
                 if (data.action?.startsWith('object:')) showToast(data.reason || "You can't build there.");
             });
@@ -8299,28 +9126,73 @@ uniform float uShadowMaxDist;
                 return sn;
             }
 
-            function recordFrameTimingStats(frameMs) {
-                streamingRuntimeStats.lastFrameMs = frameMs;
-                const recent = streamingRuntimeStats.recentFrameMs;
-                recent.push(frameMs);
+            function pushRollingTiming(recent, hist, value) {
+                recent.push(value);
                 if (recent.length > 60) recent.shift();
                 let sum = 0;
                 for (let i = 0; i < recent.length; i++) sum += recent[i];
-                streamingRuntimeStats.avgFrameMs = Math.round((sum / recent.length) * 100) / 100;
+                const avg = Math.round((sum / recent.length) * 100) / 100;
 
-                const hist = streamingRuntimeStats.recentFrameHistory;
-                hist.push(frameMs);
+                hist.push(value);
                 if (hist.length > 120) hist.shift();
+                let p95 = avg;
+                let p99 = avg;
                 if (hist.length >= 4) {
                     const sorted = hist.slice().sort((a, b) => a - b);
                     const p95Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95));
                     const p99Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99));
-                    streamingRuntimeStats.p95FrameMs = Math.round(sorted[p95Idx] * 100) / 100;
-                    streamingRuntimeStats.p99FrameMs = Math.round(sorted[p99Idx] * 100) / 100;
+                    p95 = Math.round(sorted[p95Idx] * 100) / 100;
+                    p99 = Math.round(sorted[p99Idx] * 100) / 100;
                 }
+                return { avg, p95, p99 };
+            }
+
+            function recordGpuSampleMs(gpuMs) {
+                streamingRuntimeStats.lastGpuMs = Math.round(gpuMs * 100) / 100;
+                const gpuStats = pushRollingTiming(
+                    streamingRuntimeStats.recentGpuMs,
+                    streamingRuntimeStats.recentGpuHistory,
+                    gpuMs
+                );
+                streamingRuntimeStats.avgGpuMs = gpuStats.avg;
+                streamingRuntimeStats.p95GpuMs = gpuStats.p95;
+            }
+
+            function recordFrameTimingStats({ rafMs = 0, cpuFrameMs = 0, cpuSimMs = 0, cpuRenderSubmitMs = 0 } = {}) {
+                const effectiveRafMs = rafMs > 0 ? rafMs : cpuFrameMs;
+                streamingRuntimeStats.lastFrameMs = effectiveRafMs;
+                streamingRuntimeStats.lastCpuFrameMs = cpuFrameMs;
+
+                const rafStats = pushRollingTiming(
+                    streamingRuntimeStats.recentFrameMs,
+                    streamingRuntimeStats.recentFrameHistory,
+                    effectiveRafMs
+                );
+                streamingRuntimeStats.avgFrameMs = rafStats.avg;
+                streamingRuntimeStats.p95FrameMs = rafStats.p95;
+                streamingRuntimeStats.p99FrameMs = rafStats.p99;
+
+                const cpuStats = pushRollingTiming(
+                    streamingRuntimeStats.recentCpuMs,
+                    streamingRuntimeStats.recentCpuHistory,
+                    cpuFrameMs
+                );
+                streamingRuntimeStats.avgCpuFrameMs = cpuStats.avg;
+                streamingRuntimeStats.p95CpuFrameMs = cpuStats.p95;
+                streamingRuntimeStats.p99CpuFrameMs = cpuStats.p99;
+
+                const simRecent = streamingRuntimeStats.recentCpuSimMs;
+                simRecent.push(cpuSimMs);
+                if (simRecent.length > 60) simRecent.shift();
+                streamingRuntimeStats.avgCpuSimMs = Math.round((simRecent.reduce((a, b) => a + b, 0) / simRecent.length) * 100) / 100;
+
+                const renRecent = streamingRuntimeStats.recentCpuRenderMs;
+                renRecent.push(cpuRenderSubmitMs);
+                if (renRecent.length > 60) renRecent.shift();
+                streamingRuntimeStats.avgCpuRenderSubmitMs = Math.round((renRecent.reduce((a, b) => a + b, 0) / renRecent.length) * 100) / 100;
 
                 const usedHeap = performance?.memory?.usedJSHeapSize || 0;
-                if (frameMs > 25 && (frameMs > streamingRuntimeStats.avgFrameMs * 1.8 || (usedHeap > 0 && usedHeap < streamingRuntimeStats.lastUsedHeapBytes))) {
+                if (cpuFrameMs > 25 && (cpuFrameMs > streamingRuntimeStats.avgCpuFrameMs * 1.8 || (usedHeap > 0 && usedHeap < streamingRuntimeStats.lastUsedHeapBytes))) {
                     streamingRuntimeStats.gcSpikeCount++;
                 }
                 if (usedHeap > 0) streamingRuntimeStats.lastUsedHeapBytes = usedHeap;
@@ -8346,13 +9218,13 @@ uniform float uShadowMaxDist;
                 w.interactionMsSum += cf.interactionTargetingMs;
                 if (cf.interactionTargetingMs > w.interactionMsMax) w.interactionMsMax = cf.interactionTargetingMs;
 
-                if (frameMs > streamingRuntimeStats.recentSpikeMaxMs) {
-                    streamingRuntimeStats.recentSpikeMaxMs = frameMs;
+                if (effectiveRafMs > streamingRuntimeStats.recentSpikeMaxMs) {
+                    streamingRuntimeStats.recentSpikeMaxMs = effectiveRafMs;
                 }
                 const now = performance.now();
                 if (now - streamingRuntimeStats.lastSpikeResetAt >= 2000) {
                     streamingRuntimeStats.spikeFrameMs = Math.round(streamingRuntimeStats.recentSpikeMaxMs * 100) / 100;
-                    streamingRuntimeStats.recentSpikeMaxMs = frameMs;
+                    streamingRuntimeStats.recentSpikeMaxMs = effectiveRafMs;
                     streamingRuntimeStats.lastSpikeResetAt = now;
                 } else {
                     streamingRuntimeStats.spikeFrameMs = Math.round(
@@ -8377,6 +9249,17 @@ uniform float uShadowMaxDist;
                 const wrec = Math.max(1, cpuWin.reconcileEvents);
                 const round2 = (n) => Math.round(n * 100) / 100;
                 const round3 = (n) => Math.round(n * 1000) / 1000;
+                const texMemEstimate = sharedTextureRegistry.getEstimatedGpuBytes();
+                const moonTexBytes = estimateTexturesGpuMemoryBytes(THREE, [moonSurfaceTexture]).totalBytes;
+                const estimatedGpuTextureMB = round2((texMemEstimate.totalBytes + moonTexBytes) / (1024 * 1024));
+                const avgRafMs = streamingRuntimeStats.avgFrameMs;
+                const avgCpuMs = streamingRuntimeStats.avgCpuFrameMs;
+                const avgGpuMs = streamingRuntimeStats.avgGpuMs;
+                const presentWaitMs = round2(Math.max(0, avgRafMs - Math.max(avgCpuMs, avgGpuMs ?? 0)));
+                let bottleneck = 'vsync/compositor';
+                if (avgCpuMs >= avgRafMs * 0.65 && avgCpuMs >= (avgGpuMs ?? 0)) bottleneck = 'cpu';
+                else if (avgGpuMs != null && avgGpuMs >= avgRafMs * 0.65) bottleneck = 'gpu';
+                else if (avgRafMs > 17 && avgCpuMs < 6) bottleneck = 'gpu/fillrate-or-present';
                 return {
                     client: {
                         fps: statsFpsValue,
@@ -8392,6 +9275,63 @@ uniform float uShadowMaxDist;
                         p95FrameMs: streamingRuntimeStats.p95FrameMs,
                         p99FrameMs: streamingRuntimeStats.p99FrameMs,
                         frameSpikeMs: streamingRuntimeStats.spikeFrameMs,
+                        timing: {
+                            rafIntervalMs: {
+                                last: round2(streamingRuntimeStats.lastFrameMs),
+                                avg: streamingRuntimeStats.avgFrameMs,
+                                p95: streamingRuntimeStats.p95FrameMs,
+                                p99: streamingRuntimeStats.p99FrameMs,
+                                spike: streamingRuntimeStats.spikeFrameMs,
+                            },
+                            cpuFrameMs: {
+                                last: round2(streamingRuntimeStats.lastCpuFrameMs),
+                                avg: streamingRuntimeStats.avgCpuFrameMs,
+                                p95: streamingRuntimeStats.p95CpuFrameMs,
+                                p99: streamingRuntimeStats.p99CpuFrameMs,
+                            },
+                            cpuSimMs: { avg: streamingRuntimeStats.avgCpuSimMs },
+                            cpuRenderSubmitMs: { avg: streamingRuntimeStats.avgCpuRenderSubmitMs },
+                            gpuTimeMs: {
+                                supported: Boolean(gpuTimerExt),
+                                last: streamingRuntimeStats.lastGpuMs,
+                                avg: streamingRuntimeStats.avgGpuMs,
+                                p95: streamingRuntimeStats.p95GpuMs,
+                                disjointDrops: streamingRuntimeStats.gpuDisjointDrops,
+                                passBreakdownMs: Object.fromEntries(
+                                    Object.entries(gpuPassTimings).map(([k, v]) => [k, { avg: v.avg, p95: v.p95, samples: v.samples }])
+                                ),
+                            },
+                            presentWaitMs: { avg: presentWaitMs },
+                            bottleneck,
+                        },
+                        resources: {
+                            geometries: memoryInfo.geometries ?? 0,
+                            materials: sceneNodes.uniqueMaterials,
+                            textures: memoryInfo.textures ?? 0,
+                            programs: renderer.info?.programs?.length ?? 0,
+                            sharedTextures: sharedTextureRegistry.texturesBySignature.size,
+                            deduplicatedTextureRefs: sharedTextureRegistry.stats.deduplicatedRefs,
+                            sharedMaterials: sharedMaterialRegistry.materialsByKey.size,
+                            sharedMaterialReuses: sharedMaterialRegistry.stats.reused,
+                            assetCacheCount: customObjectModels.size,
+                            pooledProxies: getTotalPooledProxyCount(),
+                            estimatedGpuTextureMB,
+                            ktx2: {
+                                requests: ktx2Loader.sharedStats?.requests ?? 0,
+                                deduplicatedHits: ktx2Loader.sharedStats?.deduplicatedHits ?? 0,
+                                transcodedCount: ktx2Loader.sharedStats?.transcodedCount ?? 0,
+                                totalTranscodeMs: round2(ktx2Loader.sharedStats?.totalTranscodeMs ?? 0),
+                                formats: { ...(ktx2Loader.sharedStats?.formatCounts || {}) },
+                            },
+                            assetLoading: {
+                                loadedCount: streamingRuntimeStats.assetLoadCount,
+                                fallbackCount: streamingRuntimeStats.assetFallbackCount,
+                                avgLoadMs: streamingRuntimeStats.assetLoadCount > 0
+                                    ? round2(streamingRuntimeStats.totalAssetLoadMs / streamingRuntimeStats.assetLoadCount)
+                                    : 0,
+                                maxLoadMs: round2(streamingRuntimeStats.maxAssetLoadMs),
+                            },
+                        },
                         gcSpikeCount: streamingRuntimeStats.gcSpikeCount,
                         loadedObjectCount: objectsById.size,
                         visibleObjectCount: streamingRuntimeStats.visibleObjectCount,
@@ -8430,6 +9370,13 @@ uniform float uShadowMaxDist;
                             Object.entries(streamingRuntimeStats.passStats).map(([k, v]) => [k, { ...v }])
                         ),
                         instancing: { ...streamingRuntimeStats.instancing },
+                        celestialShadowCache: {
+                            fullCacheHitFrames: celestialShadowCacheStats.fullCacheHitFrames,
+                            partialUpdateFrames: celestialShadowCacheStats.partialUpdateFrames,
+                            cascadeUpdates: [...celestialShadowCacheStats.cascadeUpdates],
+                            cascadeSkips: [...celestialShadowCacheStats.cascadeSkips],
+                            lastReason: celestialShadowCacheStats.lastReason,
+                        },
                         cpu: {
                             lastFrame: {
                                 physicsMs: round3(cpuLf.physicsMs),
@@ -8482,6 +9429,7 @@ uniform float uShadowMaxDist;
                         },
                     },
                     renderDebug: { ...RENDER_DEBUG },
+                    graphicsPreset: currentGraphicsPreset,
                     server: streamingRuntimeStats.lastServerMetrics,
                     fogConfig: { ...FOG_CONFIG },
                     streamingConfig: { ...STREAMING_CONFIG },
@@ -8496,13 +9444,19 @@ uniform float uShadowMaxDist;
                 statsFps.textContent = `FPS: ${c.fps || '--'}`;
                 statsPing.textContent = `Ping: ${c.pingMs == null ? '--' : `${c.pingMs} ms`}`;
                 if (!statsDetailed) return;
-                if (statsFrame) statsFrame.textContent = `Frame: ${c.avgFrameTimeMs.toFixed(1)}ms (spike ${c.frameSpikeMs.toFixed(1)}ms)`;
+                if (statsFrame) {
+                    const t = c.timing;
+                    const gpuPart = t?.gpuTimeMs?.supported && t.gpuTimeMs.avg != null
+                        ? ` GPU:${t.gpuTimeMs.avg.toFixed(1)}ms`
+                        : '';
+                    statsFrame.textContent = `Frame: ${c.avgFrameTimeMs.toFixed(1)}ms (CPU ${t.cpuFrameMs.avg.toFixed(1)}ms [Sim ${t.cpuSimMs.avg.toFixed(1)}/Sub ${t.cpuRenderSubmitMs.avg.toFixed(1)}]${gpuPart}, spike ${c.frameSpikeMs.toFixed(1)}ms)`;
+                }
                 if (statsDraws) statsDraws.textContent = `Draws: ${c.drawCalls} (${c.triangles} tris)`;
                 if (statsClientStream) {
                     const memLabel = c.jsHeapMb != null ? `${c.jsHeapMb} MB` : `${c.geometries}G/${c.textures}T`;
                     statsClientStream.textContent =
                         `Objs: ${c.visibleObjectCount}/${c.loadedObjectCount} (Fade:${c.fadingObjectCount}) | ` +
-                        `Regions: ${c.loadedRegionCount} (+${c.pendingRequestCount}) | Mem: ${memLabel}`;
+                        `Regions: ${c.loadedRegionCount} (+${c.pendingRequestCount}) | Mem: ${memLabel} (EstTex:${c.resources?.estimatedGpuTextureMB ?? 0}MB)`;
                 }
                 if (statsRenderDetail) {
                     const r = c.resolution;
@@ -9122,14 +10076,27 @@ uniform float uShadowMaxDist;
             }
 
             function enqueueBuildPlacements(definition, placements, rotation = 0) {
+                const worldId = currentWorldInfo?.id || null;
+                const immediateBatchItems = [];
                 for (const cell of placements) {
                     const requestId = `place-${socket.id || 'client'}-${nextObjectRequestId++}`;
                     const optimisticObjectId = `pending-${requestId}`;
+                    const occupiedKeys = new Set(getRotatedObjectCells(definition, rotation).map(([dx, dy, dz]) =>
+                        blockKey(cell.x + dx, cell.y + dy, cell.z + dz)
+                    ));
+                    const waitingForRemovals = new Set();
+                    for (const [removalRequestId, removal] of pendingObjectRemovals) {
+                        if (removal.releasedCells.some((released) => occupiedKeys.has(released.key))) {
+                            waitingForRemovals.add(removalRequestId);
+                        }
+                    }
+                    const payload = { ...cell, type: definition.id, rotation, commandPlacement: true, worldId };
                     pendingObjectPlacements.set(requestId, {
                         objectId: optimisticObjectId,
-                        payload: { ...cell, type: definition.id, rotation, commandPlacement: true },
-                        waitingForRemovals: new Set(),
-                        sent: false,
+                        worldId,
+                        payload,
+                        waitingForRemovals,
+                        sent: waitingForRemovals.size === 0,
                     });
                     addObject({
                         id: optimisticObjectId,
@@ -9140,10 +10107,38 @@ uniform float uShadowMaxDist;
                         rotation,
                     }, { optimistic: true });
                     pendingPlacementByObjectId.set(optimisticObjectId, requestId);
-                    buildCommandPlacementQueue.push(requestId);
                     rememberSessionPlacement(optimisticObjectId, requestId);
+                    if (waitingForRemovals.size > 0) {
+                        buildCommandPlacementQueue.push(requestId);
+                    } else {
+                        immediateBatchItems.push({
+                            x: cell.x,
+                            y: cell.y,
+                            z: cell.z,
+                            type: definition.id,
+                            rotation,
+                            requestId,
+                        });
+                    }
                 }
-                dispatchBuildCommandPlacements();
+                const BATCH_CHUNK_SIZE = 100;
+                for (let offset = 0; offset < immediateBatchItems.length; offset += BATCH_CHUNK_SIZE) {
+                    const chunk = immediateBatchItems.slice(offset, offset + BATCH_CHUNK_SIZE);
+                    const batchId = `pbatch-${socket.id || 'client'}-${nextBatchRequestId++}`;
+                    pendingPlaceBatches.set(batchId, {
+                        worldId,
+                        requestIds: chunk.map((item) => item.requestId),
+                        createdAt: performance.now(),
+                    });
+                    socket.emit('object:place_batch', {
+                        worldId,
+                        batchId,
+                        atomic: false,
+                        items: chunk,
+                    });
+                }
+                if (buildCommandPlacementQueue.length) dispatchBuildCommandPlacements();
+                updateStreamedObjectVisibility();
             }
 
             function runBuildCommand(commandText) {
@@ -9234,6 +10229,10 @@ uniform float uShadowMaxDist;
                 for (const cell of placements) {
                     if (!Number.isInteger(cell.x) || !Number.isInteger(cell.y) || !Number.isInteger(cell.z)) {
                         showToast('Placement coordinates must be whole grid positions.');
+                        return;
+                    }
+                    if (currentUser?.role !== 'admin' && isProtectedObjectTarget(definition.id, cell.x, cell.z, 0)) {
+                        showToast("You can't build there.");
                         return;
                     }
                     for (const [dx, dy, dz] of occupiedCells) {
@@ -9331,6 +10330,10 @@ uniform float uShadowMaxDist;
 
                 const reservedCells = new Set();
                 for (const cell of placements) {
+                    if (currentUser?.role !== 'admin' && isProtectedObjectTarget(definition.id, cell.x, cell.z, rotation)) {
+                        showToast("You can't build there.");
+                        return;
+                    }
                     for (const [dx, dy, dz] of occupiedCells) {
                         const key = blockKey(cell.x + dx, cell.y + dy, cell.z + dz);
                         if (occupiedCellToObject.has(key) || reservedCells.has(key)) {
@@ -9344,12 +10347,15 @@ uniform float uShadowMaxDist;
                 showToast(`Repeating ${definition.name}: placed ${placements.length} more; the original counts as #1.`);
             }
 
-            function requestObjectRemoval(object, cell, { undoEntry = null, historyIndex = -1 } = {}) {
+            function requestObjectRemoval(object, cell, { undoEntry = null, historyIndex = -1, suppressEmit = false } = {}) {
                 if (!object || object.type === 'world_anchor' ||
-                    objectDefinitions.get(object.type)?.isAnchor || pendingRemovalByObjectId.has(object.id)) return false;
+                    objectDefinitions.get(object.type)?.isAnchor || pendingRemovalByObjectId.has(object.id)) return null;
+                const worldId = currentWorldInfo?.id || null;
                 const requestId = `remove-${socket.id || 'client'}-${nextObjectRequestId++}`;
                 const placementRequestId = pendingPlacementByObjectId.get(object.id);
                 const removal = {
+                    requestId,
+                    worldId,
                     objectId: object.id,
                     objectSnapshot: { ...object },
                     cell: { x: cell.x, y: cell.y, z: cell.z },
@@ -9362,8 +10368,10 @@ uniform float uShadowMaxDist;
                 pendingRemovalByObjectId.set(object.id, requestId);
                 setObjectPendingRemoval(object.id, true);
                 spawnObjectDust(object, requestId);
-                if (!placementRequestId) socket.emit('object:remove', { ...removal.cell, requestId });
-                return true;
+                if (!placementRequestId && !suppressEmit) {
+                    socket.emit('object:remove', { ...removal.cell, worldId, requestId });
+                }
+                return removal;
             }
 
             function runRemoveCommand(commandText) {
@@ -9437,14 +10445,147 @@ uniform float uShadowMaxDist;
                         objectsToRemove.set(object.id, { object, cell });
                     }
                 }
+                const entries = [...objectsToRemove.values()];
+                const useBatch = entries.length > 1;
+                const batchItems = [];
                 let removedCount = 0;
-                for (const { object, cell } of objectsToRemove.values()) {
-                    if (requestObjectRemoval(object, cell)) removedCount += 1;
+                for (const { object, cell } of entries) {
+                    const removal = requestObjectRemoval(object, cell, { suppressEmit: useBatch });
+                    if (removal) {
+                        removedCount += 1;
+                        if (useBatch && !removal.waitingForPlacement) {
+                            batchItems.push({
+                                objectId: object.id,
+                                x: cell.x,
+                                y: cell.y,
+                                z: cell.z,
+                                requestId: removal.requestId,
+                            });
+                        }
+                    }
+                }
+                if (useBatch && batchItems.length) {
+                    const worldId = currentWorldInfo?.id || null;
+                    const BATCH_CHUNK_SIZE = 100;
+                    for (let offset = 0; offset < batchItems.length; offset += BATCH_CHUNK_SIZE) {
+                        const chunk = batchItems.slice(offset, offset + BATCH_CHUNK_SIZE);
+                        const batchId = `rbatch-${socket.id || 'client'}-${nextBatchRequestId++}`;
+                        pendingRemoveBatches.set(batchId, {
+                            worldId,
+                            requestIds: chunk.map((item) => item.requestId),
+                            createdAt: performance.now(),
+                        });
+                        socket.emit('object:remove_batch', {
+                            worldId,
+                            batchId,
+                            items: chunk,
+                        });
+                    }
                 }
                 showToast(removedCount
                     ? `Removing ${removedCount} object${removedCount === 1 ? '' : 's'}.`
                     : 'No removable objects in that area.');
             }
+
+            window.resyncWorldRegion = function resyncWorldRegion(target = null) {
+                const point = target && Number.isFinite(target.x) && Number.isFinite(target.y) && Number.isFinite(target.z)
+                    ? target
+                    : {
+                        x: Math.round(localPos.x / GRID_CELL_SIZE),
+                        y: Math.round(localPos.y / GRID_CELL_SIZE),
+                        z: Math.round(localPos.z / GRID_CELL_SIZE),
+                    };
+                return resyncRegionsForCells([point]);
+            };
+
+            window.inspectWorldState = async function inspectWorldState(target = null) {
+                let query = {};
+                if (typeof target === 'string' && target.trim()) {
+                    query = { objectId: target.trim() };
+                } else if (target && typeof target === 'object') {
+                    if (target.objectId) query.objectId = target.objectId;
+                    if (Number.isInteger(target.x) && Number.isInteger(target.y) && Number.isInteger(target.z)) {
+                        query.x = target.x;
+                        query.y = target.y;
+                        query.z = target.z;
+                    }
+                }
+                if (!query.objectId && query.x === undefined) {
+                    query = {
+                        x: Math.round(localPos.x / GRID_CELL_SIZE),
+                        y: Math.round(localPos.y / GRID_CELL_SIZE),
+                        z: Math.round(localPos.z / GRID_CELL_SIZE),
+                    };
+                }
+
+                const serverReport = await new Promise((resolve) => {
+                    if (!socket.connected) {
+                        resolve({ error: 'Not connected to server.' });
+                        return;
+                    }
+                    socket.timeout(5000).emit('world:inspect', query, (err, res) => {
+                        if (err) resolve({ error: 'Inspect request timed out.' });
+                        else resolve(res || { error: 'Empty inspect response.' });
+                    });
+                });
+
+                const srv = serverReport?.report || null;
+                const srvObj = srv?.dbObject || null;
+                const inspectedObjectId = query.objectId
+                    || srvObj?.id
+                    || (Number.isInteger(query.x) ? occupiedCellToObject.get(blockKey(query.x, query.y, query.z)) : null);
+                const clientObj = inspectedObjectId ? objectsById.get(inspectedObjectId) || null : null;
+                const clientBoundsEntry = inspectedObjectId ? objectBoundsCache.get(inspectedObjectId) || null : null;
+                const clientCellKeys = inspectedObjectId ? (objectCellKeysById.get(inspectedObjectId) || []) : [];
+                let spatialHits = 0;
+                if (clientBoundsEntry?.plainBounds) {
+                    const b = clientBoundsEntry.plainBounds;
+                    const out = [];
+                    collisionSpatialIndex.queryBounds(b, out);
+                    spatialHits = out.filter((entry) => entry.id === inspectedObjectId).length;
+                }
+                const issues = [];
+                if (srvObj && !clientObj) issues.push('CLIENT_MISSING_OBJECT');
+                if (!srvObj && clientObj && !String(clientObj.id).startsWith('pending-')) {
+                    issues.push('CLIENT_ORPHAN_OBJECT');
+                }
+                if (srv?.isOrphanCell) issues.push('SERVER_ORPHAN_CELL');
+                if (srv?.missingDbCells?.length) issues.push('SERVER_MISSING_DB_CELLS');
+                if (srv?.unexpectedDbCells?.length) issues.push('SERVER_UNEXPECTED_DB_CELLS');
+                if (clientObj && !clientBoundsEntry) issues.push('CLIENT_MISSING_BOUNDS_CACHE');
+                if (clientObj && spatialHits === 0) issues.push('CLIENT_MISSING_COLLISION_SPATIAL');
+                if (clientObj) {
+                    const def = objectDefinitions.get(clientObj.type);
+                    const hasVisual = staticInstancingManager.hasObject(clientObj.id) || objectVisualMeshes.has(clientObj.id);
+                    if (def && !hasVisual && !pendingInstancingRegistrations.get(def.visual?.assetUrl)?.has(clientObj.id)) {
+                        issues.push('CLIENT_MISSING_VISUAL');
+                    }
+                }
+                if (srvObj && clientObj && Boolean(srvObj.doorOpen) !== Boolean(clientObj.doorOpen)) {
+                    issues.push('DOOR_STATE_MISMATCH');
+                }
+
+                const result = {
+                    worldId: currentWorldInfo?.id || null,
+                    query,
+                    client: {
+                        cellObjectId: Number.isInteger(query.x)
+                            ? (occupiedCellToObject.get(blockKey(query.x, query.y, query.z)) || null)
+                            : null,
+                        object: clientObj,
+                        trackedCellCount: clientCellKeys.length,
+                        collisionSpatialHits: spatialHits,
+                        instanced: inspectedObjectId ? staticInstancingManager.hasObject(inspectedObjectId) : false,
+                        hasConventionalGroup: inspectedObjectId ? objectVisualMeshes.has(inspectedObjectId) : false,
+                        pendingPlacement: inspectedObjectId ? pendingPlacementByObjectId.has(inspectedObjectId) : false,
+                        pendingRemoval: inspectedObjectId ? pendingRemovalByObjectId.has(inspectedObjectId) : false,
+                    },
+                    server: serverReport?.error ? { error: serverReport.error } : srv,
+                    issues,
+                };
+                console.log('[World inspect]', result);
+                return result;
+            };
 
             function releaseChat(exitChatMode = true, explicitSubmit = false) {
                 if (chatText.trim().length > 0) {
@@ -9468,6 +10609,8 @@ uniform float uShadowMaxDist;
                     const buildCommand = explicitSubmit && /^place\b/i.test(commandText);
                     const repeatCommand = explicitSubmit && /^repeat\b/i.test(commandText);
                     const removeCommand = explicitSubmit && /^remove\b/i.test(commandText);
+                    const inspectMatch = explicitSubmit && commandText.match(/^inspect(?:\s+(?:\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\)|(\S+)))?$/i);
+                    const resyncCommand = explicitSubmit && /^resync\b/i.test(commandText);
                     const renderDebugMatch = explicitSubmit && commandText.match(/^render\s+([a-z]+)(?:\s+(on|off))?$/i);
                     if (showStatsMatch) {
                         clearPublicTyping();
@@ -9533,6 +10676,25 @@ uniform float uShadowMaxDist;
                     } else if (removeCommand) {
                         clearPublicTyping();
                         runRemoveCommand(commandText);
+                    } else if (inspectMatch) {
+                        clearPublicTyping();
+                        const query = inspectMatch[4]
+                            ? { objectId: inspectMatch[4] }
+                            : (inspectMatch[1] !== undefined
+                                ? { x: Number(inspectMatch[1]), y: Number(inspectMatch[2]), z: Number(inspectMatch[3]) }
+                                : null);
+                        void window.inspectWorldState(query).then((report) => {
+                            if (report?.server?.error) {
+                                showToast(`Inspect: ${report.server.error}`);
+                                return;
+                            }
+                            const issueSummary = report.issues.length ? report.issues.join(', ') : 'OK (client & server match)';
+                            showToast(`Inspect: ${issueSummary}`);
+                        });
+                    } else if (resyncCommand) {
+                        clearPublicTyping();
+                        const marked = window.resyncWorldRegion();
+                        showToast(marked.length ? `Resyncing ${marked.length} local region(s).` : 'No loaded regions to resync here.');
                     } else if (savePositionCommand) {
                         clearPublicTyping();
                         socket.timeout(5000).emit('player:save_position', {
@@ -10251,12 +11413,17 @@ uniform float uShadowMaxDist;
                     const payload = entry.payload;
                     if (!payload) continue;
                     const { object, group } = payload;
-                    if (!group?.visible) continue;
+                    if (!object || pendingRemovalByObjectId.has(object.id)) continue;
+                    const boundsEntry = objectBoundsCache.get(object.id);
+                    const isVisible = group
+                        ? Boolean(group.visible)
+                        : Boolean(boundsEntry && !boundsEntry._visState?.culled);
+                    if (!isVisible) continue;
 
                     // The catalog interaction offset is a stable target point
                     // (for doors, the knob). Avoid walking every mesh and
                     // allocating a Box3 via setFromObject on every frame.
-                    const targetPoint = group.userData.interactionTargetPoint;
+                    const targetPoint = payload.targetPoint || group?.userData?.interactionTargetPoint;
                     if (!targetPoint) continue;
                     const distanceSq = interactionPlayerPosition.distanceToSquared(targetPoint);
                     if (distanceSq > INTERACTION_RANGE * INTERACTION_RANGE || distanceSq >= closestDistanceSq) continue;
@@ -10304,8 +11471,12 @@ uniform float uShadowMaxDist;
             function updateInteractionPrompt(object) {
                 const interaction = getInteractable(object);
                 const group = object && objectVisualMeshes.get(object.id);
+                const boundsEntry = object && objectBoundsCache.get(object.id);
                 const definition = object && objectDefinitions.get(object.type);
-                if (!object || !interaction || !group?.visible || !definition) {
+                const isVisible = group
+                    ? Boolean(group.visible)
+                    : Boolean(boundsEntry && !boundsEntry._visState?.culled);
+                if (!object || !interaction || !isVisible || !definition || pendingRemovalByObjectId.has(object.id)) {
                     if (interactionPromptSprite) interactionPromptSprite.visible = false;
                     return;
                 }
@@ -10316,7 +11487,10 @@ uniform float uShadowMaxDist;
                 interactionPromptSprite = getInteractionPromptSprite(text);
                 interactionPromptText = text;
 
-                interactionPromptSprite.position.copy(group.userData.interactionPromptPosition || group.position);
+                const fallbackPoints = computeObjectInteractionPoints(object, definition, object.rotation || 0);
+                interactionPromptSprite.position.copy(
+                    group?.userData?.interactionPromptPosition || fallbackPoints?.promptPosition || group?.position
+                );
                 interactionPromptSprite.visible = true;
             }
 
@@ -10447,14 +11621,23 @@ uniform float uShadowMaxDist;
                     if (group?.userData.doorIsOpen !== predictedOpen) playDoorAnimation(object);
                     dispatchNextDoorInteraction(objectId, queue);
                 }, 8000);
-                socket.emit('object:interact', { objectId, requestId: request.requestId });
+                socket.emit('object:interact', {
+                    objectId,
+                    worldId: queue.worldId ?? currentWorldInfo?.id ?? null,
+                    requestId: request.requestId,
+                });
             }
 
             function requestDoorInteraction(object) {
                 if (!object || !socket.connected) return;
                 let queue = pendingDoorInteractions.get(object.id);
                 if (!queue) {
-                    queue = { authoritativeOpen: Boolean(object.doorOpen), inFlight: false, requests: [] };
+                    queue = {
+                        worldId: currentWorldInfo?.id || null,
+                        authoritativeOpen: Boolean(object.doorOpen),
+                        inFlight: false,
+                        requests: [],
+                    };
                     pendingDoorInteractions.set(object.id, queue);
                 }
                 const request = {
@@ -10766,12 +11949,14 @@ uniform float uShadowMaxDist;
                 }
                 pendingObjectPlacements.set(requestId, {
                     objectId: optimisticObjectId,
+                    worldId: currentWorldInfo?.id || null,
                     payload: {
                         x: placement.cell.x,
                         y: placement.cell.y,
                         z: placement.cell.z,
                         type,
                         rotation: placementRotation,
+                        worldId: currentWorldInfo?.id || null,
                     },
                     waitingForRemovals,
                     sent: false,
@@ -10949,39 +12134,129 @@ uniform float uShadowMaxDist;
 
             window.respawnPlayer = handlePlayerDeath;
 
-            function renderFrameWithStats(frameStartedAt) {
-                for (const [name, pass] of PASS_NAMES) {
-                    if (!pass.enabled) {
-                        const entry = passStats[name];
-                        entry.calls = 0;
-                        entry.triangles = 0;
-                        entry.ms = 0;
-                        entry.enabled = false;
-                    }
+            const glCtx = renderer.getContext();
+            const gpuTimerExt = (renderer.capabilities?.isWebGL2 && glCtx?.getExtension)
+                ? glCtx.getExtension('EXT_disjoint_timer_query_webgl2')
+                : null;
+            const pendingGpuQueries = [];
+            const GPU_PROFILE_SLOTS = [
+                'fullFrame',
+                'opaque',
+                'contourNormal',
+                'contourEdge',
+                'cloudRaymarch',
+                'cloudGodRays',
+                'cloudComposite',
+                'transparent',
+                'removeOutline',
+                'bloom',
+                'smaa',
+                'foreground',
+                'output',
+                'textOverlay',
+            ];
+            const gpuPassTimings = Object.create(null);
+            let gpuProfileCursor = 0;
+            let activeFrameProfileTarget = 'fullFrame';
+            let gpuQueryInFlight = false;
+            let prevAnimateStartedAt = 0;
+
+            function recordPassGpuSample(tag, gpuMs) {
+                if (tag === 'fullFrame') {
+                    recordGpuSampleMs(gpuMs);
                 }
-                renderer.info.reset();
-                passStats.celestialShadows.calls = 0;
-                passStats.celestialShadows.triangles = 0;
-                passStats.celestialShadows.ms = 0;
-                passStats.artificialShadows.calls = 0;
-                passStats.artificialShadows.triangles = 0;
-                passStats.artificialShadows.ms = 0;
-                composer.render();
-                passStats.mainOpaque.calls = Math.max(0, (passStats.opaque?.calls ?? 0) - passStats.celestialShadows.calls - passStats.artificialShadows.calls);
-                passStats.mainOpaque.triangles = Math.max(0, (passStats.opaque?.triangles ?? 0) - passStats.celestialShadows.triangles - passStats.artificialShadows.triangles);
-                passStats.mainOpaque.ms = Math.max(0, Math.round(((passStats.opaque?.ms ?? 0) - passStats.celestialShadows.ms - passStats.artificialShadows.ms) * 100) / 100);
-                passStats.mainOpaque.enabled = Boolean(passStats.opaque?.enabled);
-                const previousAutoClear = renderer.autoClear;
-                renderer.autoClear = false;
-                renderer.clearDepth();
-                const textCallsBefore = renderer.info.render.calls;
-                const textTrisBefore = renderer.info.render.triangles;
-                const textStartedAt = performance.now();
-                renderer.render(textOverlayScene, camera);
-                passStats.textOverlay.calls = renderer.info.render.calls - textCallsBefore;
-                passStats.textOverlay.triangles = renderer.info.render.triangles - textTrisBefore;
-                passStats.textOverlay.ms = Math.round((performance.now() - textStartedAt) * 100) / 100;
-                renderer.autoClear = previousAutoClear;
+                const entry = gpuPassTimings[tag] || (gpuPassTimings[tag] = { recent: [], avg: 0, p95: 0, samples: 0 });
+                entry.recent.push(gpuMs);
+                if (entry.recent.length > 30) entry.recent.shift();
+                entry.samples++;
+                let sum = 0;
+                for (let i = 0; i < entry.recent.length; i++) sum += entry.recent[i];
+                entry.avg = Math.round((sum / entry.recent.length) * 100) / 100;
+                const sorted = entry.recent.slice().sort((a, b) => a - b);
+                entry.p95 = Math.round(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] * 100) / 100;
+            }
+
+            function runWithGpuProfileTag(tag, fn) {
+                if (!gpuTimerExt || !glCtx || gpuQueryInFlight || activeFrameProfileTarget !== tag || pendingGpuQueries.length >= 6) {
+                    return fn();
+                }
+                const query = glCtx.createQuery();
+                if (!query) return fn();
+                gpuQueryInFlight = true;
+                glCtx.beginQuery(gpuTimerExt.TIME_ELAPSED_EXT, query);
+                try {
+                    return fn();
+                } finally {
+                    glCtx.endQuery(gpuTimerExt.TIME_ELAPSED_EXT);
+                    pendingGpuQueries.push({ query, tag });
+                    gpuQueryInFlight = false;
+                }
+            }
+
+            function pollCompletedGpuQueries() {
+                if (!gpuTimerExt || !glCtx || pendingGpuQueries.length === 0) return;
+                const disjoint = glCtx.getParameter(gpuTimerExt.GPU_DISJOINT_EXT);
+                while (pendingGpuQueries.length > 0) {
+                    const item = pendingGpuQueries[0];
+                    const available = glCtx.getQueryParameter(item.query, glCtx.QUERY_RESULT_AVAILABLE);
+                    if (!available && !disjoint) break;
+                    pendingGpuQueries.shift();
+                    if (!disjoint && available) {
+                        const elapsedNs = glCtx.getQueryParameter(item.query, glCtx.QUERY_RESULT);
+                        if (Number.isFinite(elapsedNs) && elapsedNs >= 0) {
+                            recordPassGpuSample(item.tag, elapsedNs / 1e6);
+                        }
+                    } else if (disjoint) {
+                        streamingRuntimeStats.gpuDisjointDrops++;
+                    }
+                    glCtx.deleteQuery(item.query);
+                }
+            }
+
+            function renderFrameWithStats(frameStartedAt, rafIntervalMs = 0) {
+                const renderSubmitStartedAt = performance.now();
+                const cpuSimMs = Math.max(0, renderSubmitStartedAt - frameStartedAt);
+                pollCompletedGpuQueries();
+                activeFrameProfileTarget = RENDER_DEBUG.profileGpuPasses
+                    ? GPU_PROFILE_SLOTS[gpuProfileCursor++ % GPU_PROFILE_SLOTS.length]
+                    : 'fullFrame';
+
+                runWithGpuProfileTag('fullFrame', () => {
+                    for (const [name, pass] of PASS_NAMES) {
+                        if (!pass.enabled) {
+                            const entry = passStats[name];
+                            entry.calls = 0;
+                            entry.triangles = 0;
+                            entry.ms = 0;
+                            entry.enabled = false;
+                        }
+                    }
+                    renderer.info.reset();
+                    passStats.celestialShadows.calls = 0;
+                    passStats.celestialShadows.triangles = 0;
+                    passStats.celestialShadows.ms = 0;
+                    passStats.artificialShadows.calls = 0;
+                    passStats.artificialShadows.triangles = 0;
+                    passStats.artificialShadows.ms = 0;
+                    composer.render();
+                    passStats.mainOpaque.calls = Math.max(0, (passStats.opaque?.calls ?? 0) - passStats.celestialShadows.calls - passStats.artificialShadows.calls);
+                    passStats.mainOpaque.triangles = Math.max(0, (passStats.opaque?.triangles ?? 0) - passStats.celestialShadows.triangles - passStats.artificialShadows.triangles);
+                    passStats.mainOpaque.ms = Math.max(0, Math.round(((passStats.opaque?.ms ?? 0) - passStats.celestialShadows.ms - passStats.artificialShadows.ms) * 100) / 100);
+                    passStats.mainOpaque.enabled = Boolean(passStats.opaque?.enabled);
+                    const previousAutoClear = renderer.autoClear;
+                    renderer.autoClear = false;
+                    renderer.clearDepth();
+                    const textCallsBefore = renderer.info.render.calls;
+                    const textTrisBefore = renderer.info.render.triangles;
+                    const textStartedAt = performance.now();
+                    runWithGpuProfileTag('textOverlay', () => {
+                        renderer.render(textOverlayScene, camera);
+                    });
+                    passStats.textOverlay.calls = renderer.info.render.calls - textCallsBefore;
+                    passStats.textOverlay.triangles = renderer.info.render.triangles - textTrisBefore;
+                    passStats.textOverlay.ms = Math.round((performance.now() - textStartedAt) * 100) / 100;
+                    renderer.autoClear = previousAutoClear;
+                });
                 streamingRuntimeStats.lastRenderCalls = renderer.info.render.calls;
                 streamingRuntimeStats.lastRenderTriangles = renderer.info.render.triangles;
                 camera.updateMatrixWorld();
@@ -11004,7 +12279,13 @@ uniform float uShadowMaxDist;
                 instStats.instanceBufferUpdates = batchStats.instanceBufferUpdates;
                 instStats.batchMaintenanceMs = batchStats.batchMaintenanceMs;
                 instStats.estimatedInstanceBufferBytes = batchStats.estimatedInstanceBufferBytes;
-                recordFrameTimingStats(Math.max(0, performance.now() - frameStartedAt));
+                const finishedAt = performance.now();
+                recordFrameTimingStats({
+                    rafMs: rafIntervalMs,
+                    cpuFrameMs: Math.max(0, finishedAt - frameStartedAt),
+                    cpuSimMs,
+                    cpuRenderSubmitMs: Math.max(0, finishedAt - renderSubmitStartedAt),
+                });
             }
 
             const hudCoordsEl = document.getElementById('hud-coords');
@@ -11013,6 +12294,8 @@ uniform float uShadowMaxDist;
             function animate() {
                 requestAnimationFrame(animate);
                 const frameStartedAt = performance.now();
+                const rafIntervalMs = prevAnimateStartedAt > 0 ? Math.max(0, frameStartedAt - prevAnimateStartedAt) : 0;
+                prevAnimateStartedAt = frameStartedAt;
                 const cpuFrame = streamingRuntimeStats.cpu.frame;
                 cpuFrame.physicsMs = 0;
                 cpuFrame.physicsBroadphaseMs = 0;
@@ -11076,7 +12359,7 @@ uniform float uShadowMaxDist;
                     updateStreamingDebugVisuals();
                     updateDebugLightMarkers();
                     if (directionDebugEnabled) directionDebugGroup.position.set(localPos.x, localPos.y, localPos.z);
-                    renderFrameWithStats(frameStartedAt);
+                    renderFrameWithStats(frameStartedAt, rafIntervalMs);
                     return;
                 }
 
@@ -11228,9 +12511,10 @@ uniform float uShadowMaxDist;
                     const remoteFading = remoteVisible && remoteFade < 0.999;
                     if (remote.mesh.userData.isFadingOut !== remoteFading) {
                         remote.mesh.userData.isFadingOut = remoteFading;
-                        const activeRemoteMats = [remote.material, cartoonMaterialPairs.get(remote.material)].filter(Boolean);
+                        const pair = cartoonMaterialPairs.get(remote.material);
+                        const activeRemoteMats = pair ? [pair.toon, pair.smooth] : [remote.material];
                         for (const mat of activeRemoteMats) {
-                            mat.transparent = remoteFading;
+                            if (mat) mat.transparent = remoteFading;
                         }
                     }
 
@@ -11267,7 +12551,7 @@ uniform float uShadowMaxDist;
 
                 syncCameraAndAtmosphereRenderState(dt);
 
-                renderFrameWithStats(frameStartedAt);
+                renderFrameWithStats(frameStartedAt, rafIntervalMs);
             }
 
             animate();

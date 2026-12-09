@@ -107,13 +107,31 @@ export class WorldStreamingManager {
         this.knownObjects.clear();
     }
 
-    reconnect() {
+    reconnect({ reconcileLoaded = true } = {}) {
         this.pending.clear();
         for (const region of this.regions.values()) {
             if (region.status === 'loading') region.status = 'idle';
+            else if (reconcileLoaded && region.status === 'loaded') region.needsReconcile = true;
             region.requestId = null;
         }
         this.lastEvaluationAt = -Infinity;
+    }
+
+    markRegionsForResync(bounds) {
+        if (!this.worldId || !bounds) return [];
+        const marked = [];
+        for (const region of this.regions.values()) {
+            if (region.epoch !== this.epoch || !this._overlaps(bounds, region.bounds)) continue;
+            if (region.status === 'loaded') {
+                region.needsReconcile = true;
+                marked.push(region.key);
+            } else if (region.status === 'idle') {
+                region.retryAt = 0;
+                marked.push(region.key);
+            }
+        }
+        if (marked.length > 0) this.lastEvaluationAt = -Infinity;
+        return marked;
     }
 
     _sliceForY(y) {
@@ -301,13 +319,16 @@ export class WorldStreamingManager {
         desired.sort((a, b) => this._score(a, focus, velocity) - this._score(b, focus, velocity));
         for (const region of desired) {
             if (this.pending.size >= this.maxConcurrentRequests) break;
-            if (region.status !== 'idle' || region.retryAt > now) continue;
+            const wantsInitial = region.status === 'idle' && region.retryAt <= now;
+            const wantsReconcile = region.status === 'loaded' && Boolean(region.needsReconcile) && !region.requestId && region.retryAt <= now;
+            if (!wantsInitial && !wantsReconcile) continue;
             const requestId = `stream-${this.epoch}-${this.nextRequestId++}`;
-            region.status = 'loading';
+            if (wantsInitial) region.status = 'loading';
             region.requestId = requestId;
             this.pending.set(requestId, {
                 requestId, worldId: this.worldId, epoch: this.epoch,
                 regionKey: region.key, createdAt: now, mutatedIds: new Set(),
+                isReconcile: wantsReconcile,
             });
             this.metrics.totalRequests++;
             const request = { requestId, worldId: this.worldId, ...region.bounds };
@@ -334,14 +355,19 @@ export class WorldStreamingManager {
         this.metrics.totalLoadMs += loadMs;
 
         region.status = 'loaded';
+        region.needsReconcile = false;
         region.requestId = null;
         region.retryAt = 0;
         region.attempts = 0;
 
         const objectsToAdd = [];
+        const objectsToRemove = [];
         const objectIds = [];
+        const snapshotIds = new Set();
         for (const object of payload.objects || []) {
-            if (!object?.id || request.mutatedIds.has(object.id)) continue;
+            if (!object?.id) continue;
+            snapshotIds.add(object.id);
+            if (request.mutatedIds.has(object.id)) continue;
             objectIds.push(object.id);
             this._addMembership(object.id, region.key);
             if (!this.knownObjects.has(object.id)) {
@@ -349,7 +375,28 @@ export class WorldStreamingManager {
                 objectsToAdd.push(object);
             }
         }
-        return { regionKey: region.key, objectsToAdd, objectIds, requestId: request.requestId, receivedAt: now, loadMs };
+        if (request.isReconcile) {
+            for (const existingId of [...region.objectIds]) {
+                if (snapshotIds.has(existingId) || request.mutatedIds.has(existingId)) continue;
+                region.objectIds.delete(existingId);
+                const regionsForObj = this.objectRegions.get(existingId);
+                regionsForObj?.delete(region.key);
+                if (!regionsForObj || regionsForObj.size === 0) {
+                    this.objectRegions.delete(existingId);
+                    if (this.knownObjects.delete(existingId)) objectsToRemove.push(existingId);
+                }
+            }
+        }
+        return {
+            regionKey: region.key,
+            objectsToAdd,
+            objectsToRemove,
+            objectIds,
+            requestId: request.requestId,
+            receivedAt: now,
+            loadMs,
+            isReconcile: Boolean(request.isReconcile),
+        };
     }
 
     acceptError(payload, now = performance.now()) {
@@ -359,7 +406,7 @@ export class WorldStreamingManager {
         this.metrics.totalErrors++;
         const region = this.regions.get(request.regionKey);
         if (region?.requestId === request.requestId) {
-            region.status = 'idle';
+            if (!request.isReconcile) region.status = 'idle';
             region.requestId = null;
             region.attempts++;
             region.retryAt = now + Math.min(8000, this.retryDelayMs * (2 ** Math.min(region.attempts - 1, 4)));

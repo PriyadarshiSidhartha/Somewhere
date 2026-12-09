@@ -4,7 +4,9 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node test/test-simulation.js && node test/test-network-protocol.js && node test/test-block-catalog.js && node test/test-profile-friends.js && node test/test-transitions.js && node test/test-spatial-chunk-cache.js && node test/test-spatial-world-state.js && node test/test-client-streaming-fog.js && node test/test-shadows.js && node test/test-camera-avoidance.js && node test/test-grid-raycast.js && node test/test-spatial-index.js && node test/test-collider-cache.js && node test/test-static-instancing.js && node test/test-physics.js",
+    "test": "node test/test-simulation.js && node test/test-network-protocol.js && node test/test-block-catalog.js && node test/test-profile-friends.js && node test/test-transitions.js && node test/test-spatial-chunk-cache.js && node test/test-spatial-world-state.js && node test/test-client-streaming-fog.js && node test/test-shadows.js && node test/test-camera-avoidance.js && node test/test-grid-raycast.js && node test/test-spatial-index.js && node test/test-collider-cache.js && node test/test-static-instancing.js && node test/test-resource-sharing.js && node test/test-asset-pipeline.js && node test/test-phase5-rendering.js && node test/test-phase52-world-integrity.js && node test/test-physics.js",
+    "assets:optimize": "node scripts/optimize-assets.mjs",
+    "assets:report": "node scripts/optimize-assets.mjs --report",
     "migrate:legacy-blocks": "node src/migrateLegacyBlocks.js",
     "reset:legacy-blocks": "node src/resetLegacyBlocks.js",
     "reset:world-objects": "node src/resetWorldObjects.js",
@@ -16,6 +18,7 @@
   "type": "commonjs",
   "dependencies": {
     "@prisma/client": "^6.19.3",
+    "compression": "^1.8.2",
     "connect-mongo": "^6.0.0",
     "dotenv": "^18.0.8",
     "express": "^5.3.0",
@@ -24,5 +27,12 @@
     "passport-google-oauth20": "^2.0.0",
     "prisma": "^6.19.3",
     "socket.io": "^4.8.4"
+  },
+  "devDependencies": {
+    "@babylonjs/ktx2encoder": "^9.39.0",
+    "@gltf-transform/core": "^4.5.1",
+    "@gltf-transform/extensions": "^4.5.1",
+    "@gltf-transform/functions": "^4.5.1",
+    "sharp": "^0.35.6"
   }
 }

@@ -108,3 +108,124 @@ export function computeCascadeViewRanges(fovDeg, aspect, cameraNear, settings = 
         })),
     };
 }
+
+/**
+ * Decides per-cascade shadow map re-render flags while preserving exact coverage:
+ * - Stationary scene & camera reuses valid cached shadow maps (all false).
+ * - World edits, door animations, streaming changes, config changes, or fast
+ *   camera swings force immediate updates on all cascades.
+ * - Gentle player walking/camera motion always updates cascade 0 immediately
+ *   and allows staggered refresh on far cascades [1, 2].
+ */
+export function evaluateCascadeShadowUpdates({
+    enabled = true,
+    forceAll = false,
+    worldGeometryDirty = false,
+    localPlayerMoved = false,
+    sunOrConfigDirty = false,
+    matricesDirty = [true, true, true],
+    cascadeFramesSinceUpdate = [0, 0, 0],
+    cascadeUpdateIntervals = [1, 2, 3],
+    cameraMoveDist = 0,
+    cameraAngleDeltaRad = 0,
+    maxCameraStep = 0.45,
+    maxAngleRad = 0.045,
+} = {}) {
+    if (!enabled) return [false, false, false];
+    if (forceAll || worldGeometryDirty || sunOrConfigDirty) {
+        return [true, true, true];
+    }
+    const rapidCameraMotion = cameraMoveDist > maxCameraStep || cameraAngleDeltaRad > maxAngleRad;
+    if (rapidCameraMotion) {
+        return [true, true, true];
+    }
+    const out = [false, false, false];
+    for (let i = 0; i < 3; i++) {
+        const dirty = Boolean(matricesDirty[i]) || (i === 0 && localPlayerMoved);
+        if (!dirty) {
+            out[i] = false;
+            continue;
+        }
+        const interval = Math.max(1, Number(cascadeUpdateIntervals[i]) || 1);
+        const age = Number(cascadeFramesSinceUpdate[i]) || 0;
+        out[i] = i === 0 || (age + 1) >= interval;
+    }
+    return out;
+}
+
+/**
+ * Allocates a reusable typed snapshot buffer that stores a cascade light's
+ * world transform, shadow camera frustum/matrices, and shadow matrix so a
+ * cached shadow depth map is always sampled with the exact projection that
+ * generated it.
+ */
+export function createCascadeShadowSnapshot() {
+    return {
+        valid: false,
+        lightPos: new Float64Array(3),
+        targetPos: new Float64Array(3),
+        camPos: new Float64Array(3),
+        camQuat: new Float64Array(4),
+        frustum: new Float64Array(6),
+        projMatrix: new Float32Array(16),
+        matrixWorld: new Float32Array(16),
+        matrixWorldInverse: new Float32Array(16),
+        shadowMatrix: new Float32Array(16),
+    };
+}
+
+export function captureCascadeShadowState(light, snapshot) {
+    if (!light || !light.shadow?.camera || !snapshot) return snapshot;
+    const sc = light.shadow.camera;
+    snapshot.lightPos[0] = light.position.x;
+    snapshot.lightPos[1] = light.position.y;
+    snapshot.lightPos[2] = light.position.z;
+    if (light.target?.position) {
+        snapshot.targetPos[0] = light.target.position.x;
+        snapshot.targetPos[1] = light.target.position.y;
+        snapshot.targetPos[2] = light.target.position.z;
+    }
+    snapshot.camPos[0] = sc.position.x;
+    snapshot.camPos[1] = sc.position.y;
+    snapshot.camPos[2] = sc.position.z;
+    snapshot.camQuat[0] = sc.quaternion.x;
+    snapshot.camQuat[1] = sc.quaternion.y;
+    snapshot.camQuat[2] = sc.quaternion.z;
+    snapshot.camQuat[3] = sc.quaternion.w;
+    snapshot.frustum[0] = sc.left ?? 0;
+    snapshot.frustum[1] = sc.right ?? 0;
+    snapshot.frustum[2] = sc.top ?? 0;
+    snapshot.frustum[3] = sc.bottom ?? 0;
+    snapshot.frustum[4] = sc.near ?? 0.5;
+    snapshot.frustum[5] = sc.far ?? 160;
+    if (sc.projectionMatrix?.elements) snapshot.projMatrix.set(sc.projectionMatrix.elements);
+    if (sc.matrixWorld?.elements) snapshot.matrixWorld.set(sc.matrixWorld.elements);
+    if (sc.matrixWorldInverse?.elements) snapshot.matrixWorldInverse.set(sc.matrixWorldInverse.elements);
+    if (light.shadow.matrix?.elements) snapshot.shadowMatrix.set(light.shadow.matrix.elements);
+    snapshot.valid = true;
+    return snapshot;
+}
+
+export function restoreCascadeShadowState(light, snapshot) {
+    if (!light || !light.shadow?.camera || !snapshot?.valid) return false;
+    const sc = light.shadow.camera;
+    light.position.set(snapshot.lightPos[0], snapshot.lightPos[1], snapshot.lightPos[2]);
+    if (light.target?.position) {
+        light.target.position.set(snapshot.targetPos[0], snapshot.targetPos[1], snapshot.targetPos[2]);
+        light.target.updateMatrixWorld?.();
+    }
+    light.updateMatrixWorld?.();
+    sc.position.set(snapshot.camPos[0], snapshot.camPos[1], snapshot.camPos[2]);
+    sc.quaternion.set(snapshot.camQuat[0], snapshot.camQuat[1], snapshot.camQuat[2], snapshot.camQuat[3]);
+    sc.left = snapshot.frustum[0];
+    sc.right = snapshot.frustum[1];
+    sc.top = snapshot.frustum[2];
+    sc.bottom = snapshot.frustum[3];
+    sc.near = snapshot.frustum[4];
+    sc.far = snapshot.frustum[5];
+    sc.projectionMatrix?.fromArray?.(snapshot.projMatrix);
+    sc.matrixWorld?.fromArray?.(snapshot.matrixWorld);
+    sc.matrixWorldInverse?.fromArray?.(snapshot.matrixWorldInverse);
+    light.shadow.matrix?.fromArray?.(snapshot.shadowMatrix);
+    return true;
+}

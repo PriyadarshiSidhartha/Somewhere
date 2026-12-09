@@ -112,6 +112,56 @@ export function bakeCloudNoiseVolume(gl) {
   return data;
 }
 
+export function bakeCloudWeatherTextureData(size = 512) {
+  const data = new Uint8Array(size * size * 4);
+  const hashInt = (ix, iy, period, seed) => {
+    const x = ((ix % period) + period) % period;
+    const y = ((iy % period) + period) % period;
+    let n = Math.imul(x + seed * 37, 374761393) + Math.imul(y + seed * 17, 668265263);
+    n = Math.imul(n ^ (n >>> 13), 1274126177);
+    return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+  };
+  const tileNoise = (u, v, period, seed) => {
+    const px = u * period;
+    const py = v * period;
+    const ix = Math.floor(px);
+    const iy = Math.floor(py);
+    let fx = px - ix;
+    let fy = py - iy;
+    fx = fx * fx * (3 - 2 * fx);
+    fy = fy * fy * (3 - 2 * fy);
+    const a = hashInt(ix, iy, period, seed);
+    const b = hashInt(ix + 1, iy, period, seed);
+    const c = hashInt(ix, iy + 1, period, seed);
+    const d = hashInt(ix + 1, iy + 1, period, seed);
+    const x0 = a + (b - a) * fx;
+    const x1 = c + (d - c) * fx;
+    return x0 + (x1 - x0) * fy;
+  };
+  const tileFbm = (u, v, basePeriod, seed) => (
+    0.54 * tileNoise(u, v, basePeriod, seed)
+    + 0.28 * tileNoise(u, v, basePeriod * 2, seed + 11)
+    + 0.12 * tileNoise(u, v, basePeriod * 4, seed + 23)
+    + 0.06 * tileNoise(u, v, basePeriod * 8, seed + 37)
+  );
+  for (let y = 0; y < size; y++) {
+    const v = (y + 0.5) / size;
+    for (let x = 0; x < size; x++) {
+      const u = (x + 0.5) / size;
+      const n0 = tileNoise(u, v, 32, 3);
+      const fbmA = tileFbm(u, v, 32, 7);
+      const n1 = tileNoise(u, v, 32, 19);
+      const reg = 0.68 * tileFbm(u, v, 16, 29) + 0.32 * tileFbm(u, v, 32, 41);
+      const idx = (y * size + x) * 4;
+      data[idx] = Math.round(n0 * 255);
+      data[idx + 1] = Math.round(fbmA * 255);
+      data[idx + 2] = Math.round(n1 * 255);
+      data[idx + 3] = Math.round(reg * 255);
+    }
+  }
+  return { data, size };
+}
+
 // FX Lab's Perlin-Worley cloud field, multi-scale erosion, Beer shadows,
 // Henyey-Greenstein silver lining, and energy-conserving multi-scatter march.
 // The two altitude decks let the same cloud field surround the player's island.
@@ -120,6 +170,7 @@ precision highp sampler3D;
 
 in vec2 vUv;
 uniform sampler2D tDepth;
+uniform sampler2D tWeatherTex;
 uniform sampler3D tCloudTex3D;
 uniform mat4 uInverseViewProjection;
 uniform mat4 uViewProjection;
@@ -131,6 +182,7 @@ uniform vec2 uLayerBase;
 uniform vec2 uLayerHeight;
 uniform float uCoverage;
 uniform float uCloudThickness;
+uniform float uCloudStepScale;
 uniform float uTime;
 out vec4 cloudOutput;
 
@@ -142,36 +194,48 @@ float cloudHeightFrac(vec3 p, float base, float height) {
   return (p.y + curv - base) / height;
 }
 
-float sampleCloudCoverage(vec2 xz, int quality) {
-  if (uCoverage <= 0.001) return 0.0;
+float sampleCloudRegionScale(vec2 drift) {
+  // World-anchored broad weather mask sampled from seamless LUT (R=noise, G=fbm, B=noise2, A=region).
+  vec2 regionUv = drift * (0.0016 / 16.0) + vec2(0.10, 0.30);
+  float regionNoise = texture(tWeatherTex, regionUv).a;
+  float cloudRegion = smoothstep(0.34, 0.72, regionNoise);
+  return mix(0.90, 1.06, cloudRegion);
+}
+
+float sampleLocalCoverage(vec2 drift, int quality, float coverageBias) {
   float lodScale = exp2(-float(quality));
-  vec2 drift = xz + vec2(uTime * 0.34, uTime * 0.08);
-  // Lower frequency makes each coverage island a larger connected formation.
   vec2 wPos = vec2(drift.x * 0.0171, drift.y * 0.0223) * lodScale;
-  float warp = quality < 2 ? fbm2(wPos * 1.4 + vec2(4.2, -1.7)) - 0.5 : 0.0;
+  float warp = 0.0;
+  if (quality < 2) {
+    vec2 warpUv = wPos * (1.4 / 32.0) + vec2(0.131, -0.053);
+    warp = texture(tWeatherTex, warpUv).g - 0.5;
+  }
+  vec2 baseUv = (wPos + vec2(warp * 0.90, -warp * 0.58)) * (1.0 / 32.0) + vec2(0.10, 0.30);
   float wBase = quality >= 3
-    ? noise2(wPos + vec2(2.4, 4.2))
-    : fbm2(wPos + vec2(warp * 0.90, -warp * 0.58) + vec2(2.4, 4.2));
+    ? texture(tWeatherTex, baseUv).r
+    : texture(tWeatherTex, baseUv).g;
   float weather = wBase;
   if (quality < 2) {
-    float wFine = noise2(wPos * 2.4 - vec2(1.4, 2.3));
+    float wFine = texture(tWeatherTex, (wPos * 2.4 - vec2(1.4, 2.3)) * (1.0 / 32.0)).r;
     weather = mix(wBase, wFine, 0.14);
   }
   weather = weather * 1.06 - 0.03;
-
-  // Broad weather systems create clear-sky regions between cloud fields.
-  // Keep this scale world-anchored across LOD bands so distant clouds share
-  // the same large weather pattern instead of repeating at each quality step.
-  vec2 regionPos = drift * 0.0016;
-  float regionNoise = fbm2(regionPos + vec2(18.3, -7.1)) * 0.68
-    + fbm2(regionPos * 2.35 + vec2(-31.7, 12.4)) * 0.32;
-  float cloudRegion = smoothstep(0.34, 0.72, regionNoise);
-  float localCoverage = clamp(weather + (uCoverage - 0.52) * 0.50, 0.0, 1.0);
-  return clamp(localCoverage * mix(0.90, 1.06, cloudRegion), 0.0, 1.0);
+  return clamp(weather + coverageBias, 0.0, 1.0);
 }
 
-float sampleCloudDensity(vec3 p, float coverage, float base, float height, int quality) {
-  float h = cloudHeightFrac(p, base, height);
+vec2 computeCloudWarpOffset(vec2 xz, vec2 windXZ) {
+  vec2 warpDomain = xz + windXZ;
+  vec2 uvA = (warpDomain * 0.008 + vec2(11.7, 3.2)) * (1.0 / 32.0);
+  vec2 uvB = (warpDomain.yx * 0.009 + vec2(-4.6, 17.1)) * (1.0 / 32.0);
+  vec2 broadWarp = vec2(
+    texture(tWeatherTex, uvA).r,
+    texture(tWeatherTex, uvB).b
+  ) - 0.5;
+  return broadWarp * 14.0;
+}
+
+float sampleCloudDensityWithOffset(vec3 p, float coverage, float base, float height, int quality,
+                                   vec3 windOff, vec2 cloudOffset, float h) {
   if (h <= 0.0 || h >= 1.0 || coverage < 0.42) return 0.0;
 
   float maxH = clamp((coverage - 0.37) * 1.78, 0.36, 1.0);
@@ -179,15 +243,6 @@ float sampleCloudDensity(vec3 p, float coverage, float base, float height, int q
   if (hProf < 0.002) return 0.0;
 
   float lodScale = exp2(-float(quality));
-  vec3 windOff = vec3(uTime * 0.028, 0.0, uTime * 0.007);
-  // The baked 3D volume tiles. Bend its sampling domain with broad, non-tiling
-  // world-space noise so the tile repeats do not read as the same cloud stamp.
-  vec2 warpDomain = p.xz + windOff.xz;
-  vec2 broadWarp = vec2(
-    noise2(warpDomain * 0.008 + vec2(11.7, 3.2)),
-    noise2(warpDomain.yx * 0.009 + vec2(-4.6, 17.1))
-  ) - 0.5;
-  vec2 cloudOffset = broadWarp * 14.0;
   vec3 basePos = (vec3((p.x + cloudOffset.x) * 0.0171, p.y * 0.0297,
     (p.z + cloudOffset.y) * 0.0206)
     + windOff + vec3(h * 0.14, 0.0, 0.0)) * lodScale;
@@ -216,7 +271,8 @@ float sampleCloudDensity(vec3 p, float coverage, float base, float height, int q
   return density * 3.75 * uCloudThickness;
 }
 
-float marchCloudLight(vec3 p, vec3 lightDirection, float coverage, float base, float height, int quality) {
+float marchCloudLight(vec3 p, vec3 lightDirection, float coverage, float base, float height,
+                      int quality, vec3 windOff, vec2 cloudOffset) {
   float opticalDepth = 0.0;
   const float distances[4] = float[4](0.24, 0.62, 1.32, 2.55);
   const float weights[4] = float[4](0.32, 0.46, 0.80, 1.25);
@@ -224,8 +280,11 @@ float marchCloudLight(vec3 p, vec3 lightDirection, float coverage, float base, f
   for (int i = 0; i < 4; i++) {
     if (i >= tapCount) break;
     vec3 lightPoint = p + lightDirection * distances[i];
-    if (cloudHeightFrac(lightPoint, base, height) > 1.0) break;
-    opticalDepth += sampleCloudDensity(lightPoint, coverage, base, height, quality) * weights[i];
+    float lh = cloudHeightFrac(lightPoint, base, height);
+    if (lh > 1.0) break;
+    opticalDepth += sampleCloudDensityWithOffset(
+      lightPoint, coverage, base, height, quality, windOff, cloudOffset, lh
+    ) * weights[i];
   }
   return opticalDepth;
 }
@@ -324,11 +383,12 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
   float start = interval.x;
   const float CLOUD_DRAW_DISTANCE = 1000.0;
   float end = min(interval.y, CLOUD_DRAW_DISTANCE);
-  float fullQualityStep = 100.0 / 48.0;
+  float fullQualityStep = (100.0 / 48.0) * max(uCloudStepScale, 0.75);
   float t = start;
   float rayJitter = screenSpaceRayJitter() - 0.5;
   float cosTheta = dot(direction, uSunDirection);
   float sunElevation = uSunDirection.y;
+  float sunVisibility = smoothstep(-0.03, 0.01, sunElevation);
   vec3 sunColor = evalSunColor(sunElevation);
   float moonCosTheta = dot(direction, uMoonDirection);
   float moonAlignment = max(moonCosTheta, 0.0);
@@ -338,8 +398,21 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
   float day = smoothstep(0.02, 0.50, sunElevation);
   float phaseForward = min(hgPhase(cosTheta, 0.74), 1.35);
   float phaseBackward = hgPhase(cosTheta, -0.24);
+  float p0 = mix(phaseBackward, phaseForward, 0.74) * 1.55;
+  float p1 = mix(0.26, min(hgPhase(cosTheta, 0.35), 0.90) * 1.15, 0.55);
   vec3 skyTopAmbient = mix(vec3(0.10, 0.14, 0.28), vec3(0.18, 0.32, 0.58), day) * twilightLight;
   vec3 skyBottomAmbient = mix(vec3(0.06, 0.05, 0.09), vec3(0.07, 0.10, 0.17), day) * twilightLight;
+  float moonP0 = 0.0;
+  float moonP1 = 0.0;
+  if (moonVisibility > 0.001) {
+    float moonPhaseForward = min(hgPhase(moonCosTheta, 0.74), 1.35);
+    float moonPhaseBackward = hgPhase(moonCosTheta, -0.24);
+    moonP0 = mix(moonPhaseBackward, moonPhaseForward, 0.74) * 1.55;
+    moonP1 = mix(0.26, min(hgPhase(moonCosTheta, 0.35), 0.90) * 1.15, 0.55);
+  }
+  vec3 windOff = vec3(uTime * 0.028, 0.0, uTime * 0.007);
+  vec2 driftShift = vec2(uTime * 0.34, uTime * 0.08);
+  float coverageBias = (uCoverage - 0.52) * 0.50;
 
   // Each distance band runs one detail level below its previous setting:
   // near clouds use half quality, stepping down to sixteenth quality at range.
@@ -390,56 +463,71 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
     vec3 p = origin + direction * sampleT;
     float h = cloudHeightFrac(p, base, height);
     if (h > 0.0 && h < 1.0) {
-      float coverage = sampleCloudCoverage(p.xz, quality);
-      float density = sampleCloudDensity(p, coverage, base, height, quality);
-      if (qualityBlend > 0.0) {
-        float nextCoverage = sampleCloudCoverage(p.xz, nextQuality);
-        float nextDensity = sampleCloudDensity(p, nextCoverage, base, height, nextQuality);
-        coverage = mix(coverage, nextCoverage, qualityBlend);
-        density = mix(density, nextDensity, qualityBlend);
-      }
-      float rangeFade = 1.0 - smoothstep(400.0, CLOUD_DRAW_DISTANCE, sampleT);
-      density *= rangeFade;
-      if (density > 0.0015) {
-          if (firstCloudDistance < 0.0 && transmittance > 0.98) {
-            firstCloudDistance = sampleT;
+      vec2 drift = p.xz + driftShift;
+      float localCovA = sampleLocalCoverage(drift, quality, coverageBias);
+      float localCovB = qualityBlend > 0.005
+        ? sampleLocalCoverage(drift, nextQuality, coverageBias)
+        : localCovA;
+      if (max(localCovA, localCovB) >= 0.3962) {
+        float regionScale = sampleCloudRegionScale(drift);
+        float coverage = clamp(localCovA * regionScale, 0.0, 1.0);
+        float nextCoverage = clamp(localCovB * regionScale, 0.0, 1.0);
+        if (coverage >= 0.42 || (qualityBlend > 0.005 && nextCoverage >= 0.42)) {
+          vec2 cloudOffset = computeCloudWarpOffset(p.xz, windOff.xz);
+          float density = coverage >= 0.42
+            ? sampleCloudDensityWithOffset(p, coverage, base, height, quality, windOff, cloudOffset, h)
+            : 0.0;
+          if (qualityBlend > 0.005) {
+            float nextDensity = nextCoverage >= 0.42
+              ? sampleCloudDensityWithOffset(p, nextCoverage, base, height, nextQuality, windOff, cloudOffset, h)
+              : 0.0;
+            coverage = mix(coverage, nextCoverage, qualityBlend);
+            density = mix(density, nextDensity, qualityBlend);
           }
-          float lightDepth = marchCloudLight(p, uSunDirection, coverage, base, height, quality);
-          float beer = exp(-lightDepth * 1.85);
-          float powder = 1.0 - exp(-lightDepth * 2.4);
-          float ms0 = beer * mix(1.0, powder * 1.55, 0.44);
-          float ms1 = exp(-lightDepth * 0.45) * 0.38;
-          float ms2 = exp(-lightDepth * 0.16) * 0.18;
-          float p0 = mix(phaseBackward, phaseForward, 0.74) * 1.55;
-          float p1 = mix(0.26, min(hgPhase(cosTheta, 0.35), 0.90) * 1.15, 0.55);
-          float sunVisibility = smoothstep(-0.03, 0.01, sunElevation);
-          vec3 direct = sunColor * sunVisibility * (ms0 * (0.30 + p0)
-            + ms1 * p1 * vec3(1.08, 0.88, 0.72)
-            + ms2 * 0.22 * vec3(1.16, 0.74, 0.54));
-          vec3 moonDirect = vec3(0.0);
-          if (moonVisibility > 0.001) {
-            float moonLightDepth = marchCloudLight(p, uMoonDirection, coverage, base, height, quality);
-            float moonBeer = exp(-moonLightDepth * 1.85);
-            float moonPowder = 1.0 - exp(-moonLightDepth * 2.4);
-            float moonMs0 = moonBeer * mix(1.0, moonPowder * 1.55, 0.44);
-            float moonMs1 = exp(-moonLightDepth * 0.45) * 0.38;
-            float moonMs2 = exp(-moonLightDepth * 0.16) * 0.18;
-            float moonPhaseForward = min(hgPhase(moonCosTheta, 0.74), 1.35);
-            float moonPhaseBackward = hgPhase(moonCosTheta, -0.24);
-            float moonP0 = mix(moonPhaseBackward, moonPhaseForward, 0.74) * 1.55;
-            float moonP1 = mix(0.26, min(hgPhase(moonCosTheta, 0.35), 0.90) * 1.15, 0.55);
-            moonDirect = vec3(0.34, 0.43, 0.68) * moonVisibility * moonCloudFalloff * 0.18
-              * (moonMs0 * (0.30 + moonP0)
-                + moonMs1 * moonP1 * vec3(0.82, 0.90, 1.08)
-                + moonMs2 * 0.22 * vec3(0.78, 0.88, 1.12));
+          float rangeFade = 1.0 - smoothstep(400.0, CLOUD_DRAW_DISTANCE, sampleT);
+          density *= rangeFade;
+          if (density > 0.0015) {
+            if (firstCloudDistance < 0.0 && transmittance > 0.98) {
+              firstCloudDistance = sampleT;
+            }
+            vec3 direct = vec3(0.0);
+            if (sunVisibility > 0.001) {
+              float lightDepth = marchCloudLight(
+                p, uSunDirection, coverage, base, height, quality, windOff, cloudOffset
+              );
+              float beer = exp(-lightDepth * 1.85);
+              float powder = 1.0 - exp(-lightDepth * 2.4);
+              float ms0 = beer * mix(1.0, powder * 1.55, 0.44);
+              float ms1 = exp(-lightDepth * 0.45) * 0.38;
+              float ms2 = exp(-lightDepth * 0.16) * 0.18;
+              direct = sunColor * sunVisibility * (ms0 * (0.30 + p0)
+                + ms1 * p1 * vec3(1.08, 0.88, 0.72)
+                + ms2 * 0.22 * vec3(1.16, 0.74, 0.54));
+            }
+            vec3 moonDirect = vec3(0.0);
+            if (moonVisibility > 0.001) {
+              float moonLightDepth = marchCloudLight(
+                p, uMoonDirection, coverage, base, height, quality, windOff, cloudOffset
+              );
+              float moonBeer = exp(-moonLightDepth * 1.85);
+              float moonPowder = 1.0 - exp(-moonLightDepth * 2.4);
+              float moonMs0 = moonBeer * mix(1.0, moonPowder * 1.55, 0.44);
+              float moonMs1 = exp(-moonLightDepth * 0.45) * 0.38;
+              float moonMs2 = exp(-moonLightDepth * 0.16) * 0.18;
+              moonDirect = vec3(0.34, 0.43, 0.68) * moonVisibility * moonCloudFalloff * 0.18
+                * (moonMs0 * (0.30 + moonP0)
+                  + moonMs1 * moonP1 * vec3(0.82, 0.90, 1.08)
+                  + moonMs2 * 0.22 * vec3(0.78, 0.88, 1.12));
+            }
+            float depthAo = mix(0.34, 1.0, smoothstep(0.0, 0.62, h));
+            vec3 ambient = mix(skyBottomAmbient * 1.10, skyTopAmbient * 1.10, h) * depthAo;
+            vec3 scatter = direct + moonDirect + ambient;
+            float stepTransmittance = exp(-density * stepLength * 1.48);
+            accumulatedLight += transmittance * scatter * (1.0 - stepTransmittance);
+            transmittance *= stepTransmittance;
+            if (transmittance < 0.015) break;
           }
-          float depthAo = mix(0.34, 1.0, smoothstep(0.0, 0.62, h));
-          vec3 ambient = mix(skyBottomAmbient * 1.10, skyTopAmbient * 1.10, h) * depthAo;
-          vec3 scatter = direct + moonDirect + ambient;
-          float stepTransmittance = exp(-density * stepLength * 1.48);
-          accumulatedLight += transmittance * scatter * (1.0 - stepTransmittance);
-          transmittance *= stepTransmittance;
-          if (transmittance < 0.015) break;
+        }
       }
     }
     t += stepLength;

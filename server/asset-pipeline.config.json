@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "sourceDir": "public/custom-objects",
+  "outputDir": "public/custom-objects-optimized",
+  "texturesDir": "textures",
+  "manifestFile": "asset-manifest.json",
+  "reportFile": "optimization-report.json",
+  "defaults": {
+    "maxDimension": 512,
+    "etc1sQuality": 200,
+    "etc1sCompressionLevel": 3,
+    "uastcQuality": 2,
+    "uastcZstandard": true,
+    "generateMipmaps": true
+  },
+  "categoryMaxDimensions": {
+    "platform": 1024,
+    "building": 1024,
+    "furniture": 512,
+    "lighting": 512,
+    "decor": 512,
+    "custom": 512
+  },
+  "overrides": {
+    "TableCarpet.glb": {
+      "maxDimension": 512,
+      "textureMaxDimensions": {
+        "Muted Forest Green Woven Textile": 1024
+      }
+    },
+    "Sofa.glb": {
+      "maxDimension": 512,
+      "textureMaxDimensions": {
+        "Grey Woven Linen Texture": 512,
+        "5911-normal": 512
+      }
+    },
+    "SofaSmall.glb": {
+      "maxDimension": 512,
+      "textureMaxDimensions": {
+        "Warm Beige Linen Weave Texture": 512,
+        "5911-normal": 512
+      }
+    },
+    "doormat.glb": {
+      "maxDimension": 512
+    },
+    "Lamp.glb": {
+      "maxDimension": 512
+    },
+    "HangingCylinderLight.glb": {
+      "maxDimension": 512
+    },
+    "ShortHangingCylinderLight.glb": {
+      "maxDimension": 512
+    },
+    "WoodRail.glb": {
+      "maxDimension": 512
+    },
+    "WoodRailCorner.glb": {
+      "maxDimension": 512
+    },
+    "WoodRailEnd.glb": {
+      "maxDimension": 512
+    },
+    "Table.glb": {
+      "maxDimension": 512
+    }
+  }
+}

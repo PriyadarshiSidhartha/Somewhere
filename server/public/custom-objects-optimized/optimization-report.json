@@ -1,0 +1,881 @@
+{
+  "generatedAt": "2026-12-09T18:17:12.014Z",
+  "summary": {
+    "assetCount": 25,
+    "uniqueKtx2Textures": 17,
+    "standaloneKtx2Textures": 1,
+    "sourceTotalMB": 101.86,
+    "optimizedGlbTotalMB": 0.31,
+    "optimizedKtx2TotalMB": 2.99,
+    "optimizedCombinedMB": 3.3,
+    "reductionFactor": 30.9,
+    "estimatedUniqueGpuBeforeMB": 181.66,
+    "estimatedUniqueGpuAfterMB": 12.67
+  },
+  "assets": [
+    {
+      "asset": "AnchorStone.glb",
+      "ids": [
+        "anchor-stone"
+      ],
+      "status": "cached",
+      "sourceBytes": 515200,
+      "optimizedGlbBytes": 3348,
+      "textureUris": [
+        "textures/d9831d2db96af0d5-bdf1e9d37db7.ktx2"
+      ],
+      "geometry": {
+        "vertices": 56,
+        "triangles": 28,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "DoorRed.glb",
+      "ids": [
+        "red-door"
+      ],
+      "status": "cached",
+      "sourceBytes": 5439268,
+      "optimizedGlbBytes": 22576,
+      "textureUris": [
+        "textures/feb05c4f9b52c467-362e7b1ed135.ktx2"
+      ],
+      "geometry": {
+        "vertices": 486,
+        "triangles": 484,
+        "primitives": 3,
+        "materials": 2,
+        "animations": 2
+      }
+    },
+    {
+      "asset": "doorBlue.glb",
+      "ids": [
+        "blue-door"
+      ],
+      "status": "cached",
+      "sourceBytes": 4851252,
+      "optimizedGlbBytes": 22576,
+      "textureUris": [
+        "textures/39641c7b2d3f2718-14847c3ea5e6.ktx2"
+      ],
+      "geometry": {
+        "vertices": 486,
+        "triangles": 484,
+        "primitives": 3,
+        "materials": 2,
+        "animations": 2
+      }
+    },
+    {
+      "asset": "doorGreen.glb",
+      "ids": [
+        "green-door"
+      ],
+      "status": "cached",
+      "sourceBytes": 3850224,
+      "optimizedGlbBytes": 22576,
+      "textureUris": [
+        "textures/7919090ba47f3667-5e8f25878e6a.ktx2"
+      ],
+      "geometry": {
+        "vertices": 486,
+        "triangles": 484,
+        "primitives": 3,
+        "materials": 2,
+        "animations": 2
+      }
+    },
+    {
+      "asset": "wall.glb",
+      "ids": [
+        "wall"
+      ],
+      "status": "cached",
+      "sourceBytes": 2643472,
+      "optimizedGlbBytes": 2256,
+      "textureUris": [
+        "textures/bc4b77d745a49893-026d575612f4.ktx2"
+      ],
+      "geometry": {
+        "vertices": 24,
+        "triangles": 12,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "wallCorner1.glb",
+      "ids": [
+        "wall-corner"
+      ],
+      "status": "cached",
+      "sourceBytes": 2644356,
+      "optimizedGlbBytes": 3136,
+      "textureUris": [
+        "textures/bc4b77d745a49893-026d575612f4.ktx2"
+      ],
+      "geometry": {
+        "vertices": 48,
+        "triangles": 28,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "wallConnection.glb",
+      "ids": [
+        "wall-connection"
+      ],
+      "status": "cached",
+      "sourceBytes": 2644964,
+      "optimizedGlbBytes": 3748,
+      "textureUris": [
+        "textures/bc4b77d745a49893-026d575612f4.ktx2"
+      ],
+      "geometry": {
+        "vertices": 66,
+        "triangles": 36,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "wall3X2.glb",
+      "ids": [
+        "short-wall"
+      ],
+      "status": "cached",
+      "sourceBytes": 2643472,
+      "optimizedGlbBytes": 2256,
+      "textureUris": [
+        "textures/bc4b77d745a49893-026d575612f4.ktx2"
+      ],
+      "geometry": {
+        "vertices": 24,
+        "triangles": 12,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "wallCorner3x2.glb",
+      "ids": [
+        "short-wall-corner"
+      ],
+      "status": "cached",
+      "sourceBytes": 2644356,
+      "optimizedGlbBytes": 3136,
+      "textureUris": [
+        "textures/bc4b77d745a49893-026d575612f4.ktx2"
+      ],
+      "geometry": {
+        "vertices": 48,
+        "triangles": 28,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "wallT3x2.glb",
+      "ids": [
+        "short-wall-t"
+      ],
+      "status": "cached",
+      "sourceBytes": 2644964,
+      "optimizedGlbBytes": 3748,
+      "textureUris": [
+        "textures/bc4b77d745a49893-026d575612f4.ktx2"
+      ],
+      "geometry": {
+        "vertices": 66,
+        "triangles": 36,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "WoodenPlank2.glb",
+      "ids": [
+        "wooden-platform"
+      ],
+      "status": "cached",
+      "sourceBytes": 2868184,
+      "optimizedGlbBytes": 3948,
+      "textureUris": [
+        "textures/99b494eb5d18b7de-bf6530421322.ktx2"
+      ],
+      "geometry": {
+        "vertices": 72,
+        "triangles": 44,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "doormat.glb",
+      "ids": [
+        "doormat"
+      ],
+      "status": "cached",
+      "sourceBytes": 4233760,
+      "optimizedGlbBytes": 2264,
+      "textureUris": [
+        "textures/cb0172c17ac94cd5-a49454d506ca.ktx2"
+      ],
+      "geometry": {
+        "vertices": 24,
+        "triangles": 12,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "WoodRail.glb",
+      "ids": [
+        "wood-railing"
+      ],
+      "status": "cached",
+      "sourceBytes": 2465200,
+      "optimizedGlbBytes": 8004,
+      "textureUris": [
+        "textures/c6055bc979cc2cae-4390086aa933.ktx2"
+      ],
+      "geometry": {
+        "vertices": 184,
+        "triangles": 104,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "WoodRailCorner.glb",
+      "ids": [
+        "wood-railing-corner"
+      ],
+      "status": "cached",
+      "sourceBytes": 2466204,
+      "optimizedGlbBytes": 9008,
+      "textureUris": [
+        "textures/c6055bc979cc2cae-4390086aa933.ktx2"
+      ],
+      "geometry": {
+        "vertices": 212,
+        "triangles": 120,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "WoodRailEnd.glb",
+      "ids": [
+        "wood-railing-end"
+      ],
+      "status": "cached",
+      "sourceBytes": 2467084,
+      "optimizedGlbBytes": 9888,
+      "textureUris": [
+        "textures/c6055bc979cc2cae-4390086aa933.ktx2"
+      ],
+      "geometry": {
+        "vertices": 238,
+        "triangles": 128,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "Sofa.glb",
+      "ids": [
+        "sofa"
+      ],
+      "status": "cached",
+      "sourceBytes": 4293940,
+      "optimizedGlbBytes": 21680,
+      "textureUris": [
+        "textures/a388be69e4cd5882-c8a530a56960.ktx2",
+        "textures/4763f2b87cd47117-f9fb82b35c2c.ktx2"
+      ],
+      "geometry": {
+        "vertices": 523,
+        "triangles": 556,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "SofaSmall.glb",
+      "ids": [
+        "sofa-small"
+      ],
+      "status": "cached",
+      "sourceBytes": 4208872,
+      "optimizedGlbBytes": 23348,
+      "textureUris": [
+        "textures/a388be69e4cd5882-c8a530a56960.ktx2",
+        "textures/dd16abaadb1f4608-d1866f7291c2.ktx2"
+      ],
+      "geometry": {
+        "vertices": 575,
+        "triangles": 556,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "Roof.glb",
+      "ids": [
+        "roof"
+      ],
+      "status": "cached",
+      "sourceBytes": 7827228,
+      "optimizedGlbBytes": 3344,
+      "textureUris": [
+        "textures/3cd71dedc2af9a13-fdbea3bc1231.ktx2",
+        "textures/6cb901513f66e377-eb76305ecf26.ktx2"
+      ],
+      "geometry": {
+        "vertices": 48,
+        "triangles": 32,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "HangingCylinderLight.glb",
+      "ids": [
+        "hanging-cylinder-light"
+      ],
+      "status": "cached",
+      "sourceBytes": 5683756,
+      "optimizedGlbBytes": 42088,
+      "textureUris": [
+        "textures/08a18a33bedcfdb3-c5a3e0cfe741.ktx2",
+        "textures/c1afeb6cfc29df36-62d82a3535b8.ktx2"
+      ],
+      "geometry": {
+        "vertices": 1040,
+        "triangles": 1020,
+        "primitives": 2,
+        "materials": 2,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "ShortHangingCylinderLight.glb",
+      "ids": [
+        "short-hanging-cylinder-light"
+      ],
+      "status": "cached",
+      "sourceBytes": 5683756,
+      "optimizedGlbBytes": 42088,
+      "textureUris": [
+        "textures/08a18a33bedcfdb3-c5a3e0cfe741.ktx2",
+        "textures/c1afeb6cfc29df36-62d82a3535b8.ktx2"
+      ],
+      "geometry": {
+        "vertices": 1040,
+        "triangles": 1020,
+        "primitives": 2,
+        "materials": 2,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "Lamp.glb",
+      "ids": [
+        "lamp"
+      ],
+      "status": "cached",
+      "sourceBytes": 5688920,
+      "optimizedGlbBytes": 47088,
+      "textureUris": [
+        "textures/08a18a33bedcfdb3-c5a3e0cfe741.ktx2",
+        "textures/c1afeb6cfc29df36-62d82a3535b8.ktx2"
+      ],
+      "geometry": {
+        "vertices": 1127,
+        "triangles": 1244,
+        "primitives": 3,
+        "materials": 3,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "RoofCorner.glb",
+      "ids": [
+        "roof-corner"
+      ],
+      "status": "cached",
+      "sourceBytes": 7828120,
+      "optimizedGlbBytes": 4236,
+      "textureUris": [
+        "textures/3cd71dedc2af9a13-fdbea3bc1231.ktx2",
+        "textures/6cb901513f66e377-eb76305ecf26.ktx2"
+      ],
+      "geometry": {
+        "vertices": 73,
+        "triangles": 46,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "RoofEdge.glb",
+      "ids": [
+        "roof-edge"
+      ],
+      "status": "cached",
+      "sourceBytes": 7827792,
+      "optimizedGlbBytes": 3904,
+      "textureUris": [
+        "textures/3cd71dedc2af9a13-fdbea3bc1231.ktx2",
+        "textures/6cb901513f66e377-eb76305ecf26.ktx2"
+      ],
+      "geometry": {
+        "vertices": 64,
+        "triangles": 40,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "Table.glb",
+      "ids": [
+        "table"
+      ],
+      "status": "cached",
+      "sourceBytes": 2464260,
+      "optimizedGlbBytes": 7064,
+      "textureUris": [
+        "textures/c6055bc979cc2cae-4390086aa933.ktx2"
+      ],
+      "geometry": {
+        "vertices": 156,
+        "triangles": 116,
+        "primitives": 1,
+        "materials": 1,
+        "animations": 0
+      }
+    },
+    {
+      "asset": "TableCarpet.glb",
+      "ids": [
+        "table-carpet"
+      ],
+      "status": "cached",
+      "sourceBytes": 10280764,
+      "optimizedGlbBytes": 9060,
+      "textureUris": [
+        "textures/c6055bc979cc2cae-4390086aa933.ktx2",
+        "textures/8d092e702f21865c-abb268e7ec54.ktx2",
+        "textures/7fa78e2f36ca4616-e228c92d48c8.ktx2"
+      ],
+      "geometry": {
+        "vertices": 180,
+        "triangles": 128,
+        "primitives": 2,
+        "materials": 2,
+        "animations": 0
+      }
+    }
+  ],
+  "textures": [
+    {
+      "uri": "textures/d9831d2db96af0d5-bdf1e9d37db7.ktx2",
+      "hash": "92541ac154",
+      "sourceImageHash": "d9831d2db96af0d5",
+      "sourceBytes": 511933,
+      "sourceWidth": 2000,
+      "sourceHeight": 2000,
+      "width": 1024,
+      "height": 1024,
+      "bytes": 180389,
+      "usage": "color",
+      "semantics": [
+        "baseColor"
+      ],
+      "codec": "etc1s",
+      "quality": 200,
+      "colorSpace": "srgb",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 1398101,
+      "estimatedPrevGpuBytes": 21333333
+    },
+    {
+      "uri": "textures/feb05c4f9b52c467-362e7b1ed135.ktx2",
+      "hash": "bc0d63d3be",
+      "sourceImageHash": "feb05c4f9b52c467",
+      "sourceBytes": 5416466,
+      "sourceWidth": 2048,
+      "sourceHeight": 2048,
+      "width": 1024,
+      "height": 1024,
+      "bytes": 184931,
+      "usage": "color",
+      "semantics": [
+        "baseColor"
+      ],
+      "codec": "etc1s",
+      "quality": 200,
+      "colorSpace": "srgb",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 1398101,
+      "estimatedPrevGpuBytes": 22369621
+    },
+    {
+      "uri": "textures/39641c7b2d3f2718-14847c3ea5e6.ktx2",
+      "hash": "5ebb4ba74e",
+      "sourceImageHash": "39641c7b2d3f2718",
+      "sourceBytes": 4828451,
+      "sourceWidth": 2048,
+      "sourceHeight": 2048,
+      "width": 1024,
+      "height": 1024,
+      "bytes": 189869,
+      "usage": "color",
+      "semantics": [
+        "baseColor"
+      ],
+      "codec": "etc1s",
+      "quality": 200,
+      "colorSpace": "srgb",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 1398101,
+      "estimatedPrevGpuBytes": 22369621
+    },
+    {
+      "uri": "textures/7919090ba47f3667-5e8f25878e6a.ktx2",
+      "hash": "6e6e84d887",
+      "sourceImageHash": "7919090ba47f3667",
+      "sourceBytes": 3827424,
+      "sourceWidth": 2048,
+      "sourceHeight": 2048,
+      "width": 1024,
+      "height": 1024,
+      "bytes": 180866,
+      "usage": "color",
+      "semantics": [
+        "baseColor"
+      ],
+      "codec": "etc1s",
+      "quality": 200,
+      "colorSpace": "srgb",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 1398101,
+      "estimatedPrevGpuBytes": 22369621
+    },
+    {
+      "uri": "textures/bc4b77d745a49893-026d575612f4.ktx2",
+      "hash": "4ab64cb93e",
+      "sourceImageHash": "bc4b77d745a49893",
+      "sourceBytes": 2641304,
+      "sourceWidth": 1254,
+      "sourceHeight": 1254,
+      "width": 1024,
+      "height": 1024,
+      "bytes": 198000,
+      "usage": "color",
+      "semantics": [
+        "baseColor"
+      ],
+      "codec": "etc1s",
+      "quality": 200,
+      "colorSpace": "srgb",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 1398101,
+      "estimatedPrevGpuBytes": 8386752
+    },
+    {
+      "uri": "textures/99b494eb5d18b7de-bf6530421322.ktx2",
+      "hash": "6b7481195f",
+      "sourceImageHash": "99b494eb5d18b7de",
+      "sourceBytes": 2864323,
+      "sourceWidth": 1254,
+      "sourceHeight": 1254,
+      "width": 1024,
+      "height": 1024,
+      "bytes": 226646,
+      "usage": "color",
+      "semantics": [
+        "baseColor"
+      ],
+      "codec": "etc1s",
+      "quality": 200,
+      "colorSpace": "srgb",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 1398101,
+      "estimatedPrevGpuBytes": 8386752
+    },
+    {
+      "uri": "textures/cb0172c17ac94cd5-a49454d506ca.ktx2",
+      "hash": "091a78bb40",
+      "sourceImageHash": "cb0172c17ac94cd5",
+      "sourceBytes": 4231578,
+      "sourceWidth": 1254,
+      "sourceHeight": 1254,
+      "width": 512,
+      "height": 512,
+      "bytes": 82091,
+      "usage": "color",
+      "semantics": [
+        "baseColor"
+      ],
+      "codec": "etc1s",
+      "quality": 200,
+      "colorSpace": "srgb",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 349525,
+      "estimatedPrevGpuBytes": 8386752
+    },
+    {
+      "uri": "textures/c6055bc979cc2cae-4390086aa933.ktx2",
+      "hash": "cba15c5ac3",
+      "sourceImageHash": "c6055bc979cc2cae",
+      "sourceBytes": 2457274,
+      "sourceWidth": 1254,
+      "sourceHeight": 1254,
+      "width": 512,
+      "height": 512,
+      "bytes": 61294,
+      "usage": "color",
+      "semantics": [
+        "baseColor"
+      ],
+      "codec": "etc1s",
+      "quality": 200,
+      "colorSpace": "srgb",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 349525,
+      "estimatedPrevGpuBytes": 8386752
+    },
+    {
+      "uri": "textures/a388be69e4cd5882-c8a530a56960.ktx2",
+      "hash": "2e507af5a1",
+      "sourceImageHash": "a388be69e4cd5882",
+      "sourceBytes": 262144,
+      "sourceWidth": 512,
+      "sourceHeight": 512,
+      "width": 512,
+      "height": 512,
+      "bytes": 332911,
+      "usage": "normal",
+      "semantics": [
+        "normal"
+      ],
+      "codec": "uastc",
+      "quality": 2,
+      "colorSpace": "linear",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 349525,
+      "estimatedPrevGpuBytes": 1398101
+    },
+    {
+      "uri": "textures/4763f2b87cd47117-f9fb82b35c2c.ktx2",
+      "hash": "ff377fd527",
+      "sourceImageHash": "4763f2b87cd47117",
+      "sourceBytes": 4010218,
+      "sourceWidth": 1254,
+      "sourceHeight": 1254,
+      "width": 512,
+      "height": 512,
+      "bytes": 71715,
+      "usage": "color",
+      "semantics": [
+        "baseColor"
+      ],
+      "codec": "etc1s",
+      "quality": 200,
+      "colorSpace": "srgb",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 349525,
+      "estimatedPrevGpuBytes": 8386752
+    },
+    {
+      "uri": "textures/dd16abaadb1f4608-d1866f7291c2.ktx2",
+      "hash": "5df758d828",
+      "sourceImageHash": "dd16abaadb1f4608",
+      "sourceBytes": 3923480,
+      "sourceWidth": 1254,
+      "sourceHeight": 1254,
+      "width": 512,
+      "height": 512,
+      "bytes": 72510,
+      "usage": "color",
+      "semantics": [
+        "baseColor"
+      ],
+      "codec": "etc1s",
+      "quality": 200,
+      "colorSpace": "srgb",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 349525,
+      "estimatedPrevGpuBytes": 8386752
+    },
+    {
+      "uri": "textures/3cd71dedc2af9a13-fdbea3bc1231.ktx2",
+      "hash": "61e2f51963",
+      "sourceImageHash": "3cd71dedc2af9a13",
+      "sourceBytes": 3539096,
+      "sourceWidth": 1254,
+      "sourceHeight": 1254,
+      "width": 512,
+      "height": 512,
+      "bytes": 334564,
+      "usage": "normal",
+      "semantics": [
+        "normal"
+      ],
+      "codec": "uastc",
+      "quality": 2,
+      "colorSpace": "linear",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 349525,
+      "estimatedPrevGpuBytes": 8386752
+    },
+    {
+      "uri": "textures/6cb901513f66e377-eb76305ecf26.ktx2",
+      "hash": "983282dd7a",
+      "sourceImageHash": "6cb901513f66e377",
+      "sourceBytes": 4284894,
+      "sourceWidth": 1254,
+      "sourceHeight": 1254,
+      "width": 512,
+      "height": 512,
+      "bytes": 79378,
+      "usage": "color",
+      "semantics": [
+        "baseColor"
+      ],
+      "codec": "etc1s",
+      "quality": 200,
+      "colorSpace": "srgb",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 349525,
+      "estimatedPrevGpuBytes": 8386752
+    },
+    {
+      "uri": "textures/08a18a33bedcfdb3-c5a3e0cfe741.ktx2",
+      "hash": "dc3ccadb29",
+      "sourceImageHash": "08a18a33bedcfdb3",
+      "sourceBytes": 2729153,
+      "sourceWidth": 1254,
+      "sourceHeight": 1254,
+      "width": 512,
+      "height": 512,
+      "bytes": 310618,
+      "usage": "normal",
+      "semantics": [
+        "normal"
+      ],
+      "codec": "uastc",
+      "quality": 2,
+      "colorSpace": "linear",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 349525,
+      "estimatedPrevGpuBytes": 8386752
+    },
+    {
+      "uri": "textures/c1afeb6cfc29df36-62d82a3535b8.ktx2",
+      "hash": "0a6869dd97",
+      "sourceImageHash": "c1afeb6cfc29df36",
+      "sourceBytes": 2912430,
+      "sourceWidth": 1254,
+      "sourceHeight": 1254,
+      "width": 512,
+      "height": 512,
+      "bytes": 62125,
+      "usage": "color",
+      "semantics": [
+        "baseColor"
+      ],
+      "codec": "etc1s",
+      "quality": 200,
+      "colorSpace": "srgb",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 349525,
+      "estimatedPrevGpuBytes": 8386752
+    },
+    {
+      "uri": "textures/8d092e702f21865c-abb268e7ec54.ktx2",
+      "hash": "beda2f587f",
+      "sourceImageHash": "8d092e702f21865c",
+      "sourceBytes": 3742316,
+      "sourceWidth": 1254,
+      "sourceHeight": 1254,
+      "width": 512,
+      "height": 512,
+      "bytes": 337363,
+      "usage": "normal",
+      "semantics": [
+        "normal"
+      ],
+      "codec": "uastc",
+      "quality": 2,
+      "colorSpace": "linear",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 349525,
+      "estimatedPrevGpuBytes": 8386752
+    },
+    {
+      "uri": "textures/7fa78e2f36ca4616-e228c92d48c8.ktx2",
+      "hash": "a3cbf800d0",
+      "sourceImageHash": "7fa78e2f36ca4616",
+      "sourceBytes": 4072123,
+      "sourceWidth": 1254,
+      "sourceHeight": 1254,
+      "width": 1024,
+      "height": 1024,
+      "bytes": 228371,
+      "usage": "color",
+      "semantics": [
+        "baseColor"
+      ],
+      "codec": "etc1s",
+      "quality": 200,
+      "colorSpace": "srgb",
+      "hasAlpha": false,
+      "estimatedGpuBytes": 1398101,
+      "estimatedPrevGpuBytes": 8386752
+    }
+  ],
+  "standaloneTextures": [
+    {
+      "uri": "textures/moon-lroc-2k-f7130a1822681fa7-fa0765622891.ktx2",
+      "url": "/custom-objects-optimized/textures/moon-lroc-2k-f7130a1822681fa7-fa0765622891.ktx2?v=eacccd1f28",
+      "fallbackUrl": "/assets/moon-lroc-2k.jpg",
+      "hash": "eacccd1f28",
+      "sourceHash": "f7130a1822681fa7",
+      "sourceBytes": 457942,
+      "bytes": 144260,
+      "sourceWidth": 2048,
+      "sourceHeight": 1024,
+      "width": 1024,
+      "height": 512,
+      "codec": "etc1s",
+      "quality": 255,
+      "colorSpace": "srgb",
+      "estimatedPrevGpuBytes": 11184811,
+      "estimatedGpuBytes": 699051
+    }
+  ]
+}

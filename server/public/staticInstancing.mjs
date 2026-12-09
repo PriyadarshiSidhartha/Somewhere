@@ -94,7 +94,7 @@ function createFlippedGeometry(THREE, sourceGeometry, localMatrix) {
     return geom;
 }
 
-export function extractStaticAssetTemplate(THREE, gltf, definition, { setupMaterial, sharedOpaqueFadeUniform } = {}) {
+export function extractStaticAssetTemplate(THREE, gltf, definition, { setupMaterial, sharedOpaqueFadeUniform, getSharedMaterial } = {}) {
     if (!gltf?.scene || !definition) return null;
     if (gltf.animations && gltf.animations.length > 0) return null;
     if (definition.lights && definition.lights.length > 0) return null;
@@ -157,7 +157,15 @@ export function extractStaticAssetTemplate(THREE, gltf, definition, { setupMater
             return mat;
         };
 
-        const unflippedMat = makeProtoMaterial();
+        let ownsMaterial = true;
+        let unflippedMat;
+        if (typeof getSharedMaterial === 'function') {
+            unflippedMat = getSharedMaterial(sourceMaterial, makeProtoMaterial, 'instanced-opaque');
+            ownsMaterial = !unflippedMat?.userData?.isSharedImmutableMaterial;
+        } else {
+            unflippedMat = makeProtoMaterial();
+        }
+
         const primIndex = primitives.length;
         primitives.push({
             primIndex,
@@ -167,6 +175,7 @@ export function extractStaticAssetTemplate(THREE, gltf, definition, { setupMater
                 geometry: unflippedGeom,
                 material: unflippedMat,
                 localBounds: unflippedGeom.boundingBox ? unflippedGeom.boundingBox.clone() : new THREE.Box3(),
+                ownsMaterial,
             },
             flipped: null,
             getVariant(isFlipped) {
@@ -175,9 +184,10 @@ export function extractStaticAssetTemplate(THREE, gltf, definition, { setupMater
                     const flippedGeom = createFlippedGeometry(THREE, unflippedGeom, localMatrix);
                     this.flipped = {
                         geometry: flippedGeom,
-                        material: makeProtoMaterial(),
+                        material: unflippedMat,
                         localBounds: flippedGeom.boundingBox ? flippedGeom.boundingBox.clone() : new THREE.Box3(),
                         ownsClonedGeometry: true,
+                        ownsMaterial: false,
                     };
                 }
                 return this.flipped;
@@ -195,10 +205,11 @@ export function extractStaticAssetTemplate(THREE, gltf, definition, { setupMater
         primitives,
         dispose() {
             for (const prim of primitives) {
-                prim.unflipped?.material?.dispose?.();
+                if (prim.unflipped?.ownsMaterial !== false) {
+                    prim.unflipped?.material?.dispose?.();
+                }
                 if (prim.flipped) {
                     prim.flipped.geometry?.dispose?.();
-                    prim.flipped.material?.dispose?.();
                 }
             }
         },
