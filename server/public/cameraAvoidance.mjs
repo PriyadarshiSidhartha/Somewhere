@@ -1,21 +1,38 @@
 const EPSILON = 1e-7;
 
-function colliderBounds(collider) {
-    if ([collider.minX, collider.maxX, collider.minY, collider.maxY, collider.minZ, collider.maxZ]
-        .every(Number.isFinite)) {
-        return [collider.minX, collider.maxX, collider.minY, collider.maxY, collider.minZ, collider.maxZ];
+const _aabbOut = { entry: 0, exit: 0, startsInside: false };
+const _segResult = { entry: 0, exit: 0, startsInside: false };
+const _breaks = [];
+const _localStart = { x: 0, y: 0, z: 0 };
+const _localEnd = { x: 0, y: 0, z: 0 };
+const _localMove = { x: 0, y: 0, z: 0 };
+const _escapeOut = { x: 0, y: 0, z: 0 };
+const _boundsTmp = [0, 0, 0, 0, 0, 0];
+
+function writeColliderBounds(collider, out) {
+    if (Number.isFinite(collider.minX) && Number.isFinite(collider.maxX) &&
+        Number.isFinite(collider.minY) && Number.isFinite(collider.maxY) &&
+        Number.isFinite(collider.minZ) && Number.isFinite(collider.maxZ)) {
+        out[0] = collider.minX; out[1] = collider.maxX;
+        out[2] = collider.minY; out[3] = collider.maxY;
+        out[4] = collider.minZ; out[5] = collider.maxZ;
+        return true;
     }
     if (collider.shape === 'sphere') {
         const r = collider.radius;
-        return [collider.x - r, collider.x + r, collider.y - r, collider.y + r,
-            collider.z - r, collider.z + r];
+        out[0] = collider.x - r; out[1] = collider.x + r;
+        out[2] = collider.y - r; out[3] = collider.y + r;
+        out[4] = collider.z - r; out[5] = collider.z + r;
+        return true;
     }
     if (collider.shape === 'cylinder') {
         const r = collider.radius;
-        return [collider.x - r, collider.x + r, collider.minY, collider.maxY,
-            collider.z - r, collider.z + r];
+        out[0] = collider.x - r; out[1] = collider.x + r;
+        out[2] = collider.minY; out[3] = collider.maxY;
+        out[4] = collider.z - r; out[5] = collider.z + r;
+        return true;
     }
-    return null;
+    return false;
 }
 
 function sphereOverlapsAabb(x, y, z, minX, maxX, minY, maxY, minZ, maxZ, radius) {
@@ -25,37 +42,73 @@ function sphereOverlapsAabb(x, y, z, minX, maxX, minY, maxY, minZ, maxZ, radius)
     return dx * dx + dy * dy + dz * dz < radius * radius;
 }
 
-function segmentAabbEntry(start, end, bounds, radius) {
-    const [minX, maxX, minY, maxY, minZ, maxZ] = bounds;
-    const mins = [minX - radius, minY - radius, minZ - radius];
-    const maxs = [maxX + radius, maxY + radius, maxZ + radius];
-    const origin = [start.x, start.y, start.z];
-    const delta = [end.x - start.x, end.y - start.y, end.z - start.z];
+function segmentAabbEntryScalar(start, end, minX, maxX, minY, maxY, minZ, maxZ, radius, out) {
     let entry = 0;
     let exit = 1;
-    for (let axis = 0; axis < 3; axis += 1) {
-        if (Math.abs(delta[axis]) < EPSILON) {
-            if (origin[axis] < mins[axis] || origin[axis] > maxs[axis]) return null;
-            continue;
+
+    // X
+    {
+        const minB = minX - radius;
+        const maxB = maxX + radius;
+        const d = end.x - start.x;
+        if (Math.abs(d) < EPSILON) {
+            if (start.x < minB || start.x > maxB) return null;
+        } else {
+            let near = (minB - start.x) / d;
+            let far = (maxB - start.x) / d;
+            if (near > far) { const tmp = near; near = far; far = tmp; }
+            if (near > entry) entry = near;
+            if (far < exit) exit = far;
+            if (entry > exit) return null;
         }
-        let near = (mins[axis] - origin[axis]) / delta[axis];
-        let far = (maxs[axis] - origin[axis]) / delta[axis];
-        if (near > far) [near, far] = [far, near];
-        entry = Math.max(entry, near);
-        exit = Math.min(exit, far);
-        if (entry > exit) return null;
     }
+    // Y
+    {
+        const minB = minY - radius;
+        const maxB = maxY + radius;
+        const d = end.y - start.y;
+        if (Math.abs(d) < EPSILON) {
+            if (start.y < minB || start.y > maxB) return null;
+        } else {
+            let near = (minB - start.y) / d;
+            let far = (maxB - start.y) / d;
+            if (near > far) { const tmp = near; near = far; far = tmp; }
+            if (near > entry) entry = near;
+            if (far < exit) exit = far;
+            if (entry > exit) return null;
+        }
+    }
+    // Z
+    {
+        const minB = minZ - radius;
+        const maxB = maxZ + radius;
+        const d = end.z - start.z;
+        if (Math.abs(d) < EPSILON) {
+            if (start.z < minB || start.z > maxB) return null;
+        } else {
+            let near = (minB - start.z) / d;
+            let far = (maxB - start.z) / d;
+            if (near > far) { const tmp = near; near = far; far = tmp; }
+            if (near > entry) entry = near;
+            if (far < exit) exit = far;
+            if (entry > exit) return null;
+        }
+    }
+
     if (exit < 0 || entry > 1) return null;
-    return { entry: Math.max(0, entry), exit: Math.min(1, exit) };
+    out.entry = entry > 0 ? entry : 0;
+    out.exit = exit < 1 ? exit : 1;
+    out.startsInside = false;
+    return out;
 }
 
-function segmentSphereEntry(start, end, center, radius) {
+function segmentSphereEntry(start, end, center, radius, out) {
     const dx = end.x - start.x, dy = end.y - start.y, dz = end.z - start.z;
     const mx = start.x - center.x, my = start.y - center.y, mz = start.z - center.z;
     const a = dx * dx + dy * dy + dz * dz;
     const c = mx * mx + my * my + mz * mz - radius * radius;
     const b = 2 * (mx * dx + my * dy + mz * dz);
-    if (c < -EPSILON) return { entry: 0, exit: 1, startsInside: true };
+    if (c < -EPSILON) { out.entry = 0; out.exit = 1; out.startsInside = true; return out; }
     if (Math.abs(c) <= EPSILON && b >= 0) return null;
     if (a < EPSILON) return null;
     const discriminant = b * b - 4 * a * c;
@@ -64,67 +117,108 @@ function segmentSphereEntry(start, end, center, radius) {
     const entry = (-b - root) / (2 * a);
     const exit = (-b + root) / (2 * a);
     if (exit < 0 || entry > 1) return null;
-    return { entry: Math.max(0, entry), exit: Math.min(1, exit), startsInside: false };
+    out.entry = entry > 0 ? entry : 0;
+    out.exit = exit < 1 ? exit : 1;
+    out.startsInside = false;
+    return out;
 }
 
-function segmentSphereAabbEntry(start, end, bounds, radius) {
-    const mins = [bounds[0], bounds[2], bounds[4]];
-    const maxs = [bounds[1], bounds[3], bounds[5]];
-    const origin = [start.x, start.y, start.z];
-    const delta = [end.x - start.x, end.y - start.y, end.z - start.z];
-    const breaks = [0, 1];
-    for (let axis = 0; axis < 3; axis += 1) {
-        if (Math.abs(delta[axis]) < EPSILON) continue;
-        for (const edge of [mins[axis], maxs[axis]]) {
-            const t = (edge - origin[axis]) / delta[axis];
-            if (t > 0 && t < 1) breaks.push(t);
-        }
+function segmentSphereAabbEntry(start, end, minX, maxX, minY, maxY, minZ, maxZ, radius, out) {
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const dz = end.z - start.z;
+
+    _breaks.length = 2;
+    _breaks[0] = 0;
+    _breaks[1] = 1;
+
+    if (Math.abs(dx) >= EPSILON) {
+        const t1 = (minX - start.x) / dx; if (t1 > 0 && t1 < 1) _breaks.push(t1);
+        const t2 = (maxX - start.x) / dx; if (t2 > 0 && t2 < 1) _breaks.push(t2);
     }
-    breaks.sort((a, b) => a - b);
+    if (Math.abs(dy) >= EPSILON) {
+        const t1 = (minY - start.y) / dy; if (t1 > 0 && t1 < 1) _breaks.push(t1);
+        const t2 = (maxY - start.y) / dy; if (t2 > 0 && t2 < 1) _breaks.push(t2);
+    }
+    if (Math.abs(dz) >= EPSILON) {
+        const t1 = (minZ - start.z) / dz; if (t1 > 0 && t1 < 1) _breaks.push(t1);
+        const t2 = (maxZ - start.z) / dz; if (t2 > 0 && t2 < 1) _breaks.push(t2);
+    }
+    _breaks.sort((a, b) => a - b);
 
     const radiusSquared = radius * radius;
-    for (let intervalIndex = 1; intervalIndex < breaks.length; intervalIndex += 1) {
-        const low = breaks[intervalIndex - 1];
-        const high = breaks[intervalIndex];
+    for (let intervalIndex = 1; intervalIndex < _breaks.length; intervalIndex += 1) {
+        const low = _breaks[intervalIndex - 1];
+        const high = _breaks[intervalIndex];
         const midpoint = (low + high) * 0.5;
         let a = 0, b = 0, c = -radiusSquared;
-        for (let axis = 0; axis < 3; axis += 1) {
-            const middle = origin[axis] + delta[axis] * midpoint;
-            let edge = null;
-            if (middle < mins[axis]) edge = mins[axis];
-            else if (middle > maxs[axis]) edge = maxs[axis];
-            if (edge === null) continue;
-            const offset = origin[axis] - edge;
-            a += delta[axis] * delta[axis];
-            b += 2 * offset * delta[axis];
-            c += offset * offset;
+
+        {
+            const middle = start.x + dx * midpoint;
+            let edge = NaN;
+            if (middle < minX) edge = minX;
+            else if (middle > maxX) edge = maxX;
+            if (Number.isFinite(edge)) {
+                const offset = start.x - edge;
+                a += dx * dx;
+                b += 2 * offset * dx;
+                c += offset * offset;
+            }
+        }
+        {
+            const middle = start.y + dy * midpoint;
+            let edge = NaN;
+            if (middle < minY) edge = minY;
+            else if (middle > maxY) edge = maxY;
+            if (Number.isFinite(edge)) {
+                const offset = start.y - edge;
+                a += dy * dy;
+                b += 2 * offset * dy;
+                c += offset * offset;
+            }
+        }
+        {
+            const middle = start.z + dz * midpoint;
+            let edge = NaN;
+            if (middle < minZ) edge = minZ;
+            else if (middle > maxZ) edge = maxZ;
+            if (Number.isFinite(edge)) {
+                const offset = start.z - edge;
+                a += dz * dz;
+                b += 2 * offset * dz;
+                c += offset * offset;
+            }
         }
 
-        const evaluate = (t) => (a * t + b) * t + c;
-        if (evaluate(low) <= EPSILON) return { entry: low, exit: high, startsInside: low === 0 };
+        if ((a * low + b) * low + c <= EPSILON) {
+            out.entry = low; out.exit = high; out.startsInside = low === 0;
+            return out;
+        }
         if (a < EPSILON) continue;
         const vertex = Math.max(low, Math.min(high, -b / (2 * a)));
-        if (evaluate(vertex) > EPSILON) continue;
+        if ((a * vertex + b) * vertex + c > EPSILON) continue;
         const discriminant = b * b - 4 * a * c;
         if (discriminant < 0) continue;
         const root = (-b - Math.sqrt(discriminant)) / (2 * a);
-        if (root <= high + EPSILON) return { entry: Math.max(low, root), exit: high, startsInside: false };
+        if (root <= high + EPSILON) {
+            out.entry = root > low ? root : low;
+            out.exit = high;
+            out.startsInside = false;
+            return out;
+        }
     }
     return null;
 }
 
-function localizePoint(point, collider) {
-    const dx = point.x - collider.x;
-    const dz = point.z - collider.z;
-    const cos = Math.cos(collider.yaw), sin = Math.sin(collider.yaw);
-    return { x: cos * dx - sin * dz, y: point.y, z: sin * dx + cos * dz };
-}
-
 function cameraSphereOverlapsCollider(x, y, z, collider, radius) {
     if (collider.shape === 'orientedBox') {
-        const local = localizePoint({ x, y, z }, collider);
+        const dx = x - collider.x;
+        const dz = z - collider.z;
+        const cos = Math.cos(collider.yaw), sin = Math.sin(collider.yaw);
+        const lx = cos * dx - sin * dz;
+        const lz = sin * dx + cos * dz;
         const [halfX, , halfZ] = collider.halfExtents;
-        return sphereOverlapsAabb(local.x, local.y, local.z,
+        return sphereOverlapsAabb(lx, y, lz,
             -halfX, halfX, collider.minY, collider.maxY, -halfZ, halfZ, radius);
     }
     if (collider.shape === 'box') {
@@ -142,123 +236,131 @@ function cameraSphereOverlapsCollider(x, y, z, collider, radius) {
         const verticalGap = Math.max(collider.minY - y, 0, y - collider.maxY);
         return radialGap * radialGap + verticalGap * verticalGap < radius * radius;
     }
-    const bounds = colliderBounds(collider);
-    return bounds ? sphereOverlapsAabb(x, y, z, ...bounds, radius) : false;
+    return writeColliderBounds(collider, _boundsTmp)
+        ? sphereOverlapsAabb(x, y, z, _boundsTmp[0], _boundsTmp[1], _boundsTmp[2], _boundsTmp[3], _boundsTmp[4], _boundsTmp[5], radius)
+        : false;
 }
 
-function nearestAabbEscapeDirection(point, minX, maxX, minY, maxY, minZ, maxZ, radius, movement) {
-    const closest = {
-        x: Math.max(minX, Math.min(maxX, point.x)),
-        y: Math.max(minY, Math.min(maxY, point.y)),
-        z: Math.max(minZ, Math.min(maxZ, point.z)),
-    };
-    let direction = { x: point.x - closest.x, y: point.y - closest.y, z: point.z - closest.z };
-    let length = Math.hypot(direction.x, direction.y, direction.z);
+function nearestAabbEscapeDirectionInto(px, py, pz, minX, maxX, minY, maxY, minZ, maxZ, radius, mvX, mvY, mvZ, out) {
+    const cx = Math.max(minX, Math.min(maxX, px));
+    const cy = Math.max(minY, Math.min(maxY, py));
+    const cz = Math.max(minZ, Math.min(maxZ, pz));
+    const dx = px - cx, dy = py - cy, dz = pz - cz;
+    const length = Math.hypot(dx, dy, dz);
     if (length > EPSILON) {
-        return { x: direction.x / length, y: direction.y / length, z: direction.z / length };
+        out.x = dx / length; out.y = dy / length; out.z = dz / length;
+        return out;
     }
 
-    const exits = [
-        { gap: point.x - minX + radius, x: -1, y: 0, z: 0 },
-        { gap: maxX + radius - point.x, x: 1, y: 0, z: 0 },
-        { gap: point.y - minY + radius, x: 0, y: -1, z: 0 },
-        { gap: maxY + radius - point.y, x: 0, y: 1, z: 0 },
-        { gap: point.z - minZ + radius, x: 0, y: 0, z: -1 },
-        { gap: maxZ + radius - point.z, x: 0, y: 0, z: 1 },
-    ];
-    exits.sort((a, b) => a.gap - b.gap
-        || (movement.x * b.x + movement.y * b.y + movement.z * b.z)
-            - (movement.x * a.x + movement.y * a.y + movement.z * a.z));
-    const nearestGap = exits[0].gap;
-    const tied = exits.filter((exit) => exit.gap <= nearestGap + 1e-5);
-    tied.sort((a, b) => (movement.x * b.x + movement.y * b.y + movement.z * b.z)
-        - (movement.x * a.x + movement.y * a.y + movement.z * a.z));
-    return { x: tied[0].x, y: tied[0].y, z: tied[0].z };
+    const g0 = px - minX + radius;
+    const g1 = maxX + radius - px;
+    const g2 = py - minY + radius;
+    const g3 = maxY + radius - py;
+    const g4 = pz - minZ + radius;
+    const g5 = maxZ + radius - pz;
+
+    let nearestGap = g0;
+    if (g1 < nearestGap) nearestGap = g1;
+    if (g2 < nearestGap) nearestGap = g2;
+    if (g3 < nearestGap) nearestGap = g3;
+    if (g4 < nearestGap) nearestGap = g4;
+    if (g5 < nearestGap) nearestGap = g5;
+
+    const tieLimit = nearestGap + 1e-5;
+    let bestScore = -Infinity;
+    let bx = -1, by = 0, bz = 0;
+
+    if (g0 <= tieLimit && -mvX > bestScore) { bestScore = -mvX; bx = -1; by = 0; bz = 0; }
+    if (g1 <= tieLimit && mvX > bestScore) { bestScore = mvX; bx = 1; by = 0; bz = 0; }
+    if (g2 <= tieLimit && -mvY > bestScore) { bestScore = -mvY; bx = 0; by = -1; bz = 0; }
+    if (g3 <= tieLimit && mvY > bestScore) { bestScore = mvY; bx = 0; by = 1; bz = 0; }
+    if (g4 <= tieLimit && -mvZ > bestScore) { bestScore = -mvZ; bx = 0; by = 0; bz = -1; }
+    if (g5 <= tieLimit && mvZ > bestScore) { bestScore = mvZ; bx = 0; by = 0; bz = 1; }
+
+    out.x = bx; out.y = by; out.z = bz;
+    return out;
 }
 
 function movesOutOfInitialOverlap(start, end, collider, radius) {
-    const movement = { x: end.x - start.x, y: end.y - start.y, z: end.z - start.z };
-    if (Math.hypot(movement.x, movement.y, movement.z) < EPSILON) return false;
-    let escape;
+    const mvX = end.x - start.x, mvY = end.y - start.y, mvZ = end.z - start.z;
+    const moveLen = Math.hypot(mvX, mvY, mvZ);
+    if (moveLen < EPSILON) return false;
+    let ex = 0, ey = 0, ez = 0;
     if (collider.shape === 'sphere') {
         const dx = start.x - collider.x, dy = start.y - collider.y, dz = start.z - collider.z;
         const length = Math.hypot(dx, dy, dz);
-        escape = length > EPSILON
-            ? { x: dx / length, y: dy / length, z: dz / length }
-            : { x: movement.x, y: movement.y, z: movement.z };
+        if (length > EPSILON) { ex = dx / length; ey = dy / length; ez = dz / length; }
+        else { ex = mvX; ey = mvY; ez = mvZ; }
     } else if (collider.shape === 'cylinder') {
         const dx = start.x - collider.x, dz = start.z - collider.z;
         const radialLength = Math.hypot(dx, dz);
         const insideCore = radialLength <= collider.radius && start.y >= collider.minY && start.y <= collider.maxY;
         if (insideCore) {
-            const radialEscapeX = radialLength > EPSILON ? dx / radialLength
-                : Math.hypot(movement.x, movement.z) > EPSILON
-                    ? movement.x / Math.hypot(movement.x, movement.z) : 1;
-            const radialEscapeZ = radialLength > EPSILON ? dz / radialLength
-                : Math.hypot(movement.x, movement.z) > EPSILON
-                    ? movement.z / Math.hypot(movement.x, movement.z) : 0;
-            const exits = [
-                { gap: collider.radius + radius - radialLength,
-                    x: radialEscapeX, y: 0, z: radialEscapeZ },
-                { gap: collider.maxY + radius - start.y, x: 0, y: 1, z: 0 },
-                { gap: start.y - collider.minY + radius, x: 0, y: -1, z: 0 },
-            ];
-            exits.sort((a, b) => a.gap - b.gap);
-            const nearestGap = exits[0].gap;
-            const tied = exits.filter((exit) => exit.gap <= nearestGap + 1e-5);
-            tied.sort((a, b) => movement.x * b.x + movement.y * b.y + movement.z * b.z
-                - (movement.x * a.x + movement.y * a.y + movement.z * a.z));
-            escape = tied[0];
+            const hMoveLen = Math.hypot(mvX, mvZ);
+            const rx = radialLength > EPSILON ? dx / radialLength : (hMoveLen > EPSILON ? mvX / hMoveLen : 1);
+            const rz = radialLength > EPSILON ? dz / radialLength : (hMoveLen > EPSILON ? mvZ / hMoveLen : 0);
+            const g0 = collider.radius + radius - radialLength;
+            const g1 = collider.maxY + radius - start.y;
+            const g2 = start.y - collider.minY + radius;
+            let nearestGap = g0;
+            if (g1 < nearestGap) nearestGap = g1;
+            if (g2 < nearestGap) nearestGap = g2;
+            const tieLimit = nearestGap + 1e-5;
+            let bestScore = -Infinity;
+            const s0 = mvX * rx + mvZ * rz;
+            if (g0 <= tieLimit && s0 > bestScore) { bestScore = s0; ex = rx; ey = 0; ez = rz; }
+            if (g1 <= tieLimit && mvY > bestScore) { bestScore = mvY; ex = 0; ey = 1; ez = 0; }
+            if (g2 <= tieLimit && -mvY > bestScore) { bestScore = -mvY; ex = 0; ey = -1; ez = 0; }
         } else {
             const closestRadius = Math.min(collider.radius, radialLength);
-            const closest = radialLength > EPSILON
-                ? { x: collider.x + dx / radialLength * closestRadius,
-                    y: Math.max(collider.minY, Math.min(collider.maxY, start.y)),
-                    z: collider.z + dz / radialLength * closestRadius }
-                : { x: collider.x, y: Math.max(collider.minY, Math.min(collider.maxY, start.y)), z: collider.z };
-            const vx = start.x - closest.x, vy = start.y - closest.y, vz = start.z - closest.z;
+            const cx = radialLength > EPSILON ? collider.x + dx / radialLength * closestRadius : collider.x;
+            const cy = Math.max(collider.minY, Math.min(collider.maxY, start.y));
+            const cz = radialLength > EPSILON ? collider.z + dz / radialLength * closestRadius : collider.z;
+            const vx = start.x - cx, vy = start.y - cy, vz = start.z - cz;
             const length = Math.hypot(vx, vy, vz);
-            escape = length > EPSILON ? { x: vx / length, y: vy / length, z: vz / length } : movement;
+            if (length > EPSILON) { ex = vx / length; ey = vy / length; ez = vz / length; }
+            else { ex = mvX; ey = mvY; ez = mvZ; }
         }
+    } else if (collider.shape === 'orientedBox') {
+        const sdx = start.x - collider.x, sdz = start.z - collider.z;
+        const edx = end.x - collider.x, edz = end.z - collider.z;
+        const cos = Math.cos(collider.yaw), sin = Math.sin(collider.yaw);
+        const lpx = cos * sdx - sin * sdz, lpz = sin * sdx + cos * sdz;
+        const lex = cos * edx - sin * edz, lez = sin * edx + cos * edz;
+        const [halfX, , halfZ] = collider.halfExtents;
+        nearestAabbEscapeDirectionInto(
+            lpx, start.y, lpz,
+            -halfX, halfX, collider.minY, collider.maxY, -halfZ, halfZ,
+            radius, lex - lpx, mvY, lez - lpz, _escapeOut
+        );
+        ex = cos * _escapeOut.x + sin * _escapeOut.z;
+        ey = _escapeOut.y;
+        ez = -sin * _escapeOut.x + cos * _escapeOut.z;
     } else {
-        let point = start;
-        let bounds = colliderBounds(collider);
-        let rotateBack = null;
-        if (collider.shape === 'orientedBox') {
-            point = localizePoint(start, collider);
-            const [halfX, , halfZ] = collider.halfExtents;
-            bounds = [-halfX, halfX, collider.minY, collider.maxY, -halfZ, halfZ];
-            const cos = Math.cos(collider.yaw), sin = Math.sin(collider.yaw);
-            rotateBack = (v) => ({ x: cos * v.x + sin * v.z, y: v.y, z: -sin * v.x + cos * v.z });
-        }
-        if (!bounds) return false;
-        const localMovement = collider.shape === 'orientedBox'
-            ? localizePoint({ x: end.x, y: end.y, z: end.z }, collider)
-            : end;
-        const delta = { x: localMovement.x - point.x, y: localMovement.y - point.y, z: localMovement.z - point.z };
-        escape = nearestAabbEscapeDirection(point, bounds[0], bounds[1], bounds[2], bounds[3],
-            bounds[4], bounds[5], radius, delta);
-        if (rotateBack) escape = rotateBack(escape);
+        if (!writeColliderBounds(collider, _boundsTmp)) return false;
+        nearestAabbEscapeDirectionInto(
+            start.x, start.y, start.z,
+            _boundsTmp[0], _boundsTmp[1], _boundsTmp[2], _boundsTmp[3], _boundsTmp[4], _boundsTmp[5],
+            radius, mvX, mvY, mvZ, _escapeOut
+        );
+        ex = _escapeOut.x; ey = _escapeOut.y; ez = _escapeOut.z;
     }
-    return movement.x * escape.x + movement.y * escape.y + movement.z * escape.z > EPSILON;
+    return mvX * ex + mvY * ey + mvZ * ez > EPSILON;
 }
 
-function segmentColliderEntry(start, end, collider, radius) {
+function segmentColliderEntry(start, end, collider, radius, out) {
     if (collider.shape === 'sphere') {
-        return segmentSphereEntry(start, end, collider,
-            Math.max(0, collider.radius) + radius);
+        return segmentSphereEntry(start, end, collider, Math.max(0, collider.radius) + radius, out);
     }
     if (collider.shape === 'cylinder') {
-        // The rounded cylinder sweep is conservatively bounded by the expanded
-        // cylinder. Its small cap-corner margin favors clearance over clipping.
         const radialRadius = collider.radius + radius;
-        const bounds = [
+        if (!segmentAabbEntryScalar(
+            start, end,
             collider.x - radialRadius, collider.x + radialRadius,
             collider.minY - radius, collider.maxY + radius,
             collider.z - radialRadius, collider.z + radialRadius,
-        ];
-        const broad = segmentAabbEntry(start, end, bounds, 0);
-        if (!broad) return null;
+            0, _aabbOut
+        )) return null;
         const dx = end.x - start.x, dz = end.z - start.z;
         const mx = start.x - collider.x, mz = start.z - collider.z;
         const a = dx * dx + dz * dz;
@@ -275,54 +377,90 @@ function segmentColliderEntry(start, end, collider, radius) {
             radialExit = Math.min(1, (-b + root) / (2 * a));
             if (radialEntry > radialExit) return null;
         }
-        const vertical = segmentAabbEntry(start, end,
-            [-Infinity, Infinity, collider.minY, collider.maxY, -Infinity, Infinity], radius);
+        const vertical = segmentAabbEntryScalar(
+            start, end,
+            -Infinity, Infinity, collider.minY, collider.maxY, -Infinity, Infinity,
+            radius, _aabbOut
+        );
         if (!vertical) return null;
         const entry = Math.max(radialEntry, vertical.entry);
         const exit = Math.min(radialExit, vertical.exit);
-        return entry <= exit ? { entry, exit, startsInside: cameraSphereOverlapsCollider(
-            start.x, start.y, start.z, collider, radius
-        ) } : null;
+        if (entry > exit) return null;
+        out.entry = entry;
+        out.exit = exit;
+        out.startsInside = cameraSphereOverlapsCollider(start.x, start.y, start.z, collider, radius);
+        return out;
+    }
+    if (collider.shape === 'orientedBox') {
+        const sdx = start.x - collider.x, sdz = start.z - collider.z;
+        const edx = end.x - collider.x, edz = end.z - collider.z;
+        const cos = Math.cos(collider.yaw), sin = Math.sin(collider.yaw);
+        _localStart.x = cos * sdx - sin * sdz; _localStart.y = start.y; _localStart.z = sin * sdx + cos * sdz;
+        _localEnd.x = cos * edx - sin * edz; _localEnd.y = end.y; _localEnd.z = sin * edx + cos * edz;
+        const [halfX, , halfZ] = collider.halfExtents;
+        const interval = segmentSphereAabbEntry(
+            _localStart, _localEnd,
+            -halfX, halfX, collider.minY, collider.maxY, -halfZ, halfZ,
+            radius, out
+        );
+        if (!interval) return null;
+        interval.startsInside = sphereOverlapsAabb(
+            _localStart.x, _localStart.y, _localStart.z,
+            -halfX, halfX, collider.minY, collider.maxY, -halfZ, halfZ, radius
+        );
+        return interval;
     }
 
-    let localStart = start, localEnd = end;
-    let bounds = colliderBounds(collider);
-    if (collider.shape === 'orientedBox') {
-        localStart = localizePoint(start, collider);
-        localEnd = localizePoint(end, collider);
-        const [halfX, , halfZ] = collider.halfExtents;
-        bounds = [-halfX, halfX, collider.minY, collider.maxY, -halfZ, halfZ];
-    }
-    if (!bounds) return null;
-    const interval = segmentSphereAabbEntry(localStart, localEnd, bounds, radius);
+    if (!writeColliderBounds(collider, _boundsTmp)) return null;
+    const interval = segmentSphereAabbEntry(
+        start, end,
+        _boundsTmp[0], _boundsTmp[1], _boundsTmp[2], _boundsTmp[3], _boundsTmp[4], _boundsTmp[5],
+        radius, out
+    );
     if (!interval) return null;
-    return {
-        ...interval,
-        startsInside: cameraSphereOverlapsCollider(start.x, start.y, start.z, collider, radius),
-    };
+    interval.startsInside = sphereOverlapsAabb(
+        start.x, start.y, start.z,
+        _boundsTmp[0], _boundsTmp[1], _boundsTmp[2], _boundsTmp[3], _boundsTmp[4], _boundsTmp[5], radius
+    );
+    return interval;
 }
 
 export function cameraSphereOverlaps(x, y, z, collider, radius) {
     if (Array.isArray(collider)) {
-        return collider.some((entry) => cameraSphereOverlapsCollider(x, y, z, entry, radius));
+        for (let i = 0; i < collider.length; i++) {
+            if (cameraSphereOverlapsCollider(x, y, z, collider[i], radius)) return true;
+        }
+        return false;
     }
     return cameraSphereOverlapsCollider(x, y, z, collider, radius);
 }
 
 export function firstCameraSphereHit(start, end, colliders, radius, _step = 0.08, { allowInitialOverlap = false } = {}) {
     const length = Math.hypot(end.x - start.x, end.y - start.y, end.z - start.z);
-    let nearest = null;
-    for (const collider of colliders) {
-        const bounds = colliderBounds(collider);
-        if (bounds && !segmentAabbEntry(start, end, bounds, radius)) continue;
-        const interval = segmentColliderEntry(start, end, collider, radius);
+    let bestDistance = Infinity;
+    let bestCollider = null;
+    for (let i = 0; i < colliders.length; i++) {
+        const collider = colliders[i];
+        if (writeColliderBounds(collider, _boundsTmp)) {
+            if (!segmentAabbEntryScalar(
+                start, end,
+                _boundsTmp[0], _boundsTmp[1], _boundsTmp[2], _boundsTmp[3], _boundsTmp[4], _boundsTmp[5],
+                radius, _aabbOut
+            )) continue;
+        }
+        const interval = segmentColliderEntry(start, end, collider, radius, _segResult);
         if (!interval) continue;
-        if (allowInitialOverlap && interval.startsInside
-            && movesOutOfInitialOverlap(start, end, collider, radius)) continue;
+        if (allowInitialOverlap && interval.startsInside &&
+            movesOutOfInitialOverlap(start, end, collider, radius)) continue;
         const distance = interval.entry * length;
-        if (!nearest || distance < nearest.distance - 1e-6) nearest = { distance, collider };
+        if (!bestCollider || distance < bestDistance - 1e-6) {
+            bestDistance = distance;
+            bestCollider = collider;
+        }
     }
-    return nearest ? { blocked: true, ...nearest } : { blocked: false, distance: length, collider: null };
+    return bestCollider
+        ? { blocked: true, distance: bestDistance, collider: bestCollider }
+        : { blocked: false, distance: length, collider: null };
 }
 
 function candidateKey(offsetRight, offsetUp, retraction) {

@@ -1634,6 +1634,8 @@
             <div class="stats-row stats-subrow" id="stats-client-stream">Objects: -- | Regions: -- | Mem: --</div>
             <div class="stats-row stats-subrow" id="stats-render-detail">Res: -- | Nodes: -- | G/M/T: --</div>
             <div class="stats-row stats-subrow" id="stats-pass-detail">Passes: --</div>
+            <div class="stats-row stats-subrow" id="stats-batch-detail">Batches: --</div>
+            <div class="stats-row stats-subrow" id="stats-cpu-detail">CPU: --</div>
             <div class="stats-row stats-subrow" id="stats-server-stream">Server: --</div>
         </div>
 
@@ -1672,6 +1674,17 @@
         import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
         import { firstCameraSphereHit } from './cameraAvoidance.mjs';
         import { raycastOccupiedGrid } from './gridRaycast.mjs';
+        import { ClientSpatialIndex } from './clientSpatialIndex.mjs';
+        import {
+            rotateHorizontalOffset,
+            buildObjectCollisionRecord,
+            appendRecordCollidersInBounds,
+        } from './clientColliderCache.mjs';
+        import {
+            extractStaticAssetTemplate,
+            computeInstancedObjectBounds,
+            StaticInstancingManager,
+        } from './staticInstancing.mjs';
         import {
             WorldStreamingManager,
             distanceToBounds,
@@ -1739,6 +1752,8 @@
             transparentPass: true,
             foregroundOverlay: true,
             removeOutline: true,
+            instancing: true,
+            renderBatchCellSize: 32,
             maxPixelRatio: 1.5,
         };
         const RENDER_DEBUG = window.RENDER_DEBUG = { ...DEFAULT_RENDER_DEBUG };
@@ -2307,13 +2322,40 @@
             const composer = new EffectComposer(renderer);
             composer.setPixelRatio(renderer.getPixelRatio());
             composer.setSize(window.innerWidth, window.innerHeight);
+            let _capturingOpaqueShadowSplit = false;
+            const _opaqueShadowSplit = { startCalls: 0, startTris: 0, startAt: 0 };
+            skyDome.onBeforeRender = (renderingRenderer) => {
+                if (!_capturingOpaqueShadowSplit) return;
+                _capturingOpaqueShadowSplit = false;
+                const rInfo = renderingRenderer.info.render;
+                const sCalls = Math.max(0, rInfo.calls - _opaqueShadowSplit.startCalls);
+                const sTris = Math.max(0, rInfo.triangles - _opaqueShadowSplit.startTris);
+                const sMs = Math.max(0, performance.now() - _opaqueShadowSplit.startAt);
+                if (RENDER_DEBUG.celestialShadows) {
+                    passStats.celestialShadows.calls = sCalls;
+                    passStats.celestialShadows.triangles = sTris;
+                    passStats.celestialShadows.ms = Math.round(sMs * 100) / 100;
+                    passStats.celestialShadows.enabled = true;
+                } else {
+                    passStats.artificialShadows.calls = sCalls;
+                    passStats.artificialShadows.triangles = sTris;
+                    passStats.artificialShadows.ms = Math.round(sMs * 100) / 100;
+                    passStats.artificialShadows.enabled = Boolean(RENDER_DEBUG.artificialShadows);
+                }
+            };
             class OpaqueSceneRenderPass extends RenderPass {
                 render(renderingRenderer, writeBuffer, readBuffer, deltaTime, maskActive) {
                     const previousLayerMask = this.camera.layers.mask;
                     this.camera.layers.set(RENDER_LAYER_OPAQUE);
+                    const rInfo = renderingRenderer.info.render;
+                    _opaqueShadowSplit.startCalls = rInfo.calls;
+                    _opaqueShadowSplit.startTris = rInfo.triangles;
+                    _opaqueShadowSplit.startAt = performance.now();
+                    _capturingOpaqueShadowSplit = true;
                     try {
                         super.render(renderingRenderer, writeBuffer, readBuffer, deltaTime, maskActive);
                     } finally {
+                        _capturingOpaqueShadowSplit = false;
                         this.camera.layers.mask = previousLayerMask;
                     }
                 }
@@ -2357,8 +2399,19 @@
                         vertexShader: `
                             varying vec3 vViewNormal;
                             void main() {
-                                vViewNormal = normalize(normalMatrix * normal);
-                                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                                vec3 objectNormal = normal;
+                                #ifdef USE_INSTANCING
+                                    mat3 im = mat3( instanceMatrix );
+                                    objectNormal /= vec3( dot( im[ 0 ], im[ 0 ] ), dot( im[ 1 ], im[ 1 ] ), dot( im[ 2 ], im[ 2 ] ) );
+                                    objectNormal = im * objectNormal;
+                                #endif
+                                vViewNormal = normalize( normalMatrix * objectNormal );
+                                vec4 mvPosition = vec4( position, 1.0 );
+                                #ifdef USE_INSTANCING
+                                    mvPosition = instanceMatrix * mvPosition;
+                                #endif
+                                mvPosition = modelViewMatrix * mvPosition;
+                                gl_Position = projectionMatrix * mvPosition;
                             }
                         `,
                         fragmentShader: `
@@ -2875,6 +2928,8 @@
                     this.godRaySourceQuad = new FullScreenQuad(this.godRaySourceMaterial);
                     this.godRayBlurQuad = new FullScreenQuad(this.godRayBlurMaterial);
                     this.inverseViewProjection = new THREE.Matrix4();
+                    this._sunPoint = new THREE.Vector3();
+                    this._cameraForward = new THREE.Vector3();
                 }
 
                 setSize(width, height) {
@@ -2907,7 +2962,7 @@
                     );
 
                     const sunDirection = this.cloudMaterial.uniforms.uSunDirection.value;
-                    const sunPoint = this.camera.position.clone().addScaledVector(sunDirection, 100);
+                    const sunPoint = this._sunPoint.copy(this.camera.position).addScaledVector(sunDirection, 100);
                     sunPoint.project(this.camera);
                     this.godRayMaterial.uniforms.uSunScreenPosition.value.set(
                         sunPoint.x * 0.5 + 0.5,
@@ -2917,7 +2972,7 @@
                         .copy(this.inverseViewProjection);
                     this.godRaySourceMaterial.uniforms.uCameraPosition.value
                         .copy(this.camera.position);
-                    const cameraForward = this.camera.getWorldDirection(new THREE.Vector3());
+                    const cameraForward = this.camera.getWorldDirection(this._cameraForward);
                     const sunInFront = cameraForward.dot(sunDirection) > 0.02;
                     const sunOnScreen = sunPoint.x > -1.3 && sunPoint.x < 1.3
                         && sunPoint.y > -1.3 && sunPoint.y < 1.3;
@@ -3281,6 +3336,9 @@
                 instrumentComposerPass(name, pass);
             }
             passStats.textOverlay = { calls: 0, triangles: 0, ms: 0, enabled: true };
+            passStats.celestialShadows = { calls: 0, triangles: 0, ms: 0, enabled: true };
+            passStats.artificialShadows = { calls: 0, triangles: 0, ms: 0, enabled: true };
+            passStats.mainOpaque = { calls: 0, triangles: 0, ms: 0, enabled: true };
 
             function applyRendererResolution() {
                 const width = window.innerWidth;
@@ -3666,9 +3724,56 @@ uniform float uShadowMaxDist;
                 light.shadow.autoUpdate = false;
                 light.shadow.needsUpdate = true;
             }
+            const csmDirectionalLightSet = new Set([...csm.lights, ...moonCsm.lights]);
+            const _celestialShadowLights = [];
+            const _artificialShadowLights = [];
+            const _origShadowMapRender = renderer.shadowMap.render.bind(renderer.shadowMap);
+            renderer.shadowMap.render = (lights, targetScene, targetCamera) => {
+                if (!renderer.shadowMap.enabled) return;
+                _celestialShadowLights.length = 0;
+                _artificialShadowLights.length = 0;
+                for (let i = 0; i < lights.length; i++) {
+                    const light = lights[i];
+                    if (csmDirectionalLightSet.has(light)) _celestialShadowLights.push(light);
+                    else _artificialShadowLights.push(light);
+                }
+                const rInfo = renderer.info.render;
+                const celCalls0 = rInfo.calls;
+                const celTris0 = rInfo.triangles;
+                const celT0 = performance.now();
+                if (_celestialShadowLights.length > 0) {
+                    _origShadowMapRender(_celestialShadowLights, targetScene, targetCamera);
+                }
+                passStats.celestialShadows.calls = rInfo.calls - celCalls0;
+                passStats.celestialShadows.triangles = rInfo.triangles - celTris0;
+                passStats.celestialShadows.ms = Math.round((performance.now() - celT0) * 100) / 100;
+                passStats.celestialShadows.enabled = Boolean(RENDER_DEBUG.celestialShadows);
+
+                const artCalls0 = rInfo.calls;
+                const artTris0 = rInfo.triangles;
+                const artT0 = performance.now();
+                if (_artificialShadowLights.length > 0) {
+                    _origShadowMapRender(_artificialShadowLights, targetScene, targetCamera);
+                }
+                passStats.artificialShadows.calls = rInfo.calls - artCalls0;
+                passStats.artificialShadows.triangles = rInfo.triangles - artTris0;
+                passStats.artificialShadows.ms = Math.round((performance.now() - artT0) * 100) / 100;
+                passStats.artificialShadows.enabled = Boolean(RENDER_DEBUG.artificialShadows);
+            };
             function setRenderDebug(overrides = {}) {
+                const prevInstancing = Boolean(RENDER_DEBUG.instancing);
+                const prevCellSize = Number(RENDER_DEBUG.renderBatchCellSize) || 32;
                 if (overrides && typeof overrides === 'object') {
                     Object.assign(RENDER_DEBUG, overrides);
+                }
+                if (typeof staticInstancingManager !== 'undefined') {
+                    const nextCellSize = Math.max(4, Number(RENDER_DEBUG.renderBatchCellSize) || 32);
+                    if (nextCellSize !== prevCellSize && RENDER_DEBUG.instancing) {
+                        staticInstancingManager.setCellSize(nextCellSize);
+                    }
+                    if (Boolean(RENDER_DEBUG.instancing) !== prevInstancing && typeof rebuildObjectVisualRepresentations === 'function') {
+                        rebuildObjectVisualRepresentations();
+                    }
                 }
                 const celestialOn = Boolean(RENDER_DEBUG.celestialShadows);
                 for (const light of [...csm.lights, ...moonCsm.lights]) {
@@ -4047,6 +4152,7 @@ uniform float uShadowMaxDist;
             const _camSweepBounds = { minX: 0, maxX: 0, minY: 0, maxY: 0, minZ: 0, maxZ: 0 };
             const _camArmDirVec = new THREE.Vector3();
             const _camTargetPosVec = new THREE.Vector3();
+            const _camForwardLookTarget = new THREE.Vector3();
             function updateCamera(dt = 0.016) {
                 // Release ground camera constraints when a descending player
                 // approaches the ground clamp. Once death is declared, return
@@ -4166,7 +4272,14 @@ uniform float uShadowMaxDist;
                     _camSweepBounds.maxY = _camSweepBox.max.y;
                     _camSweepBounds.minZ = _camSweepBox.min.z;
                     _camSweepBounds.maxZ = _camSweepBox.max.z;
-                    const colliders = clientCollisionSource.getColliders(_camSweepBounds);
+                    const camAvoidStart = performance.now();
+                    activeCpuScope = 'camera';
+                    let colliders;
+                    try {
+                        colliders = clientCollisionSource.getColliders(_camSweepBounds);
+                    } finally {
+                        activeCpuScope = 'idle';
+                    }
 
                     // A single sphere sweep down the camera arm determines how
                     // far the camera can sit. Retraction is immediate; only
@@ -4175,6 +4288,7 @@ uniform float uShadowMaxDist;
                         pivot, ideal, colliders, settings.collisionRadius,
                         settings.sweepStep, { allowInitialOverlap: true }
                     );
+                    streamingRuntimeStats.cpu.frame.cameraAvoidanceMs += performance.now() - camAvoidStart;
                     const targetLength = armHit.blocked
                         ? Math.max(0, armHit.distance - settings.collisionMargin)
                         : idealLength;
@@ -4214,12 +4328,12 @@ uniform float uShadowMaxDist;
                 const fwdX = -sinY * cosP;
                 const fwdY = sinP;
                 const fwdZ = -cosY * cosP;
-                const forwardLookTarget = new THREE.Vector3(
+                _camForwardLookTarget.set(
                     camX + fwdX * lookDist,
                     camY + fwdY * lookDist,
                     camZ + fwdZ * lookDist
                 );
-                camera.lookAt(forwardLookTarget);
+                camera.lookAt(_camForwardLookTarget);
             }
 
             function syncCameraAndAtmosphereRenderState(dt = 0) {
@@ -4272,7 +4386,32 @@ uniform float uShadowMaxDist;
             const customObjectModels = new Map();
             const objectsById = new Map();
             const occupiedCellToObject = new Map();
+            const collisionSpatialIndex = new ClientSpatialIndex({ cellSize: 4 });
+            const _spatialQueryOut = [];
+            const interactableSpatialIndex = new ClientSpatialIndex({ cellSize: 4 });
+            const _interactableQueryOut = [];
+            const _interactableQueryBounds = { minX: 0, maxX: 0, minY: 0, maxY: 0, minZ: 0, maxZ: 0 };
             const objectVisualMeshes = new Map();
+            const SHARED_OPAQUE_FADE_UNIFORM = { value: 1.0 };
+            const MAX_PROXY_POOL_PER_TYPE = 64;
+            const staticAssetTemplates = new Map();
+            const resolvedGltfScenes = new Map();
+            const pendingInstancingRegistrations = new Map();
+            const externalProxyPool = new Map();
+            const externalObjectProxies = new Map();
+            const objectBoundsCache = new Map();
+            const _instancedBoundsTmp = new THREE.Box3();
+            const _metricsFrustum = new THREE.Frustum();
+            const _metricsProjScreenMatrix = new THREE.Matrix4();
+            const staticInstancingManager = new StaticInstancingManager({
+                THREE,
+                scene,
+                cellSize: RENDER_DEBUG.renderBatchCellSize,
+                gridCellSize: GRID_CELL_SIZE,
+                syncLayers: syncRenderableLayers,
+                getObjectOffset: getObjectVisualOffset,
+            });
+            window.staticInstancingManager = staticInstancingManager;
             const worldStreaming = new WorldStreamingManager({
                 regionSize: STREAMING_CONFIG.regionSize,
                 verticalSliceHeight: STREAMING_CONFIG.verticalSliceHeight,
@@ -4304,13 +4443,100 @@ uniform float uShadowMaxDist;
                 lastServerMetrics: null,
                 lastFrameMs: 0,
                 avgFrameMs: 0,
+                p95FrameMs: 0,
+                p99FrameMs: 0,
                 spikeFrameMs: 0,
+                gcSpikeCount: 0,
+                lastUsedHeapBytes: 0,
                 recentFrameMs: [],
+                recentFrameHistory: [],
                 recentSpikeMaxMs: 0,
                 lastSpikeResetAt: performance.now(),
                 lastRenderCalls: 0,
                 lastRenderTriangles: 0,
                 passStats,
+                instancing: {
+                    enabled: Boolean(RENDER_DEBUG.instancing),
+                    logicalObjects: 0,
+                    instancedObjects: 0,
+                    conventionalObjects: 0,
+                    fadingProxyObjects: 0,
+                    culledObjects: 0,
+                    activeBatches: 0,
+                    visibleBatches: 0,
+                    culledBatches: 0,
+                    renderedInstances: 0,
+                    batchCreates: 0,
+                    batchDisposals: 0,
+                    instanceBufferUpdates: 0,
+                    batchMaintenanceMs: 0,
+                    estimatedInstanceBufferBytes: 0,
+                },
+                cpu: {
+                    frame: {
+                        physicsMs: 0,
+                        physicsBroadphaseMs: 0,
+                        physicsNarrowphaseMs: 0,
+                        physicsSubsteps: 0,
+                        physicsQueries: 0,
+                        cameraAvoidanceMs: 0,
+                        cameraQueries: 0,
+                        interactionTargetingMs: 0,
+                        broadphaseMs: 0,
+                        queries: 0,
+                        objectsExamined: 0,
+                        candidatesReturned: 0,
+                        colliderAllocations: 0,
+                    },
+                    lastFrame: {
+                        physicsMs: 0,
+                        physicsBroadphaseMs: 0,
+                        physicsNarrowphaseMs: 0,
+                        physicsSubsteps: 0,
+                        physicsQueries: 0,
+                        cameraAvoidanceMs: 0,
+                        cameraQueries: 0,
+                        interactionTargetingMs: 0,
+                        broadphaseMs: 0,
+                        queries: 0,
+                        objectsExamined: 0,
+                        candidatesReturned: 0,
+                        colliderAllocations: 0,
+                    },
+                    window: {
+                        frames: 0,
+                        physicsSubsteps: 0,
+                        physicsQueriesSum: 0,
+                        physicsMsSum: 0,
+                        physicsMsMax: 0,
+                        broadphaseMsSum: 0,
+                        broadphaseMsMax: 0,
+                        narrowphaseMsSum: 0,
+                        queriesSum: 0,
+                        objectsExaminedSum: 0,
+                        candidatesReturnedSum: 0,
+                        colliderAllocationsSum: 0,
+                        cameraMsSum: 0,
+                        cameraMsMax: 0,
+                        interactionMsSum: 0,
+                        interactionMsMax: 0,
+                        reconcileEvents: 0,
+                        reconcileMsSum: 0,
+                        reconcileMsMax: 0,
+                        replayedInputsSum: 0,
+                        reconcileQueriesSum: 0,
+                        reconcileAllocationsSum: 0,
+                    },
+                    lastReconcile: {
+                        ms: 0,
+                        replayedInputs: 0,
+                        queries: 0,
+                        broadphaseMs: 0,
+                        objectsExamined: 0,
+                        candidatesReturned: 0,
+                        colliderAllocations: 0,
+                    },
+                },
                 sceneNodes: {
                     totalNodes: 0,
                     visibleMeshes: 0,
@@ -4575,15 +4801,6 @@ uniform float uShadowMaxDist;
                 }
             }
 
-            function rotateHorizontalOffset([x, y, z], rotation = 0) {
-                let rotatedX = rotation >= 4 ? -x : x;
-                let rotatedZ = z;
-                for (let turn = 0; turn < rotation % 4; turn++) {
-                    [rotatedX, rotatedZ] = [-rotatedZ, rotatedX];
-                }
-                return [rotatedX, y, rotatedZ];
-            }
-
             const rotatedObjectCellsCache = new WeakMap();
             function getRotatedObjectCells(definition, rotation = 0) {
                 if (!rotatedObjectCellsCache.has(definition)) rotatedObjectCellsCache.set(definition, new Map());
@@ -4618,7 +4835,10 @@ uniform float uShadowMaxDist;
             function loadCustomObjectModel(definition) {
                 const assetUrl = definition.visual.assetUrl;
                 if (!customObjectModels.has(assetUrl)) {
-                    const modelPromise = customObjectLoader.loadAsync(assetUrl);
+                    const modelPromise = customObjectLoader.loadAsync(assetUrl).then((gltf) => {
+                        resolvedGltfScenes.set(assetUrl, gltf);
+                        return gltf;
+                    });
                     customObjectModels.set(assetUrl, modelPromise);
                     modelPromise.catch(() => {
                         if (customObjectModels.get(assetUrl) === modelPromise) customObjectModels.delete(assetUrl);
@@ -4670,6 +4890,142 @@ uniform float uShadowMaxDist;
                     }
                     previousOnAfterShadow?.call(this, renderingRenderer, object, camera, shadowCamera, geometry, depthMaterial, group);
                 };
+            }
+
+            function isCatalogInstancingEligible(definition) {
+                return Boolean(
+                    RENDER_DEBUG.instancing &&
+                    definition?.visual?.kind === 'gltf' &&
+                    !(definition.lights && definition.lights.length > 0) &&
+                    definition.interaction?.behavior !== 'door'
+                );
+            }
+
+            function ensureStaticTemplateForDefinition(definition) {
+                const assetUrl = definition?.visual?.assetUrl;
+                if (!assetUrl) return Promise.resolve(false);
+                if (staticAssetTemplates.has(assetUrl)) {
+                    return Promise.resolve(staticAssetTemplates.get(assetUrl));
+                }
+                return trackPendingAssetLoad(
+                    loadCustomObjectModel(definition).then((gltf) => {
+                        resolvedGltfScenes.set(assetUrl, gltf);
+                        if (!staticAssetTemplates.has(assetUrl)) {
+                            const tpl = extractStaticAssetTemplate(THREE, gltf, definition, {
+                                setupMaterial: setupCsmShadowMaterial,
+                                sharedOpaqueFadeUniform: SHARED_OPAQUE_FADE_UNIFORM,
+                            });
+                            staticAssetTemplates.set(assetUrl, tpl || false);
+                        }
+                        return staticAssetTemplates.get(assetUrl);
+                    }).catch(() => false)
+                );
+            }
+
+            function applyVisualGroupTransform(group, object, definition, rotation) {
+                const originX = object.gridX * GRID_CELL_SIZE;
+                const originY = object.gridY * GRID_CELL_SIZE;
+                const originZ = object.gridZ * GRID_CELL_SIZE;
+                const offset = rotateHorizontalOffset(getObjectVisualOffset(definition), rotation);
+                group.position.set(originX + offset[0], originY + offset[1], originZ + offset[2]);
+                group.rotation.y = -(rotation % 4) * Math.PI / 2;
+                group.scale.x = rotation >= 4 ? -1 : 1;
+            }
+
+            function buildNormalizedGltfProxyGroup(definition, gltf) {
+                const group = new THREE.Group();
+                const fadeUniform = { value: 1.0 };
+                group.userData.uObjectFade = fadeUniform;
+                group.userData.definitionId = definition.id;
+                const model = gltf.scene.clone(true);
+                model.scale.multiplyScalar(definition.visual.modelScale ?? 1);
+                model.updateMatrixWorld(true);
+                const modelBounds = new THREE.Box3().setFromObject(model);
+                if (!modelBounds.isEmpty() && !definition.visual.preserveModelOrigin) {
+                    const modelCenter = definition.visual.centerModel === false
+                        ? new THREE.Vector3(0, modelBounds.min.y, 0)
+                        : modelBounds.getCenter(new THREE.Vector3());
+                    if (definition.visual.centerModel !== false) {
+                        model.position.x -= modelCenter.x;
+                        model.position.z -= modelCenter.z;
+                    }
+                    model.position.y -= modelBounds.min.y;
+                }
+                model.traverse((node) => {
+                    if (!node.isMesh) return;
+                    node.userData.sharedCustomAssetGeometry = true;
+                    node.castShadow = true;
+                    node.receiveShadow = true;
+                    const sourceMaterials = Array.isArray(node.material) ? node.material : [node.material];
+                    const materials = sourceMaterials.map((sourceMaterial) => {
+                        const material = sourceMaterial.clone();
+                        material.fog = true;
+                        setupCsmShadowMaterial(material, fadeUniform);
+                        return material;
+                    });
+                    node.material = Array.isArray(node.material) ? materials : materials[0];
+                });
+                group.add(model);
+                return group;
+            }
+
+            function ensureExternalProxy(objectId, object, definition, { fade = 1.0, isFading = false } = {}) {
+                let group = externalObjectProxies.get(objectId);
+                if (!group) {
+                    const gltf = resolvedGltfScenes.get(definition.visual.assetUrl);
+                    if (!gltf) return null;
+                    let pool = externalProxyPool.get(definition.id);
+                    group = pool && pool.length > 0 ? pool.pop() : buildNormalizedGltfProxyGroup(definition, gltf);
+                    group.userData.objectId = objectId;
+                    group.userData.isAnchorObject = Boolean(definition.isAnchor);
+                    applyVisualGroupTransform(group, object, definition, object.rotation || 0);
+                    group.visible = true;
+                    group.userData.lastTransparentFadeState = null;
+                    externalObjectProxies.set(objectId, group);
+                    scene.add(group);
+                }
+                if (group.userData.uObjectFade) {
+                    group.userData.uObjectFade.value = fade;
+                }
+                const nextFadeState = isFading ? 'fading' : 'solid';
+                if (group.userData.lastTransparentFadeState !== nextFadeState) {
+                    group.userData.lastTransparentFadeState = nextFadeState;
+                    group.traverse((node) => {
+                        if (!node.isMesh || !node.material) return;
+                        node.userData.isFadingOut = isFading;
+                        const materials = Array.isArray(node.material) ? node.material : [node.material];
+                        for (const material of materials) {
+                            const targetTransparent = isFading || Boolean(material.userData.baseTransparent);
+                            if (material.transparent !== targetTransparent) {
+                                material.transparent = targetTransparent;
+                            }
+                        }
+                        syncRenderableLayers(node);
+                    });
+                }
+                return group;
+            }
+
+            function releaseExternalProxy(objectId) {
+                const group = externalObjectProxies.get(objectId);
+                if (!group) return;
+                externalObjectProxies.delete(objectId);
+                scene.remove(group);
+                unregisterTransparentSubtree(group);
+                if (group.userData.uObjectFade) group.userData.uObjectFade.value = 1.0;
+                group.userData.lastTransparentFadeState = null;
+                group.userData.objectId = null;
+                const defId = group.userData.definitionId;
+                let pool = defId ? externalProxyPool.get(defId) : null;
+                if (defId && (!pool || pool.length < MAX_PROXY_POOL_PER_TYPE)) {
+                    if (!pool) {
+                        pool = [];
+                        externalProxyPool.set(defId, pool);
+                    }
+                    pool.push(group);
+                } else {
+                    disposeVisualGroup(group);
+                }
             }
 
             function attachCustomObjectModel(group, definition, ghost = false) {
@@ -4858,6 +5214,52 @@ uniform float uShadowMaxDist;
 
             const _tempNearestVec = { x: 0, y: 0, z: 0 };
             function applyObjectDistanceVisibility(objectId, group, cameraPos) {
+                const object = objectsById.get(objectId);
+                const definition = object && objectDefinitions.get(object.type);
+                const boundsEntry = objectBoundsCache.get(objectId);
+
+                if (RENDER_DEBUG.instancing && staticInstancingManager.hasObject(objectId) && object && definition && boundsEntry) {
+                    const distance = distanceToBounds(cameraPos, boundsEntry.plainBounds);
+                    boundsEntry.distance = distance;
+                    const fade = FOG_CONFIG.enabled
+                        ? computeObjectFade(distance, FOG_CONFIG.fadeStart, FOG_CONFIG.cullDistance)
+                        : 1.0;
+                    boundsEntry.fade = fade;
+                    const isFading = fade > 0.002 && fade < 0.999;
+                    const isCulled = fade <= 0.002;
+                    if (streamingDebugEnabled && fade < 0.999) {
+                        nearestPointOnBounds(cameraPos, boundsEntry.plainBounds, _tempNearestVec);
+                        if (!boundsEntry.nearestPoint) boundsEntry.nearestPoint = new THREE.Vector3();
+                        boundsEntry.nearestPoint.set(_tempNearestVec.x, _tempNearestVec.y, _tempNearestVec.z);
+                    }
+                    const isPendingRemoval = pendingRemovalByObjectId.has(objectId);
+                    if (fade < 0.99 && highlightedObjectId === objectId) {
+                        updateObjectHighlight(null);
+                    }
+                    const isHighlighted = highlightedObjectId === objectId;
+                    const shouldBeVisible = !isPendingRemoval && !isCulled;
+
+                    if (!shouldBeVisible) {
+                        staticInstancingManager.setObjectActive(objectId, false);
+                        releaseExternalProxy(objectId);
+                    } else if (isHighlighted) {
+                        staticInstancingManager.setObjectActive(objectId, false);
+                        ensureExternalProxy(objectId, object, definition, { fade: 1.0, isFading: false });
+                    } else if (isFading) {
+                        staticInstancingManager.setObjectActive(objectId, false);
+                        ensureExternalProxy(objectId, object, definition, { fade, isFading: true });
+                    } else {
+                        releaseExternalProxy(objectId);
+                        staticInstancingManager.setObjectActive(objectId, true);
+                    }
+
+                    const visState = boundsEntry._visState;
+                    visState.visible = shouldBeVisible;
+                    visState.fading = isFading;
+                    visState.culled = isCulled;
+                    return visState;
+                }
+
                 if (!group) return { visible: false, fading: false, culled: false, distance: Infinity, fade: 0 };
                 const worldBounds = (!group.userData.worldBounds || group.userData.worldBounds.isEmpty() || group.userData.boundsDirty)
                     ? updateObjectWorldBounds(group)
@@ -4867,6 +5269,10 @@ uniform float uShadowMaxDist;
                     minY: worldBounds.min.y, maxY: worldBounds.max.y,
                     minZ: worldBounds.min.z, maxZ: worldBounds.max.z,
                 });
+                if (boundsEntry) {
+                    boundsEntry.worldBounds.copy(worldBounds);
+                    boundsEntry.plainBounds = plainBounds;
+                }
 
                 const distance = distanceToBounds(cameraPos, plainBounds);
                 group.userData.boundsDistance = distance;
@@ -4875,6 +5281,10 @@ uniform float uShadowMaxDist;
                     ? computeObjectFade(distance, FOG_CONFIG.fadeStart, FOG_CONFIG.cullDistance)
                     : 1.0;
                 group.userData.fade = fade;
+                if (boundsEntry) {
+                    boundsEntry.distance = distance;
+                    boundsEntry.fade = fade;
+                }
                 if (group.userData.uObjectFade) {
                     group.userData.uObjectFade.value = fade;
                 }
@@ -4893,6 +5303,7 @@ uniform float uShadowMaxDist;
                     nearestPointOnBounds(cameraPos, plainBounds, _tempNearestVec);
                     if (!group.userData.nearestPoint) group.userData.nearestPoint = new THREE.Vector3();
                     group.userData.nearestPoint.set(_tempNearestVec.x, _tempNearestVec.y, _tempNearestVec.z);
+                    if (boundsEntry) boundsEntry.nearestPoint = group.userData.nearestPoint;
                 }
                 const isPendingRemoval = pendingRemovalByObjectId.has(objectId);
                 const shouldBeVisible = !isPendingRemoval && !isCulled;
@@ -4926,6 +5337,11 @@ uniform float uShadowMaxDist;
                 }
 
                 const visState = group.userData._visState || (group.userData._visState = { visible: false, fading: false, culled: false });
+                if (boundsEntry) {
+                    boundsEntry._visState.visible = shouldBeVisible;
+                    boundsEntry._visState.fading = isFading;
+                    boundsEntry._visState.culled = isCulled;
+                }
                 visState.visible = shouldBeVisible;
                 visState.fading = isFading;
                 visState.culled = isCulled;
@@ -4946,7 +5362,8 @@ uniform float uShadowMaxDist;
                     let visibleCount = 0;
                     let fadingCount = 0;
                     let culledCount = 0;
-                    for (const [objectId, group] of objectVisualMeshes) {
+                    for (const objectId of objectsById.keys()) {
+                        const group = objectVisualMeshes.get(objectId) || null;
                         const status = applyObjectDistanceVisibility(objectId, group, camera.position);
                         if (status.culled) culledCount++;
                         else if (status.visible) visibleCount++;
@@ -4968,10 +5385,9 @@ uniform float uShadowMaxDist;
                     let fadingCount = streamingRuntimeStats.fadingObjectCount;
                     let culledCount = streamingRuntimeStats.culledObjectCount;
                     for (const objectId of visibilityDirtyObjectIds) {
-                        const group = objectVisualMeshes.get(objectId);
-                        if (!group) continue;
-                        const prev = group.userData._visState;
-                        if (prev) {
+                        const group = objectVisualMeshes.get(objectId) || null;
+                        const prev = group ? group.userData._visState : objectBoundsCache.get(objectId)?._visState;
+                        if (prev && (group || staticInstancingManager.hasObject(objectId))) {
                             if (prev.culled) culledCount--;
                             else if (prev.visible) visibleCount--;
                             if (prev.fading) fadingCount--;
@@ -4986,6 +5402,7 @@ uniform float uShadowMaxDist;
                     streamingRuntimeStats.fadingObjectCount = Math.max(0, fadingCount);
                     streamingRuntimeStats.culledObjectCount = Math.max(0, culledCount);
                 }
+                staticInstancingManager.flushDirtyUpdates();
                 streamingRuntimeStats.lastVisibilityUpdateMs = Math.max(0, performance.now() - started);
             }
 
@@ -5004,42 +5421,177 @@ uniform float uShadowMaxDist;
                 return group;
             }
 
-            function addObject(object, { optimistic = false, visualOnly = false } = {}) {
-                const definition = objectDefinitions.get(object.type);
-                if (!definition || objectsById.has(object.id)) return;
-                const rotation = Number.isInteger(object.rotation) ? ((object.rotation % 8) + 8) % 8 : 0;
+            function createConventionalObjectVisualGroup(storedObject, definition, worldBounds, plainBounds) {
+                const rotation = storedObject.rotation || 0;
                 const fadeUniform = { value: 1.0 };
                 const group = makePlaceholderObject(definition, fadeUniform);
-                const origin = new THREE.Vector3(object.gridX * GRID_CELL_SIZE, object.gridY * GRID_CELL_SIZE, object.gridZ * GRID_CELL_SIZE);
-                group.position.copy(origin).add(new THREE.Vector3(...rotateHorizontalOffset(getObjectVisualOffset(definition), rotation)));
-                group.rotation.y = -(rotation % 4) * Math.PI / 2;
-                group.scale.x = rotation >= 4 ? -1 : 1;
-                group.userData.objectId = object.id;
+                applyVisualGroupTransform(group, storedObject, definition, rotation);
+                group.userData.objectId = storedObject.id;
                 group.userData.isAnchorObject = Boolean(definition.isAnchor);
-                group.userData.worldBounds = computeObjectCatalogWorldBounds(object, definition);
-                group.userData.plainBounds = {
-                    minX: group.userData.worldBounds.min.x, maxX: group.userData.worldBounds.max.x,
-                    minY: group.userData.worldBounds.min.y, maxY: group.userData.worldBounds.max.y,
-                    minZ: group.userData.worldBounds.min.z, maxZ: group.userData.worldBounds.max.z,
-                };
+                group.userData.worldBounds = worldBounds.clone();
+                group.userData.plainBounds = { ...plainBounds };
                 group.userData.boundsDirty = false;
                 scene.add(group);
                 addCatalogLights(group, definition);
                 if (definition.interaction) {
                     group.updateWorldMatrix(true, false);
                     const targetOffset = definition.interaction.targetOffset || definition.interaction.promptOffset || [0, 0, 0];
-                    const promptOffset = definition.interaction.promptOffset || (object.type === 'door' ? [0, 0.95, 0] : [0, 1, 0]);
+                    const promptOffset = definition.interaction.promptOffset || (storedObject.type === 'door' ? [0, 0.95, 0] : [0, 1, 0]);
                     group.userData.interactionTargetPoint = group.localToWorld(new THREE.Vector3(...targetOffset));
                     group.userData.interactionPromptPosition = group.localToWorld(new THREE.Vector3(...promptOffset));
                 }
-                objectVisualMeshes.set(object.id, group);
-                objectsById.set(object.id, { ...object, rotation, doorOpen: Boolean(object.doorOpen) });
+                objectVisualMeshes.set(storedObject.id, group);
                 if (definition.visual.kind === 'gltf') attachCustomObjectModel(group, definition);
                 else updateObjectWorldBounds(group);
+                return group;
+            }
+
+            function bindInstancedObjectWithTemplate(storedObject, definition, template, { optimistic = false } = {}) {
+                const boundsEntry = objectBoundsCache.get(storedObject.id);
+                if (!boundsEntry || !template) return false;
+                if (computeInstancedObjectBounds(storedObject, definition, template, GRID_CELL_SIZE, getObjectVisualOffset, boundsEntry.worldBounds)) {
+                    const wb = boundsEntry.worldBounds;
+                    boundsEntry.plainBounds.minX = wb.min.x; boundsEntry.plainBounds.maxX = wb.max.x;
+                    boundsEntry.plainBounds.minY = wb.min.y; boundsEntry.plainBounds.maxY = wb.max.y;
+                    boundsEntry.plainBounds.minZ = wb.min.z; boundsEntry.plainBounds.maxZ = wb.max.z;
+                }
+                staticInstancingManager.registerObject(storedObject, definition, template, boundsEntry.plainBounds, { active: false });
+                if (!optimistic) {
+                    worldStreaming.trackObject(storedObject.id, boundsEntry.plainBounds, { force: true, focus: camera.position });
+                }
+                visibilityDirtyObjectIds.add(storedObject.id);
+                return true;
+            }
+
+            function flushPendingInstancingTemplateForUrl(assetUrl, template) {
+                const waitingIds = pendingInstancingRegistrations.get(assetUrl);
+                if (!waitingIds) return;
+                pendingInstancingRegistrations.delete(assetUrl);
+                for (const id of waitingIds) {
+                    const obj = objectsById.get(id);
+                    const def = obj && objectDefinitions.get(obj.type);
+                    const entry = objectBoundsCache.get(id);
+                    if (!obj || !def || !entry) continue;
+                    if (RENDER_DEBUG.instancing && template) {
+                        bindInstancedObjectWithTemplate(obj, def, template, { optimistic: id.startsWith('pending-') });
+                    } else if (!objectVisualMeshes.has(id)) {
+                        createConventionalObjectVisualGroup(obj, def, entry.worldBounds, entry.plainBounds);
+                        visibilityDirtyObjectIds.add(id);
+                    }
+                }
+                visibilityNeedsFullUpdate = true;
+                updateStreamedObjectVisibility();
+            }
+
+            function rebuildObjectVisualRepresentations() {
+                if (highlightedObjectId) updateObjectHighlight(null);
+                staticInstancingManager.clear();
+                for (const id of [...externalObjectProxies.keys()]) releaseExternalProxy(id);
+                for (const [id, group] of objectVisualMeshes) {
+                    activeAnimationGroups.delete(group);
+                    group.userData.animationMixer?.stopAllAction();
+                    scene.remove(group);
+                    group.userData.customAssetLoadToken = null;
+                    disposeVisualGroup(group);
+                }
+                objectVisualMeshes.clear();
+                pendingInstancingRegistrations.clear();
+
+                for (const [id, obj] of objectsById) {
+                    const def = objectDefinitions.get(obj.type);
+                    const entry = objectBoundsCache.get(id);
+                    if (!def || !entry) continue;
+                    if (isCatalogInstancingEligible(def)) {
+                        const assetUrl = def.visual.assetUrl;
+                        const tpl = staticAssetTemplates.get(assetUrl);
+                        if (tpl) {
+                            bindInstancedObjectWithTemplate(obj, def, tpl, { optimistic: id.startsWith('pending-') });
+                        } else if (tpl === false) {
+                            createConventionalObjectVisualGroup(obj, def, entry.worldBounds, entry.plainBounds);
+                        } else {
+                            let set = pendingInstancingRegistrations.get(assetUrl);
+                            if (!set) {
+                                set = new Set();
+                                pendingInstancingRegistrations.set(assetUrl, set);
+                                ensureStaticTemplateForDefinition(def).then((loadedTpl) => {
+                                    flushPendingInstancingTemplateForUrl(assetUrl, loadedTpl);
+                                });
+                            }
+                            set.add(id);
+                        }
+                    } else {
+                        createConventionalObjectVisualGroup(obj, def, entry.worldBounds, entry.plainBounds);
+                    }
+                }
+                visibilityNeedsFullUpdate = true;
+                updateStreamedObjectVisibility();
+            }
+
+            function addObject(object, { optimistic = false, visualOnly = false } = {}) {
+                const definition = objectDefinitions.get(object.type);
+                if (!definition || objectsById.has(object.id)) return;
+                const rotation = Number.isInteger(object.rotation) ? ((object.rotation % 8) + 8) % 8 : 0;
+                const origin = new THREE.Vector3(object.gridX * GRID_CELL_SIZE, object.gridY * GRID_CELL_SIZE, object.gridZ * GRID_CELL_SIZE);
+                const worldBounds = computeObjectCatalogWorldBounds(object, definition);
+                const plainBounds = {
+                    minX: worldBounds.min.x, maxX: worldBounds.max.x,
+                    minY: worldBounds.min.y, maxY: worldBounds.max.y,
+                    minZ: worldBounds.min.z, maxZ: worldBounds.max.z,
+                };
+                objectBoundsCache.set(object.id, {
+                    worldBounds,
+                    plainBounds,
+                    fade: 1,
+                    distance: 0,
+                    nearestPoint: null,
+                    _visState: { visible: false, fading: false, culled: false },
+                });
+                const storedObject = { ...object, rotation, doorOpen: Boolean(object.doorOpen) };
+                objectsById.set(object.id, storedObject);
+                registerObjectCollisionSpatial(storedObject, definition);
+
+                let group = null;
+                if (isCatalogInstancingEligible(definition)) {
+                    const assetUrl = definition.visual.assetUrl;
+                    const cachedTemplate = staticAssetTemplates.get(assetUrl);
+                    if (cachedTemplate) {
+                        bindInstancedObjectWithTemplate(storedObject, definition, cachedTemplate, { optimistic });
+                    } else if (cachedTemplate === false) {
+                        group = createConventionalObjectVisualGroup(storedObject, definition, worldBounds, plainBounds);
+                    } else {
+                        let waitingSet = pendingInstancingRegistrations.get(assetUrl);
+                        if (!waitingSet) {
+                            waitingSet = new Set();
+                            pendingInstancingRegistrations.set(assetUrl, waitingSet);
+                            ensureStaticTemplateForDefinition(definition).then((tpl) => {
+                                flushPendingInstancingTemplateForUrl(assetUrl, tpl);
+                            });
+                        }
+                        waitingSet.add(object.id);
+                    }
+                } else {
+                    group = createConventionalObjectVisualGroup(storedObject, definition, worldBounds, plainBounds);
+                }
+
+                if (group && definition.interaction && getInteractable(storedObject) && group.userData.interactionTargetPoint) {
+                    const tp = group.userData.interactionTargetPoint;
+                    interactableSpatialIndex.upsert(
+                        object.id,
+                        {
+                            minX: tp.x - 0.05,
+                            maxX: tp.x + 0.05,
+                            minY: tp.y - 0.05,
+                            maxY: tp.y + 0.05,
+                            minZ: tp.z - 0.05,
+                            maxZ: tp.z + 0.05,
+                        },
+                        { object: storedObject, group }
+                    );
+                }
                 applyObjectDistanceVisibility(object.id, group, camera.position);
                 visibilityDirtyObjectIds.add(object.id);
                 if (!optimistic) {
-                    worldStreaming.trackObject(object.id, group.userData.plainBounds, { force: true, focus: camera.position });
+                    worldStreaming.trackObject(object.id, plainBounds, { force: true, focus: camera.position });
                 }
                 if (definition.isAnchor && !optimistic) {
                     const rayProxy = new THREE.Mesh(
@@ -5069,6 +5621,10 @@ uniform float uShadowMaxDist;
                 if (!object) return;
                 const group = objectVisualMeshes.get(objectId);
                 if (group) group.visible = !pending;
+                if (pending) {
+                    staticInstancingManager.setObjectActive(objectId, false);
+                    releaseExternalProxy(objectId);
+                }
                 visibilityDirtyObjectIds.add(objectId);
             }
 
@@ -5230,14 +5786,21 @@ uniform float uShadowMaxDist;
                 if (!object) return;
                 if (highlightedObjectId === objectId) updateObjectHighlight(null);
                 const definition = objectDefinitions.get(object.type);
+                const assetUrl = definition?.visual?.assetUrl;
+                if (assetUrl) pendingInstancingRegistrations.get(assetUrl)?.delete(objectId);
+                const boundsEntry = objectBoundsCache.get(objectId);
                 const group = objectVisualMeshes.get(objectId);
+                const prev = group ? group.userData._visState : boundsEntry?._visState;
+                if (prev && (group || staticInstancingManager.hasObject(objectId))) {
+                    if (prev.culled) streamingRuntimeStats.culledObjectCount = Math.max(0, streamingRuntimeStats.culledObjectCount - 1);
+                    else if (prev.visible) streamingRuntimeStats.visibleObjectCount = Math.max(0, streamingRuntimeStats.visibleObjectCount - 1);
+                    if (prev.fading) streamingRuntimeStats.fadingObjectCount = Math.max(0, streamingRuntimeStats.fadingObjectCount - 1);
+                }
+                releaseExternalProxy(objectId);
+                staticInstancingManager.unregisterObject(objectId);
+                staticInstancingManager.flushDirtyUpdates();
+                objectBoundsCache.delete(objectId);
                 if (group) {
-                    const prev = group.userData._visState;
-                    if (prev) {
-                        if (prev.culled) streamingRuntimeStats.culledObjectCount = Math.max(0, streamingRuntimeStats.culledObjectCount - 1);
-                        else if (prev.visible) streamingRuntimeStats.visibleObjectCount = Math.max(0, streamingRuntimeStats.visibleObjectCount - 1);
-                        if (prev.fading) streamingRuntimeStats.fadingObjectCount = Math.max(0, streamingRuntimeStats.fadingObjectCount - 1);
-                    }
                     activeAnimationGroups.delete(group);
                     group.userData.animationMixer?.stopAllAction();
                     scene.remove(group);
@@ -5256,6 +5819,8 @@ uniform float uShadowMaxDist;
                     const key = blockKey(object.gridX + dx, object.gridY + dy, object.gridZ + dz);
                     if (occupiedCellToObject.get(key) === objectId) occupiedCellToObject.delete(key);
                 }
+                collisionSpatialIndex.remove(objectId);
+                interactableSpatialIndex.remove(objectId);
                 objectsById.delete(objectId);
             }
 
@@ -5479,6 +6044,16 @@ uniform float uShadowMaxDist;
 
             function clearObjects() {
                 for (const id of [...objectsById.keys()]) deleteObject(id);
+                staticInstancingManager.clear();
+                for (const id of [...externalObjectProxies.keys()]) releaseExternalProxy(id);
+                for (const pool of externalProxyPool.values()) {
+                    for (const proxy of pool) disposeVisualGroup(proxy);
+                }
+                externalProxyPool.clear();
+                pendingInstancingRegistrations.clear();
+                objectBoundsCache.clear();
+                collisionSpatialIndex.clear();
+                interactableSpatialIndex.clear();
                 for (const queue of pendingDoorInteractions.values()) {
                     for (const request of queue.requests) clearTimeout(request.timeoutId);
                 }
@@ -5493,12 +6068,27 @@ uniform float uShadowMaxDist;
             let highlightedObjectColors = [];
             function updateObjectHighlight(nextObjectId) {
                 if (highlightedObjectId === nextObjectId) return;
+                const prevObjectId = highlightedObjectId;
                 for (const { material, color } of highlightedObjectColors) {
                     material.color.copy(color);
                 }
                 highlightedObjectColors = [];
                 highlightedObjectId = nextObjectId;
-                const group = nextObjectId ? objectVisualMeshes.get(nextObjectId) : null;
+                if (prevObjectId && staticInstancingManager.hasObject(prevObjectId)) {
+                    applyObjectDistanceVisibility(prevObjectId, null, camera.position);
+                    staticInstancingManager.flushDirtyUpdates();
+                }
+
+                let group = nextObjectId ? objectVisualMeshes.get(nextObjectId) : null;
+                if (!group && nextObjectId && staticInstancingManager.hasObject(nextObjectId)) {
+                    const obj = objectsById.get(nextObjectId);
+                    const def = obj && objectDefinitions.get(obj.type);
+                    if (obj && def) {
+                        staticInstancingManager.setObjectActive(nextObjectId, false);
+                        staticInstancingManager.flushDirtyUpdates();
+                        group = ensureExternalProxy(nextObjectId, obj, def, { fade: 1.0, isFading: false });
+                    }
+                }
                 removeOutlinePass.selectedObjects = group ? [group] : [];
                 const outlineColor = group?.userData.isAnchorObject ? 0xff3333 : 0xffffff;
                 removeOutlinePass.visibleEdgeColor.setHex(outlineColor);
@@ -5515,41 +6105,6 @@ uniform float uShadowMaxDist;
                 });
             }
 
-            function makeClientCollider(part, origin, rotation = 0, object = null) {
-                if (part.shape === 'hingedBox') {
-                    const flipped = rotation >= 4;
-                    const objectYaw = -(rotation % 4) * Math.PI / 2;
-                    const doorOpenAngle = part.openAngle * getDoorOpenAmount(object) * (flipped ? -1 : 1);
-                    const yaw = objectYaw + doorOpenAngle;
-                    const [hingeX, hingeY, hingeZ] = rotateHorizontalOffset(part.hinge, rotation);
-                    const [offsetX, offsetY, offsetZ] = part.centerOffset;
-                    const mirroredOffsetX = flipped ? -offsetX : offsetX;
-                    const x = origin[0] + hingeX + Math.cos(yaw) * mirroredOffsetX + Math.sin(yaw) * offsetZ;
-                    const y = origin[1] + hingeY + offsetY;
-                    const z = origin[2] + hingeZ - Math.sin(yaw) * mirroredOffsetX + Math.cos(yaw) * offsetZ;
-                    const [hx, hy, hz] = part.halfExtents;
-                    const extentX = Math.abs(Math.cos(yaw)) * hx + Math.abs(Math.sin(yaw)) * hz;
-                    const extentZ = Math.abs(Math.sin(yaw)) * hx + Math.abs(Math.cos(yaw)) * hz;
-                    return { shape: 'orientedBox', x, y, z, yaw, halfExtents: part.halfExtents,
-                        isDoorPanel: true, isDoorOpen: Boolean(object?.doorOpen),
-                        minX: x - extentX, maxX: x + extentX, minY: y - hy, maxY: y + hy,
-                        minZ: z - extentZ, maxZ: z + extentZ };
-                }
-                const [xOffset, yOffset, zOffset] = rotateHorizontalOffset(part.center, rotation);
-                const [x, y, z] = [xOffset + origin[0], yOffset + origin[1], zOffset + origin[2]];
-                if (part.shape === 'box') {
-                    const [hx, hy, hz] = rotation % 2
-                        ? [part.halfExtents[2], part.halfExtents[1], part.halfExtents[0]]
-                        : part.halfExtents;
-                    return { shape: 'box', minX: x - hx, maxX: x + hx, minY: y - hy, maxY: y + hy, minZ: z - hz, maxZ: z + hz };
-                }
-                if (part.shape === 'sphere') return { shape: 'sphere', x, y, z, radius: part.radius,
-                    minX: x-part.radius, maxX: x+part.radius, minY: y-part.radius, maxY: y+part.radius, minZ: z-part.radius, maxZ: z+part.radius };
-                if (part.shape === 'cylinder') return { shape: 'cylinder', x, z, radius: part.radius,
-                    minX: x-part.radius, maxX: x+part.radius, minY: origin[1]+part.minY, maxY: origin[1]+part.maxY, minZ: z-part.radius, maxZ: z+part.radius };
-                return null;
-            }
-
             function getDoorOpenAmount(object) {
                 if (!hasDoorBehavior(object)) return 0;
                 const group = objectVisualMeshes.get(object.id);
@@ -5561,24 +6116,63 @@ uniform float uShadowMaxDist;
                 return group.userData.doorActiveKind === 'close' ? 1 - progress : progress;
             }
 
+            let activeCpuScope = 'idle';
+            function resetCpuProfileWindow() {
+                const w = streamingRuntimeStats.cpu.window;
+                for (const key of Object.keys(w)) w[key] = 0;
+                streamingRuntimeStats.gcSpikeCount = 0;
+                streamingRuntimeStats.recentFrameHistory.length = 0;
+                streamingRuntimeStats.p95FrameMs = 0;
+                streamingRuntimeStats.p99FrameMs = 0;
+            }
+            window.resetCpuProfileWindow = resetCpuProfileWindow;
+
+            function registerObjectCollisionSpatial(object, definition) {
+                if (!object || !definition) return;
+                const record = buildObjectCollisionRecord(object, definition, GRID_CELL_SIZE);
+                if (!record) {
+                    collisionSpatialIndex.remove(object.id);
+                    return;
+                }
+                collisionSpatialIndex.upsert(object.id, record.envelope, record);
+            }
+
+            const _colliderQueryCenter = { x: 0, y: 0, z: 0 };
             const clientCollisionSource = {
                 getColliders(bounds) {
-                    const center = {
-                        x: (bounds.minX + bounds.maxX) * 0.5,
-                        y: (bounds.minY + bounds.maxY) * 0.5,
-                        z: (bounds.minZ + bounds.maxZ) * 0.5,
-                    };
-                    const found = worldStreaming.getUnloadedRegionBarriers(bounds, center);
-                    for (const object of objectsById.values()) {
-                        const def = objectDefinitions.get(object.type);
-                        const origin = [object.gridX * GRID_CELL_SIZE, object.gridY * GRID_CELL_SIZE, object.gridZ * GRID_CELL_SIZE];
-                        for (const part of def.colliders || []) {
-                            const collider = makeClientCollider(part, origin, object.rotation || 0, object);
-                            if (collider && bounds.maxX >= collider.minX && bounds.minX <= collider.maxX && bounds.maxY >= collider.minY && bounds.minY <= collider.maxY && bounds.maxZ >= collider.minZ && bounds.minZ <= collider.maxZ) {
-                                collider.objectType = object.type;
-                                collider.objectId = object.id;
-                                found.push(collider);
-                            }
+                    const startedAt = performance.now();
+                    _colliderQueryCenter.x = (bounds.minX + bounds.maxX) * 0.5;
+                    _colliderQueryCenter.y = (bounds.minY + bounds.maxY) * 0.5;
+                    _colliderQueryCenter.z = (bounds.minZ + bounds.maxZ) * 0.5;
+                    const found = worldStreaming.getUnloadedRegionBarriers(bounds, _colliderQueryCenter);
+                    collisionSpatialIndex.queryBounds(bounds, _spatialQueryOut);
+                    const objectsExamined = _spatialQueryOut.length;
+                    let colliderAllocations = found.length;
+                    for (let i = 0; i < _spatialQueryOut.length; i++) {
+                        const record = _spatialQueryOut[i].payload;
+                        colliderAllocations += appendRecordCollidersInBounds(record, bounds, found, getDoorOpenAmount);
+                    }
+                    const elapsedMs = performance.now() - startedAt;
+                    const candidatesReturned = found.length;
+                    if (activeCpuScope === 'reconcile') {
+                        const rec = streamingRuntimeStats.cpu.lastReconcile;
+                        rec.queries++;
+                        rec.broadphaseMs += elapsedMs;
+                        rec.objectsExamined += objectsExamined;
+                        rec.candidatesReturned += candidatesReturned;
+                        rec.colliderAllocations += colliderAllocations;
+                    } else {
+                        const f = streamingRuntimeStats.cpu.frame;
+                        f.queries++;
+                        f.broadphaseMs += elapsedMs;
+                        f.objectsExamined += objectsExamined;
+                        f.candidatesReturned += candidatesReturned;
+                        f.colliderAllocations += colliderAllocations;
+                        if (activeCpuScope === 'physics') {
+                            f.physicsQueries++;
+                            f.physicsBroadphaseMs += elapsedMs;
+                        } else if (activeCpuScope === 'camera') {
+                            f.cameraQueries++;
                         }
                     }
                     return found;
@@ -5760,10 +6354,11 @@ uniform float uShadowMaxDist;
                     streamingDebugGroup.add(box);
                 }
 
-                for (const [, group] of objectVisualMeshes) {
-                    const b = group.userData.worldBounds;
+                for (const [objectId, boundsEntry] of objectBoundsCache) {
+                    const group = objectVisualMeshes.get(objectId);
+                    const b = group?.userData.worldBounds || boundsEntry.worldBounds;
                     if (!b || b.isEmpty()) continue;
-                    const fade = group.userData.fade ?? 1;
+                    const fade = group ? (group.userData.fade ?? 1) : (boundsEntry.fade ?? 1);
                     const mat = fade <= 0.002 ? streamingDebugMats.boundsCulled
                         : fade < 0.999 ? streamingDebugMats.boundsFading
                         : streamingDebugMats.boundsVisible;
@@ -5775,9 +6370,10 @@ uniform float uShadowMaxDist;
                     syncRenderableLayers(box);
                     streamingDebugGroup.add(box);
 
-                    if (fade < 0.999 && group.userData.nearestPoint) {
+                    const np = group?.userData.nearestPoint || boundsEntry.nearestPoint;
+                    if (fade < 0.999 && np) {
                         const marker = new THREE.Mesh(streamingDebugPointGeom, streamingDebugMats.nearestPoint);
-                        marker.position.copy(group.userData.nearestPoint);
+                        marker.position.copy(np);
                         marker.userData.excludeFromContours = true;
                         marker.renderOrder = 21;
                         syncRenderableLayers(marker);
@@ -7302,6 +7898,46 @@ uniform float uShadowMaxDist;
                 updateHudPlayers();
             });
 
+            const _reconcileQueryBounds = { minX: 0, maxX: 0, minY: 0, maxY: 0, minZ: 0, maxZ: 0 };
+            const _reconcileFiltered = [];
+            let _reconcileCachedCandidates = null;
+            const _reconcileReplaySource = {
+                getColliders(subBounds) {
+                    if (subBounds.minX < _reconcileQueryBounds.minX || subBounds.maxX > _reconcileQueryBounds.maxX ||
+                        subBounds.minY < _reconcileQueryBounds.minY || subBounds.maxY > _reconcileQueryBounds.maxY ||
+                        subBounds.minZ < _reconcileQueryBounds.minZ || subBounds.maxZ > _reconcileQueryBounds.maxZ) {
+                        return clientCollisionSource.getColliders(subBounds);
+                    }
+                    _reconcileFiltered.length = 0;
+                    const candidates = _reconcileCachedCandidates;
+                    const bMinX = subBounds.minX, bMaxX = subBounds.maxX;
+                    const bMinY = subBounds.minY, bMaxY = subBounds.maxY;
+                    const bMinZ = subBounds.minZ, bMaxZ = subBounds.maxZ;
+                    for (let i = 0; i < candidates.length; i++) {
+                        const c = candidates[i];
+                        if (bMaxX >= c.minX && bMinX <= c.maxX &&
+                            bMaxY >= c.minY && bMinY <= c.maxY &&
+                            bMaxZ >= c.minZ && bMinZ <= c.maxZ) {
+                            _reconcileFiltered.push(c);
+                        }
+                    }
+                    return _reconcileFiltered;
+                },
+            };
+
+            function copyPhysicsState(dst, src) {
+                dst.position.x = src.position.x;
+                dst.position.y = src.position.y;
+                dst.position.z = src.position.z;
+                dst.velocity.x = src.velocity.x;
+                dst.velocity.y = src.velocity.y;
+                dst.velocity.z = src.velocity.z;
+                dst.grounded = src.grounded;
+                dst.lastGroundedTime = src.lastGroundedTime;
+                dst.jumpBufferTime = src.jumpBufferTime;
+                dst.jumpWasPressed = !!src.jumpWasPressed;
+            }
+
             // --- Movement snapshots (server-authoritative physics) ---
             socket.on('movement_snapshot', (data) => {
                 for (const update of data.players) {
@@ -7332,23 +7968,66 @@ uniform float uShadowMaxDist;
                         const oldPredZ = predictedState.position.z;
 
                         // 3. Start from authoritative state.
-                        predictedState = clonePhysicsState(serverState);
+                        if (predictedState) copyPhysicsState(predictedState, serverState);
+                        else predictedState = clonePhysicsState(serverState);
                         lastAckedSeq = Math.max(lastAckedSeq, update.lastProcessedSeq ?? -1);
 
                         // 4. Discard acknowledged inputs, replay unacknowledged ones.
-                        while (inputHistory.length > 0 && inputHistory[0].seq <= lastAckedSeq) {
-                            inputHistory.shift();
+                        let ackCount = 0;
+                        while (ackCount < inputHistory.length && inputHistory[ackCount].seq <= lastAckedSeq) {
+                            ackCount++;
                         }
+                        if (ackCount > 0) inputHistory.splice(0, ackCount);
 
                         // 5. Replay remaining inputs to reconstruct predicted state.
+                        const reconcileStartedAt = performance.now();
+                        const recStats = streamingRuntimeStats.cpu.lastReconcile;
+                        recStats.queries = 0;
+                        recStats.broadphaseMs = 0;
+                        recStats.objectsExamined = 0;
+                        recStats.candidatesReturned = 0;
+                        recStats.colliderAllocations = 0;
+                        recStats.replayedInputs = inputHistory.length;
                         let replayTime = Number.isFinite(update.simTime)
                             ? update.simTime
                             : clientSimTime - inputHistory.length * PHYSICS_DT;
                         if (Number.isFinite(update.simTime)) clientSimTime = update.simTime;
-                        for (const inp of inputHistory) {
-                            replayTime += PHYSICS_DT;
-                            physicsStep(predictedState, inp, clientCollisionSource, PC, PHYSICS_DT, replayTime);
+                        activeCpuScope = 'reconcile';
+                        try {
+                            const replayCount = inputHistory.length;
+                            if (replayCount > 0) {
+                                let replayCollisionSource = clientCollisionSource;
+                                if (replayCount > 1) {
+                                    const r = PC.capsuleRadius;
+                                    const hh = window.Physics.capsuleHalfHeight(PC);
+                                    const travelXZ = PC.moveSpeed * PHYSICS_DT * replayCount + 1.5;
+                                    const travelY = PC.terminalVelocity * PHYSICS_DT * replayCount + 1.5;
+                                    _reconcileQueryBounds.minX = Math.min(serverState.position.x, oldPredX) - r - travelXZ;
+                                    _reconcileQueryBounds.maxX = Math.max(serverState.position.x, oldPredX) + r + travelXZ;
+                                    _reconcileQueryBounds.minY = Math.min(serverState.position.y, oldPredY) - hh - travelY;
+                                    _reconcileQueryBounds.maxY = Math.max(serverState.position.y, oldPredY) + hh + travelY;
+                                    _reconcileQueryBounds.minZ = Math.min(serverState.position.z, oldPredZ) - r - travelXZ;
+                                    _reconcileQueryBounds.maxZ = Math.max(serverState.position.z, oldPredZ) + r + travelXZ;
+                                    _reconcileCachedCandidates = clientCollisionSource.getColliders(_reconcileQueryBounds);
+                                    replayCollisionSource = _reconcileReplaySource;
+                                }
+                                for (let i = 0; i < replayCount; i++) {
+                                    replayTime += PHYSICS_DT;
+                                    physicsStep(predictedState, inputHistory[i], replayCollisionSource, PC, PHYSICS_DT, replayTime);
+                                }
+                            }
+                        } finally {
+                            _reconcileCachedCandidates = null;
+                            activeCpuScope = 'idle';
                         }
+                        recStats.ms = performance.now() - reconcileStartedAt;
+                        const w = streamingRuntimeStats.cpu.window;
+                        w.reconcileEvents++;
+                        w.reconcileMsSum += recStats.ms;
+                        if (recStats.ms > w.reconcileMsMax) w.reconcileMsMax = recStats.ms;
+                        w.replayedInputsSum += recStats.replayedInputs;
+                        w.reconcileQueriesSum += recStats.queries;
+                        w.reconcileAllocationsSum += recStats.colliderAllocations;
                         // Keep the local physics clock at the end of the
                         // reconstructed prediction, not back at snapshot time.
                         // Jump buffering and coyote time depend on this clock.
@@ -7565,6 +8244,8 @@ uniform float uShadowMaxDist;
             const statsClientStream = document.getElementById('stats-client-stream');
             const statsRenderDetail = document.getElementById('stats-render-detail');
             const statsPassDetail = document.getElementById('stats-pass-detail');
+            const statsBatchDetail = document.getElementById('stats-batch-detail');
+            const statsCpuDetail = document.getElementById('stats-cpu-detail');
             const statsServerStream = document.getElementById('stats-server-stream');
             let statsVisible = false;
             let statsDetailed = false;
@@ -7653,6 +8334,45 @@ uniform float uShadowMaxDist;
                 let sum = 0;
                 for (let i = 0; i < recent.length; i++) sum += recent[i];
                 streamingRuntimeStats.avgFrameMs = Math.round((sum / recent.length) * 100) / 100;
+
+                const hist = streamingRuntimeStats.recentFrameHistory;
+                hist.push(frameMs);
+                if (hist.length > 120) hist.shift();
+                if (hist.length >= 4) {
+                    const sorted = hist.slice().sort((a, b) => a - b);
+                    const p95Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95));
+                    const p99Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99));
+                    streamingRuntimeStats.p95FrameMs = Math.round(sorted[p95Idx] * 100) / 100;
+                    streamingRuntimeStats.p99FrameMs = Math.round(sorted[p99Idx] * 100) / 100;
+                }
+
+                const usedHeap = performance?.memory?.usedJSHeapSize || 0;
+                if (frameMs > 25 && (frameMs > streamingRuntimeStats.avgFrameMs * 1.8 || (usedHeap > 0 && usedHeap < streamingRuntimeStats.lastUsedHeapBytes))) {
+                    streamingRuntimeStats.gcSpikeCount++;
+                }
+                if (usedHeap > 0) streamingRuntimeStats.lastUsedHeapBytes = usedHeap;
+
+                const cf = streamingRuntimeStats.cpu.frame;
+                const lf = streamingRuntimeStats.cpu.lastFrame;
+                const w = streamingRuntimeStats.cpu.window;
+                Object.assign(lf, cf);
+                w.frames++;
+                w.physicsSubsteps += cf.physicsSubsteps;
+                w.physicsQueriesSum += cf.physicsQueries;
+                w.physicsMsSum += cf.physicsMs;
+                if (cf.physicsMs > w.physicsMsMax) w.physicsMsMax = cf.physicsMs;
+                w.broadphaseMsSum += cf.broadphaseMs;
+                if (cf.broadphaseMs > w.broadphaseMsMax) w.broadphaseMsMax = cf.broadphaseMs;
+                w.narrowphaseMsSum += cf.physicsNarrowphaseMs;
+                w.queriesSum += cf.queries;
+                w.objectsExaminedSum += cf.objectsExamined;
+                w.candidatesReturnedSum += cf.candidatesReturned;
+                w.colliderAllocationsSum += cf.colliderAllocations;
+                w.cameraMsSum += cf.cameraAvoidanceMs;
+                if (cf.cameraAvoidanceMs > w.cameraMsMax) w.cameraMsMax = cf.cameraAvoidanceMs;
+                w.interactionMsSum += cf.interactionTargetingMs;
+                if (cf.interactionTargetingMs > w.interactionMsMax) w.interactionMsMax = cf.interactionTargetingMs;
+
                 if (frameMs > streamingRuntimeStats.recentSpikeMaxMs) {
                     streamingRuntimeStats.recentSpikeMaxMs = frameMs;
                 }
@@ -7676,13 +8396,30 @@ uniform float uShadowMaxDist;
                 const jsHeapMb = performance?.memory?.usedJSHeapSize
                     ? Math.round((performance.memory.usedJSHeapSize / (1024 * 1024)) * 10) / 10
                     : null;
+                const cpuLf = streamingRuntimeStats.cpu.lastFrame;
+                const cpuWin = streamingRuntimeStats.cpu.window;
+                const cpuRec = streamingRuntimeStats.cpu.lastReconcile;
+                const wf = Math.max(1, cpuWin.frames);
+                const wq = Math.max(1, cpuWin.queriesSum);
+                const wrec = Math.max(1, cpuWin.reconcileEvents);
+                const round2 = (n) => Math.round(n * 100) / 100;
+                const round3 = (n) => Math.round(n * 1000) / 1000;
                 return {
                     client: {
                         fps: statsFpsValue,
                         pingMs: statsPingValue,
+                        pointerLocked: Boolean(pointerLocked),
+                        position: {
+                            x: round2(localPos.x),
+                            y: round2(localPos.y),
+                            z: round2(localPos.z),
+                        },
                         frameTimeMs: Math.round(streamingRuntimeStats.lastFrameMs * 100) / 100,
                         avgFrameTimeMs: streamingRuntimeStats.avgFrameMs,
+                        p95FrameMs: streamingRuntimeStats.p95FrameMs,
+                        p99FrameMs: streamingRuntimeStats.p99FrameMs,
                         frameSpikeMs: streamingRuntimeStats.spikeFrameMs,
+                        gcSpikeCount: streamingRuntimeStats.gcSpikeCount,
                         loadedObjectCount: objectsById.size,
                         visibleObjectCount: streamingRuntimeStats.visibleObjectCount,
                         fadingObjectCount: streamingRuntimeStats.fadingObjectCount,
@@ -7719,6 +8456,57 @@ uniform float uShadowMaxDist;
                         passStats: Object.fromEntries(
                             Object.entries(streamingRuntimeStats.passStats).map(([k, v]) => [k, { ...v }])
                         ),
+                        instancing: { ...streamingRuntimeStats.instancing },
+                        cpu: {
+                            lastFrame: {
+                                physicsMs: round3(cpuLf.physicsMs),
+                                physicsBroadphaseMs: round3(cpuLf.physicsBroadphaseMs),
+                                physicsNarrowphaseMs: round3(cpuLf.physicsNarrowphaseMs),
+                                physicsSubsteps: cpuLf.physicsSubsteps,
+                                physicsQueries: cpuLf.physicsQueries,
+                                cameraAvoidanceMs: round3(cpuLf.cameraAvoidanceMs),
+                                cameraQueries: cpuLf.cameraQueries,
+                                interactionTargetingMs: round3(cpuLf.interactionTargetingMs),
+                                broadphaseMs: round3(cpuLf.broadphaseMs),
+                                queries: cpuLf.queries,
+                                objectsExamined: cpuLf.objectsExamined,
+                                objectsExaminedPerQuery: cpuLf.queries > 0 ? Math.round((cpuLf.objectsExamined / cpuLf.queries) * 10) / 10 : 0,
+                                candidatesReturned: cpuLf.candidatesReturned,
+                                colliderAllocations: cpuLf.colliderAllocations,
+                            },
+                            avgWindow: {
+                                frames: cpuWin.frames,
+                                physicsMs: round3(cpuWin.physicsMsSum / wf),
+                                physicsMsMax: round3(cpuWin.physicsMsMax),
+                                broadphaseMs: round3(cpuWin.broadphaseMsSum / wf),
+                                broadphaseMsMax: round3(cpuWin.broadphaseMsMax),
+                                narrowphaseMs: round3(cpuWin.narrowphaseMsSum / wf),
+                                queriesPerFrame: Math.round((cpuWin.queriesSum / wf) * 100) / 100,
+                                queriesPerSubstep: cpuWin.physicsSubsteps > 0 ? Math.round((cpuWin.physicsQueriesSum / cpuWin.physicsSubsteps) * 100) / 100 : 0,
+                                objectsExaminedPerQuery: Math.round((cpuWin.objectsExaminedSum / wq) * 10) / 10,
+                                candidatesPerQuery: Math.round((cpuWin.candidatesReturnedSum / wq) * 100) / 100,
+                                colliderAllocationsPerFrame: Math.round((cpuWin.colliderAllocationsSum / wf) * 10) / 10,
+                                cameraAvoidanceMs: round3(cpuWin.cameraMsSum / wf),
+                                cameraAvoidanceMsMax: round3(cpuWin.cameraMsMax),
+                                interactionTargetingMs: round3(cpuWin.interactionMsSum / wf),
+                                interactionTargetingMsMax: round3(cpuWin.interactionMsMax),
+                                reconcileEvents: cpuWin.reconcileEvents,
+                                reconcileMsAvg: cpuWin.reconcileEvents > 0 ? round3(cpuWin.reconcileMsSum / wrec) : 0,
+                                reconcileMsMax: round3(cpuWin.reconcileMsMax),
+                                replayedInputsAvg: cpuWin.reconcileEvents > 0 ? Math.round((cpuWin.replayedInputsSum / wrec) * 100) / 100 : 0,
+                                reconcileQueriesAvg: cpuWin.reconcileEvents > 0 ? Math.round((cpuWin.reconcileQueriesSum / wrec) * 100) / 100 : 0,
+                                reconcileAllocationsAvg: cpuWin.reconcileEvents > 0 ? Math.round((cpuWin.reconcileAllocationsSum / wrec) * 10) / 10 : 0,
+                            },
+                            lastReconcile: {
+                                ms: round3(cpuRec.ms),
+                                replayedInputs: cpuRec.replayedInputs,
+                                queries: cpuRec.queries,
+                                broadphaseMs: round3(cpuRec.broadphaseMs),
+                                objectsExamined: cpuRec.objectsExamined,
+                                candidatesReturned: cpuRec.candidatesReturned,
+                                colliderAllocations: cpuRec.colliderAllocations,
+                            },
+                        },
                     },
                     renderDebug: { ...RENDER_DEBUG },
                     server: streamingRuntimeStats.lastServerMetrics,
@@ -7754,12 +8542,27 @@ uniform float uShadowMaxDist;
                 if (statsPassDetail) {
                     const p = c.passStats;
                     statsPassDetail.textContent =
-                        `Passes(c/ms): Opaque ${p.opaque?.calls ?? 0}/${p.opaque?.ms ?? 0} | ` +
+                        `Passes(c/ms): MainOpq ${p.mainOpaque?.calls ?? 0}/${p.mainOpaque?.ms ?? 0} | ` +
+                        `CSM ${p.celestialShadows?.calls ?? 0}/${p.celestialShadows?.ms ?? 0} | ` +
+                        `ArtSh ${p.artificialShadows?.calls ?? 0}/${p.artificialShadows?.ms ?? 0} | ` +
                         `Contour ${p.contour?.calls ?? 0}/${p.contour?.ms ?? 0} | ` +
                         `Cloud ${p.clouds?.calls ?? 0}/${p.clouds?.ms ?? 0} | ` +
                         `Trans ${p.transparent?.calls ?? 0}/${p.transparent?.ms ?? 0} | ` +
-                        `FG ${p.foreground?.calls ?? 0}/${p.foreground?.ms ?? 0} | ` +
                         `Post ${(p.bloom?.calls ?? 0) + (p.smaa?.calls ?? 0)}/${((p.bloom?.ms ?? 0) + (p.smaa?.ms ?? 0)).toFixed(1)}`;
+                }
+                if (statsBatchDetail) {
+                    const b = c.instancing;
+                    statsBatchDetail.textContent =
+                        `Instancing(${b.enabled ? 'ON' : 'OFF'}): ${b.instancedObjects}/${b.logicalObjects} inst (Conv:${b.conventionalObjects} FadeP:${b.fadingProxyObjects}) | ` +
+                        `Batches: ${b.visibleBatches}/${b.activeBatches} (${b.renderedInstances} draws, ${Math.round((b.estimatedInstanceBufferBytes || 0) / 1024)}KB, maint ${b.batchMaintenanceMs}ms)`;
+                }
+                if (statsCpuDetail) {
+                    const cw = c.cpu.avgWindow;
+                    statsCpuDetail.textContent =
+                        `CPU(ms): Phys ${cw.physicsMs.toFixed(2)} (BP ${cw.broadphaseMs.toFixed(2)} NP ${cw.narrowphaseMs.toFixed(2)}) | ` +
+                        `Cam ${cw.cameraAvoidanceMs.toFixed(2)} | Target ${cw.interactionTargetingMs.toFixed(2)} | ` +
+                        `Rec ${cw.reconcileMsAvg.toFixed(2)} (${cw.replayedInputsAvg.toFixed(1)}in) | ` +
+                        `Q:${cw.queriesPerFrame.toFixed(1)} Exam:${cw.objectsExaminedPerQuery}/q Alloc:${cw.colliderAllocationsPerFrame}`;
                 }
                 if (statsServerStream) {
                     if (s) {
@@ -7791,7 +8594,7 @@ uniform float uShadowMaxDist;
                 statsVisible = Boolean(visible);
                 statsDetailed = statsVisible && Boolean(detailed);
                 gameStats.hidden = !statsVisible;
-                for (const el of [statsFrame, statsDraws, statsClientStream, statsRenderDetail, statsPassDetail, statsServerStream]) {
+                for (const el of [statsFrame, statsDraws, statsClientStream, statsRenderDetail, statsPassDetail, statsBatchDetail, statsCpuDetail, statsServerStream]) {
                     if (el) el.hidden = !statsDetailed;
                 }
                 if (statsPingInterval) {
@@ -9230,512 +10033,6 @@ uniform float uShadowMaxDist;
             }
 
             function getObjectPictureFallback(item) {
-                const symbols = {
-                    furniture: '🛏️', building: '🚪', decor: '🏺', nature: '🌳', custom: '🧩',
-                };
-                return symbols[String(item.category || '').toLowerCase()] || '◈';
-            }
-
-            // Search both buildable objects and fixed-order category sets.
-            blockSearchInput.addEventListener('input', () => {
-                if (!buildMode) return;
-                currentSearchQuery = blockSearchInput.value.trim();
-                activeSetId = currentSearchQuery ? null : favouritesSet.id;
-                renderSlots();
-            });
-
-            blockSearchInput.addEventListener('keydown', (event) => {
-                if (!buildMode) return;
-                if (event.key === 'Enter') {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    activateSlotByIndex(0);
-                    blockSearchInput.blur();
-                } else if (event.key === 'Escape' || event.key === 'Tab') {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    blockSearchInput.blur();
-                }
-            });
-
-            setBuildMode(false);
-            renderSlots();
-
-            // ================================================================
-            // GRID SURFACE INTERACTION (RAYCASTING, PLACEMENT & REMOVAL)
-            // ================================================================
-
-            // In 3rd person, the camera is ~4.5 units behind the player.
-            // Occupancy proxies provide the build ray targets; visible meshes are not raycast targets.
-            const raycaster = new THREE.Raycaster();
-            raycaster.far = 30;
-            raycaster.layers.enable(RENDER_LAYER_TRANSPARENT);
-            const PLAYER_REACH = 15; // Build interactions reach twice as far as before.
-            const PLAYER_INTERACTION_RANGE = 22.5; // Player profile targeting reach is three times the original range.
-            const surfaceGridMaterial = new THREE.ShaderMaterial({
-                transparent: true, depthWrite: false, side: THREE.DoubleSide,
-                uniforms: {
-                    uHit: { value: new THREE.Vector2() },
-                    uCell: { value: GRID_CELL_SIZE },
-                    uInvalid: { value: 0 },
-                },
-                vertexShader: `varying vec2 vLocal; void main(){ vLocal=position.xy; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
-                fragmentShader: `
-                    varying vec2 vLocal; uniform vec2 uHit; uniform float uCell; uniform float uInvalid;
-                    void main(){
-                        vec2 cellPhase = fract(vLocal/uCell);
-                        vec2 grid = min(cellPhase, 1.0-cellPhase);
-                        float line = min(grid.x,grid.y);
-                        float pixelWidth = max(fwidth(line), 0.00001);
-                        float fade = 1.0-smoothstep(0.08,1.25,distance(vLocal,uHit));
-                        float alpha = (1.0-smoothstep(pixelWidth*0.5,pixelWidth*2.5,line))*fade*0.75;
-                        if(alpha<0.015) discard;
-                        vec3 validColor=vec3(0.88,0.96,0.9);
-                        vec3 invalidColor=vec3(1.0,0.12,0.12);
-                        gl_FragColor=vec4(mix(validColor,invalidColor,uInvalid),alpha);
-                    }`,
-            });
-            const surfaceGrid = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), surfaceGridMaterial);
-            surfaceGrid.userData.excludeFromContours = true;
-            surfaceGrid.visible = false;
-            surfaceGrid.renderOrder = 5;
-            foregroundOverlayScene.add(surfaceGrid);
-            const nearestGridPoint = new THREE.Mesh(
-                new THREE.CircleGeometry(0.045, 16),
-                new THREE.MeshBasicMaterial({ color: 0xd8f5df, transparent: true, opacity: 0.72, depthWrite: false, side: THREE.DoubleSide })
-            );
-            nearestGridPoint.userData.excludeFromContours = true;
-            nearestGridPoint.visible = false;
-            nearestGridPoint.renderOrder = 6;
-            foregroundOverlayScene.add(nearestGridPoint);
-            const objectOriginPoint = new THREE.Mesh(
-                new THREE.SphereGeometry(0.045, 16, 12),
-                new THREE.MeshBasicMaterial({ color: 0xd8f5df, transparent: true, opacity: 0.72, depthWrite: false })
-            );
-            objectOriginPoint.userData.excludeFromContours = true;
-            objectOriginPoint.visible = false;
-            objectOriginPoint.renderOrder = 7;
-            foregroundOverlayScene.add(objectOriginPoint);
-            let currentBuildTarget = null;
-
-            function updateBuildMarkerScreenSize() {
-                const viewportHeight = canvas.clientHeight || window.innerHeight;
-                const worldUnitsPerPixelAtDistance = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)) / viewportHeight;
-                const markerDiameterPixels = 10;
-                for (const marker of [nearestGridPoint, objectOriginPoint]) {
-                    const distance = camera.position.distanceTo(marker.position);
-                    const worldDiameter = distance * worldUnitsPerPixelAtDistance * markerDiameterPixels;
-                    marker.scale.setScalar(worldDiameter / 0.09);
-                }
-            }
-
-            const _buildRayCenterNdc = new THREE.Vector2(0, 0);
-            const _buildRayPlayerPos = new THREE.Vector3();
-            function getTargetBuildSurface() {
-                raycaster.setFromCamera(_buildRayCenterNdc, camera);
-                _buildRayPlayerPos.set(localPos.x, localPos.y, localPos.z);
-
-                let bestAnchorTarget = null;
-                if (anchorSurfaceMeshes.length > 0) {
-                    for (const hit of raycaster.intersectObjects(anchorSurfaceMeshes, false)) {
-                        if (hit.point.distanceTo(_buildRayPlayerPos) > PLAYER_REACH) continue;
-                        const normal = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
-                        const axes = [normal.x, normal.y, normal.z];
-                        let axis = 0;
-                        if (Math.abs(axes[1]) > Math.abs(axes[axis])) axis = 1;
-                        if (Math.abs(axes[2]) > Math.abs(axes[axis])) axis = 2;
-                        normal.set(0, 0, 0);
-                        if (axis === 0) normal.x = Math.sign(axes[axis]);
-                        else if (axis === 1) normal.y = Math.sign(axes[axis]);
-                        else normal.z = Math.sign(axes[axis]);
-                        const ud = hit.object.userData;
-                        const insidePoint = hit.point.clone().addScaledVector(normal, -0.001);
-                        const anchorCellX = Math.round(insidePoint.x / GRID_CELL_SIZE);
-                        const anchorCellY = Math.round(insidePoint.y / GRID_CELL_SIZE);
-                        const anchorCellZ = Math.round(insidePoint.z / GRID_CELL_SIZE);
-                        const hitCellPos = new THREE.Vector3(
-                            anchorCellX * GRID_CELL_SIZE,
-                            anchorCellY * GRID_CELL_SIZE,
-                            anchorCellZ * GRID_CELL_SIZE
-                        );
-                        bestAnchorTarget = {
-                            hit,
-                            normal,
-                            objectId: ud.objectId,
-                            cell: {
-                                x: anchorCellX + normal.x,
-                                y: anchorCellY + normal.y,
-                                z: anchorCellZ + normal.z,
-                            },
-                            hitCell: { cellX: anchorCellX, cellY: anchorCellY, cellZ: anchorCellZ },
-                            hitCellPosition: hitCellPos,
-                        };
-                        break;
-                    }
-                }
-
-                const maxDdaDist = Math.min(
-                    raycaster.far,
-                    raycaster.ray.origin.distanceTo(_buildRayPlayerPos) + PLAYER_REACH + 0.5,
-                    bestAnchorTarget ? bestAnchorTarget.hit.distance : Infinity
-                );
-                const gridHit = raycastOccupiedGrid({
-                    origin: raycaster.ray.origin,
-                    direction: raycaster.ray.direction,
-                    maxDistance: maxDdaDist,
-                    cellSize: GRID_CELL_SIZE,
-                    getCellObjectId: (gx, gy, gz) => occupiedCellToObject.get(blockKey(gx, gy, gz)) ?? null,
-                    acceptHit: (objectId, _gx, _gy, _gz, px, py, pz) => {
-                        const obj = objectsById.get(objectId);
-                        if (!obj || obj.type === 'world_anchor' || objectDefinitions.get(obj.type)?.isAnchor) {
-                            return false;
-                        }
-                        const dx = px - _buildRayPlayerPos.x;
-                        const dy = py - _buildRayPlayerPos.y;
-                        const dz = pz - _buildRayPlayerPos.z;
-                        return (dx * dx + dy * dy + dz * dz) <= PLAYER_REACH * PLAYER_REACH;
-                    },
-                });
-
-                if (gridHit && (!bestAnchorTarget || gridHit.distance <= bestAnchorTarget.hit.distance)) {
-                    const normal = new THREE.Vector3(gridHit.normal.x, gridHit.normal.y, gridHit.normal.z);
-                    return {
-                        hit: {
-                            distance: gridHit.distance,
-                            point: new THREE.Vector3(gridHit.point.x, gridHit.point.y, gridHit.point.z),
-                        },
-                        normal,
-                        objectId: gridHit.objectId,
-                        cell: {
-                            x: gridHit.cellX + gridHit.normal.x,
-                            y: gridHit.cellY + gridHit.normal.y,
-                            z: gridHit.cellZ + gridHit.normal.z,
-                        },
-                        hitCell: { cellX: gridHit.cellX, cellY: gridHit.cellY, cellZ: gridHit.cellZ },
-                        hitCellPosition: new THREE.Vector3(
-                            gridHit.cellCenter.x,
-                            gridHit.cellCenter.y,
-                            gridHit.cellCenter.z
-                        ),
-                    };
-                }
-                return bestAnchorTarget;
-            }
-
-            function getTargetPlayer() {
-                raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
-                const playerMeshes = Array.from(remotePlayers.values(), (player) => player.mesh);
-                const intersects = raycaster.intersectObjects(playerMeshes);
-                for (const hit of intersects) {
-                    const distFromPlayer = Math.hypot(
-                        hit.point.x - localPos.x,
-                        hit.point.y - localPos.y,
-                        hit.point.z - localPos.z
-                    );
-                    if (distFromPlayer <= PLAYER_INTERACTION_RANGE) {
-                        const player = remotePlayers.get(hit.object.userData.socketId);
-                        if (player) return { socketId: hit.object.userData.socketId, player, hit };
-                    }
-                }
-                return null;
-            }
-
-            const interactionPlayerPosition = new THREE.Vector3();
-            const interactionFacing = new THREE.Vector3();
-            const interactionToward = new THREE.Vector3();
-            function getTargetInteractable() {
-                interactionPlayerPosition.set(localPos.x, localPos.y, localPos.z);
-                // Player mesh forward is local -Z, rotated by the character yaw.
-                interactionFacing.set(-Math.sin(cameraYaw), 0, -Math.cos(cameraYaw));
-                let closest = null;
-                let closestDistanceSq = Infinity;
-
-                for (const object of objectsById.values()) {
-                    if (!getInteractable(object)) continue;
-                    const group = objectVisualMeshes.get(object.id);
-                    if (!group?.visible) continue;
-
-                    // The catalog interaction offset is a stable target point
-                    // (for doors, the knob). Avoid walking every mesh and
-                    // allocating a Box3 via setFromObject on every frame.
-                    const targetPoint = group.userData.interactionTargetPoint;
-                    if (!targetPoint) continue;
-                    const distanceSq = interactionPlayerPosition.distanceToSquared(targetPoint);
-                    if (distanceSq > INTERACTION_RANGE * INTERACTION_RANGE || distanceSq >= closestDistanceSq) continue;
-
-                    interactionToward.subVectors(targetPoint, interactionPlayerPosition);
-                    interactionToward.y = 0;
-                    if (interactionToward.lengthSq() > 1e-6) {
-                        interactionToward.normalize();
-                        if (interactionFacing.dot(interactionToward) < INTERACTION_FACING_DOT) continue;
-                    }
-                    closest = object;
-                    closestDistanceSq = distanceSq;
-                }
-                return closest;
-            }
-
-            let interactionPromptSprite = null;
-            let interactionPromptText = '';
-            const interactionPromptSprites = new Map();
-            function getInteractionPromptSprite(text) {
-                if (interactionPromptSprites.has(text)) return interactionPromptSprites.get(text);
-                const hudFontFamily = getComputedStyle(document.body).fontFamily;
-                const sprite = createTextSprite(text, 560, {
-                    fontFamily: hudFontFamily,
-                    fontWeight: '600',
-                    fontSize: 36,
-                    lineHeight: 1.15,
-                    spriteHeight: 0.28,
-                    outlineWidth: 3,
-                    depthTest: false,
-                    fog: false,
-                    toneMapped: false,
-                    centered: true,
-                });
-                // Build the canvas texture and upload it before the player
-                // reaches an interactable, avoiding a first-show frame hitch.
-                renderer.initTexture?.(sprite.material.map);
-                sprite.visible = false;
-                textOverlayScene.add(sprite);
-                interactionPromptSprites.set(text, sprite);
-                return sprite;
-            }
-            getInteractionPromptSprite('Press E to Open');
-            getInteractionPromptSprite('Press E to Close');
-            function updateInteractionPrompt(object) {
-                const interaction = getInteractable(object);
-                const group = object && objectVisualMeshes.get(object.id);
-                const definition = object && objectDefinitions.get(object.type);
-                if (!object || !interaction || !group?.visible || !definition) {
-                    if (interactionPromptSprite) interactionPromptSprite.visible = false;
-                    return;
-                }
-
-                const action = interaction.getAction(object, definition);
-                const text = `Press E to ${action}`;
-                if (interactionPromptSprite && interactionPromptText !== text) interactionPromptSprite.visible = false;
-                interactionPromptSprite = getInteractionPromptSprite(text);
-                interactionPromptText = text;
-
-                interactionPromptSprite.position.copy(group.userData.interactionPromptPosition || group.position);
-                interactionPromptSprite.visible = true;
-            }
-
-            function setDoorPoseImmediately(object, isOpen) {
-                const group = object && objectVisualMeshes.get(object.id);
-                const clips = group?.userData.animationClips;
-                const actions = group?.userData.animationActions;
-                const mixer = group?.userData.animationMixer;
-                if (!clips?.length || !actions || !mixer) return;
-
-                const openClip = clips.find((clip) => clip.name.toLowerCase().includes('open')) ?? clips[0];
-                const action = actions.get(openClip);
-                if (!action) return;
-                for (const existingAction of actions.values()) existingAction.stop();
-
-                action.enabled = true;
-                action.setLoop(THREE.LoopOnce, 1);
-                action.clampWhenFinished = true;
-                action.reset();
-                action.time = isOpen ? openClip.duration : 0;
-                action.timeScale = 0;
-                action.paused = false;
-                action.play();
-                mixer.update(0);
-                action.paused = true;
-
-                group.userData.doorActiveAction = action;
-                group.userData.doorActiveKind = 'open';
-                group.userData.doorIsOpen = Boolean(isOpen);
-            }
-
-            function playDoorAnimation(object) {
-                const group = object && objectVisualMeshes.get(object.id);
-                if (!group) return;
-                const clips = group?.userData.animationClips;
-                const actions = group?.userData.animationActions;
-                const mixer = group?.userData.animationMixer;
-                if (!clips?.length || !actions || !mixer) return;
-
-                const isOpening = Boolean(object.doorOpen);
-                const findClip = (word) => clips.find((clip) => clip.name.toLowerCase().includes(word));
-                const openClip = findClip('open') ?? clips[0];
-                const closeClip = findClip('close');
-                const targetClip = isOpening ? openClip : (closeClip ?? openClip);
-                const targetAction = actions.get(targetClip);
-                const sourceAction = group.userData.doorActiveAction;
-                const sourceKind = group.userData.doorActiveKind || 'open';
-                if (!targetAction) return;
-
-                const sourceDuration = sourceAction?.getClip().duration || openClip.duration;
-                const sourceProgress = sourceAction
-                    ? THREE.MathUtils.clamp(sourceAction.time / sourceDuration, 0, 1)
-                    : (group.userData.doorIsOpen ? 1 : 0);
-                const openness = sourceKind === 'close' ? 1 - sourceProgress : sourceProgress;
-                const targetDuration = targetClip.duration;
-                const targetTime = closeClip && !isOpening
-                    ? (1 - openness) * targetDuration
-                    : openness * targetDuration;
-
-                for (const existingAction of actions.values()) {
-                    if (existingAction !== sourceAction && existingAction !== targetAction) {
-                        existingAction.stop();
-                    }
-                }
-
-                targetAction.stopFading();
-                targetAction.enabled = true;
-                targetAction.setEffectiveWeight(1);
-                targetAction.clampWhenFinished = true;
-                targetAction.setLoop(THREE.LoopOnce, 1);
-                if (targetAction === sourceAction || !closeClip) {
-                    // Reversing DoorOpen in place preserves the exact current pose.
-                    targetAction.time = targetTime;
-                    targetAction.timeScale = isOpening ? 1 : -1;
-                    targetAction.paused = false;
-                    targetAction.play();
-                } else {
-                    // DoorClose is authored from open to closed. Start at the
-                    // matching normalized progress and blend from the held pose.
-                    if (sourceAction) {
-                        sourceAction.stopFading();
-                        sourceAction.paused = true;
-                    }
-                    targetAction.reset();
-                    targetAction.time = targetTime;
-                    targetAction.timeScale = 1;
-                    targetAction.play();
-                    if (sourceAction) targetAction.crossFadeFrom(sourceAction, 0.18, false);
-                }
-                group.userData.doorActiveAction = targetAction;
-                group.userData.doorActiveKind = isOpening ? 'open' : (closeClip ? 'close' : 'open');
-                group.userData.doorIsOpen = isOpening;
-                activeAnimationGroups.add(group);
-                visibilityDirtyObjectIds.add(object.id);
-            }
-
-            function rebaseDoorPrediction(object, queue, authoritativeOpen) {
-                let predictedOpen = Boolean(authoritativeOpen);
-                for (const request of queue.requests) {
-                    predictedOpen = !predictedOpen;
-                    request.predictedOpen = predictedOpen;
-                }
-                queue.authoritativeOpen = Boolean(authoritativeOpen);
-                object.doorOpen = predictedOpen;
-                return predictedOpen;
-            }
-
-            function dispatchNextDoorInteraction(objectId, queue) {
-                if (queue.inFlight || !queue.requests.length || !socket.connected) return;
-                const request = queue.requests[0];
-                queue.inFlight = true;
-                request.timeoutId = setTimeout(() => {
-                    if (queue.requests[0] !== request) return;
-                    queue.requests.shift();
-                    queue.inFlight = false;
-                    const object = objectsById.get(objectId);
-                    if (!object || !queue.requests.length) {
-                        pendingDoorInteractions.delete(objectId);
-                        if (object) {
-                            object.doorOpen = queue.authoritativeOpen;
-                            const group = objectVisualMeshes.get(objectId);
-                            if (group?.userData.doorIsOpen !== object.doorOpen) playDoorAnimation(object);
-                        }
-                        return;
-                    }
-                    const predictedOpen = rebaseDoorPrediction(object, queue, queue.authoritativeOpen);
-                    const group = objectVisualMeshes.get(objectId);
-                    if (group?.userData.doorIsOpen !== predictedOpen) playDoorAnimation(object);
-                    dispatchNextDoorInteraction(objectId, queue);
-                }, 8000);
-                socket.emit('object:interact', { objectId, requestId: request.requestId });
-            }
-
-            function requestDoorInteraction(object) {
-                if (!object || !socket.connected) return;
-                let queue = pendingDoorInteractions.get(object.id);
-                if (!queue) {
-                    queue = { authoritativeOpen: Boolean(object.doorOpen), inFlight: false, requests: [] };
-                    pendingDoorInteractions.set(object.id, queue);
-                }
-                const request = {
-                    requestId: `door-${socket.id || 'client'}-${nextDoorInteractionId++}`,
-                    predictedOpen: !Boolean(object.doorOpen),
-                    timeoutId: null,
-                };
-                queue.requests.push(request);
-                object.doorOpen = request.predictedOpen;
-                playDoorAnimation(object);
-                dispatchNextDoorInteraction(object.id, queue);
-            }
-
-            function applyAuthoritativeDoorState({ objectId, isOpen, requestId }) {
-                worldStreaming.noteMutation(objectId);
-                const object = objectsById.get(objectId);
-                if (!hasDoorBehavior(object)) return;
-                const authoritativeOpen = Boolean(isOpen);
-                const queue = pendingDoorInteractions.get(objectId);
-                if (!queue) {
-                    object.doorOpen = authoritativeOpen;
-                    const group = objectVisualMeshes.get(objectId);
-                    if (group?.userData.doorIsOpen !== authoritativeOpen) playDoorAnimation(object);
-                    return;
-                }
-
-                queue.authoritativeOpen = authoritativeOpen;
-                const head = queue.requests[0];
-                if (head && requestId && head.requestId === requestId) {
-                    clearTimeout(head.timeoutId);
-                    queue.requests.shift();
-                    queue.inFlight = false;
-                }
-                if (!queue.requests.length) {
-                    pendingDoorInteractions.delete(objectId);
-                    object.doorOpen = authoritativeOpen;
-                    const group = objectVisualMeshes.get(objectId);
-                    if (group?.userData.doorIsOpen !== authoritativeOpen) playDoorAnimation(object);
-                    return;
-                }
-
-                const predictedOpen = rebaseDoorPrediction(object, queue, authoritativeOpen);
-                const group = objectVisualMeshes.get(objectId);
-                if (group?.userData.doorIsOpen !== predictedOpen) playDoorAnimation(object);
-                dispatchNextDoorInteraction(objectId, queue);
-            }
-
-            function rejectDoorInteraction({ objectId, requestId, isOpen }) {
-                const queue = pendingDoorInteractions.get(objectId);
-                const head = queue?.requests[0];
-                if (!queue || !head || head.requestId !== requestId) return;
-                clearTimeout(head.timeoutId);
-                queue.requests.shift();
-                queue.inFlight = false;
-                const object = objectsById.get(objectId);
-                if (!object) {
-                    pendingDoorInteractions.delete(objectId);
-                    return;
-                }
-                const authoritativeOpen = typeof isOpen === 'boolean'
-                    ? isOpen
-                    : queue.authoritativeOpen;
-                if (!queue.requests.length) {
-                    pendingDoorInteractions.delete(objectId);
-                    object.doorOpen = Boolean(authoritativeOpen);
-                    const group = objectVisualMeshes.get(objectId);
-                    if (group?.userData.doorIsOpen !== object.doorOpen) playDoorAnimation(object);
-                    return;
-                }
-                const predictedOpen = rebaseDoorPrediction(object, queue, authoritativeOpen);
-                const group = objectVisualMeshes.get(objectId);
-                if (group?.userData.doorIsOpen !== predictedOpen) playDoorAnimation(object);
-                dispatchNextDoorInteraction(objectId, queue);
-            }
-
-            function getPlacementValidation(surface, cell = surface?.cell) {
-                if (!surface || !cell || !canBuild) return { valid: false, reason: 'permission', overlapIds: new Set() };
-                const definition = objectDefinitions.get(selectedObjectId);
-                if (!definition || definition.buildable === false) return { valid: false, reason: 'object', overlapIds: new Set() };
                 const occupiedCells = getRotatedObjectCells(definition, placementRotation);
                 for (const [dx, dy, dz] of occupiedCells) {
                     const x = cell.x + dx;
@@ -9832,6 +10129,7 @@ uniform float uShadowMaxDist;
             const _hlGridPointPosVec = new THREE.Vector3();
             const _hlCorrectionGridVec = new THREE.Vector3();
             function updateInteractionHighlights() {
+                const targetStartAt = performance.now();
                 const canTarget = pointerLocked && !chatMode;
                 const interactionTarget = canTarget && !buildMode ? getTargetInteractable() : null;
                 updateInteractionPrompt(interactionTarget);
@@ -9886,6 +10184,7 @@ uniform float uShadowMaxDist;
                 for (const remote of remotePlayers.values()) {
                     if (remote.nameTag) remote.nameTag.material.color.setHex(targetPlayer?.player === remote ? 0xfff2cc : 0xffffff);
                 }
+                streamingRuntimeStats.cpu.frame.interactionTargetingMs += performance.now() - targetStartAt;
             }
 
             function isProtectedObjectTarget(type, x, z, rotation = 0) {
@@ -10148,7 +10447,17 @@ uniform float uShadowMaxDist;
                     }
                 }
                 renderer.info.reset();
+                passStats.celestialShadows.calls = 0;
+                passStats.celestialShadows.triangles = 0;
+                passStats.celestialShadows.ms = 0;
+                passStats.artificialShadows.calls = 0;
+                passStats.artificialShadows.triangles = 0;
+                passStats.artificialShadows.ms = 0;
                 composer.render();
+                passStats.mainOpaque.calls = Math.max(0, (passStats.opaque?.calls ?? 0) - passStats.celestialShadows.calls - passStats.artificialShadows.calls);
+                passStats.mainOpaque.triangles = Math.max(0, (passStats.opaque?.triangles ?? 0) - passStats.celestialShadows.triangles - passStats.artificialShadows.triangles);
+                passStats.mainOpaque.ms = Math.max(0, Math.round(((passStats.opaque?.ms ?? 0) - passStats.celestialShadows.ms - passStats.artificialShadows.ms) * 100) / 100);
+                passStats.mainOpaque.enabled = Boolean(passStats.opaque?.enabled);
                 const previousAutoClear = renderer.autoClear;
                 renderer.autoClear = false;
                 renderer.clearDepth();
@@ -10162,6 +10471,26 @@ uniform float uShadowMaxDist;
                 renderer.autoClear = previousAutoClear;
                 streamingRuntimeStats.lastRenderCalls = renderer.info.render.calls;
                 streamingRuntimeStats.lastRenderTriangles = renderer.info.render.triangles;
+                camera.updateMatrixWorld();
+                _metricsProjScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+                _metricsFrustum.setFromProjectionMatrix(_metricsProjScreenMatrix);
+                const batchStats = staticInstancingManager.getRuntimeMetrics(_metricsFrustum);
+                const instStats = streamingRuntimeStats.instancing;
+                instStats.enabled = Boolean(RENDER_DEBUG.instancing);
+                instStats.logicalObjects = objectsById.size;
+                instStats.instancedObjects = staticInstancingManager.objects.size;
+                instStats.conventionalObjects = objectVisualMeshes.size;
+                instStats.fadingProxyObjects = externalObjectProxies.size;
+                instStats.culledObjects = streamingRuntimeStats.culledObjectCount;
+                instStats.activeBatches = batchStats.activeBatches;
+                instStats.visibleBatches = batchStats.visibleBatches;
+                instStats.culledBatches = batchStats.culledBatches;
+                instStats.renderedInstances = batchStats.renderedInstances;
+                instStats.batchCreates = batchStats.batchCreates;
+                instStats.batchDisposals = batchStats.batchDisposals;
+                instStats.instanceBufferUpdates = batchStats.instanceBufferUpdates;
+                instStats.batchMaintenanceMs = batchStats.batchMaintenanceMs;
+                instStats.estimatedInstanceBufferBytes = batchStats.estimatedInstanceBufferBytes;
                 recordFrameTimingStats(Math.max(0, performance.now() - frameStartedAt));
             }
 
@@ -10171,6 +10500,20 @@ uniform float uShadowMaxDist;
             function animate() {
                 requestAnimationFrame(animate);
                 const frameStartedAt = performance.now();
+                const cpuFrame = streamingRuntimeStats.cpu.frame;
+                cpuFrame.physicsMs = 0;
+                cpuFrame.physicsBroadphaseMs = 0;
+                cpuFrame.physicsNarrowphaseMs = 0;
+                cpuFrame.physicsSubsteps = 0;
+                cpuFrame.physicsQueries = 0;
+                cpuFrame.cameraAvoidanceMs = 0;
+                cpuFrame.cameraQueries = 0;
+                cpuFrame.interactionTargetingMs = 0;
+                cpuFrame.broadphaseMs = 0;
+                cpuFrame.queries = 0;
+                cpuFrame.objectsExamined = 0;
+                cpuFrame.candidatesReturned = 0;
+                cpuFrame.colliderAllocations = 0;
 
                 statsFrameCount++;
                 const statsNow = performance.now();
@@ -10250,8 +10593,19 @@ uniform float uShadowMaxDist;
                     // same per-step inputs instead of a separate timer sample.
                     const inputForStep = sendMovementInput(currentInput) || currentInput;
 
-                    physicsStep(predictedState, inputForStep, clientCollisionSource,
-                        PC, PHYSICS_DT, clientSimTime);
+                    const physStepStart = performance.now();
+                    const bpBefore = cpuFrame.physicsBroadphaseMs;
+                    activeCpuScope = 'physics';
+                    try {
+                        physicsStep(predictedState, inputForStep, clientCollisionSource,
+                            PC, PHYSICS_DT, clientSimTime);
+                    } finally {
+                        activeCpuScope = 'idle';
+                    }
+                    const physStepElapsed = performance.now() - physStepStart;
+                    cpuFrame.physicsSubsteps++;
+                    cpuFrame.physicsMs += physStepElapsed;
+                    cpuFrame.physicsNarrowphaseMs += Math.max(0, physStepElapsed - (cpuFrame.physicsBroadphaseMs - bpBefore));
                 }
 
                 // Death is decided strictly by server-authoritative terminal velocity

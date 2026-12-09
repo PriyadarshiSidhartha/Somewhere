@@ -186,7 +186,41 @@ function capsuleVsBlock(cx, cy, cz, config, bx, by, bz) {
     return { nx, ny, nz, penetration };
 }
 
-function capsuleVsAABB(cx, cy, cz, config, box) {
+const _orientedBoxScratch = { minX: 0, maxX: 0, minY: 0, maxY: 0, minZ: 0, maxZ: 0 };
+const _hitScratch = { nx: 0, ny: 0, nz: 0, penetration: 0 };
+const _preHitScratch = { nx: 0, ny: 0, nz: 0, penetration: 0 };
+const _substepAABBScratch = { minX: 0, maxX: 0, minY: 0, maxY: 0, minZ: 0, maxZ: 0 };
+const _substepQueryBounds = { minX: 0, maxX: 0, minY: 0, maxY: 0, minZ: 0, maxZ: 0 };
+const _substepFilteredCandidates = [];
+let _substepDepth = 0;
+let _substepOuterSource = null;
+let _substepOuterCandidates = null;
+let _substepQMinX = 0, _substepQMaxX = 0, _substepQMinY = 0, _substepQMaxY = 0, _substepQMinZ = 0, _substepQMaxZ = 0;
+const _reusableSubstepSource = {
+    getColliders(subBounds) {
+        if (subBounds.minX < _substepQMinX || subBounds.maxX > _substepQMaxX ||
+            subBounds.minY < _substepQMinY || subBounds.maxY > _substepQMaxY ||
+            subBounds.minZ < _substepQMinZ || subBounds.maxZ > _substepQMaxZ) {
+            return _substepOuterSource.getColliders(subBounds);
+        }
+        _substepFilteredCandidates.length = 0;
+        const bMinX = subBounds.minX, bMaxX = subBounds.maxX;
+        const bMinY = subBounds.minY, bMaxY = subBounds.maxY;
+        const bMinZ = subBounds.minZ, bMaxZ = subBounds.maxZ;
+        const candidates = _substepOuterCandidates;
+        for (let i = 0; i < candidates.length; i++) {
+            const c = candidates[i];
+            if (bMaxX >= c.minX && bMinX <= c.maxX &&
+                bMaxY >= c.minY && bMinY <= c.maxY &&
+                bMaxZ >= c.minZ && bMinZ <= c.maxZ) {
+                _substepFilteredCandidates.push(c);
+            }
+        }
+        return _substepFilteredCandidates;
+    },
+};
+
+function capsuleVsAABBInto(cx, cy, cz, config, box, outHit) {
     const r = config.capsuleRadius;
     const hh = capsuleHalfHeight(config);
     const segBottom = cy - hh + r;
@@ -213,22 +247,44 @@ function capsuleVsAABB(cx, cy, cz, config, box) {
     const limit = r + config.collisionSkin;
     if (distance >= limit) return null;
     if (distance > 1e-8) {
-        return { nx: dx / distance, ny: dy / distance, nz: dz / distance, penetration: limit - distance };
+        outHit.nx = dx / distance;
+        outHit.ny = dy / distance;
+        outHit.nz = dz / distance;
+        outHit.penetration = limit - distance;
+        return outHit;
     }
 
-    const pushes = [
-        { amount: box.maxX - (cx - r) + config.collisionSkin, nx: 1, ny: 0, nz: 0 },
-        { amount: (cx + r) - box.minX + config.collisionSkin, nx: -1, ny: 0, nz: 0 },
-        { amount: box.maxY - (cy - hh) + config.collisionSkin, nx: 0, ny: 1, nz: 0 },
-        { amount: (cy + hh) - box.minY + config.collisionSkin, nx: 0, ny: -1, nz: 0 },
-        { amount: box.maxZ - (cz - r) + config.collisionSkin, nx: 0, ny: 0, nz: 1 },
-        { amount: (cz + r) - box.minZ + config.collisionSkin, nx: 0, ny: 0, nz: -1 },
-    ].filter((entry) => entry.amount > 0);
-    pushes.sort((a, b) => a.amount - b.amount);
-    return pushes.length ? { ...pushes[0], penetration: pushes[0].amount } : null;
+    const skin = config.collisionSkin;
+    let bestAmount = Infinity;
+    let bestNx = 0, bestNy = 0, bestNz = 0;
+
+    const p0 = box.maxX - (cx - r) + skin;
+    if (p0 > 0 && p0 < bestAmount) { bestAmount = p0; bestNx = 1; bestNy = 0; bestNz = 0; }
+    const p1 = (cx + r) - box.minX + skin;
+    if (p1 > 0 && p1 < bestAmount) { bestAmount = p1; bestNx = -1; bestNy = 0; bestNz = 0; }
+    const p2 = box.maxY - (cy - hh) + skin;
+    if (p2 > 0 && p2 < bestAmount) { bestAmount = p2; bestNx = 0; bestNy = 1; bestNz = 0; }
+    const p3 = (cy + hh) - box.minY + skin;
+    if (p3 > 0 && p3 < bestAmount) { bestAmount = p3; bestNx = 0; bestNy = -1; bestNz = 0; }
+    const p4 = box.maxZ - (cz - r) + skin;
+    if (p4 > 0 && p4 < bestAmount) { bestAmount = p4; bestNx = 0; bestNy = 0; bestNz = 1; }
+    const p5 = (cz + r) - box.minZ + skin;
+    if (p5 > 0 && p5 < bestAmount) { bestAmount = p5; bestNx = 0; bestNy = 0; bestNz = -1; }
+
+    if (!(bestAmount < Infinity)) return null;
+    outHit.nx = bestNx;
+    outHit.ny = bestNy;
+    outHit.nz = bestNz;
+    outHit.penetration = bestAmount;
+    return outHit;
 }
 
-function capsuleVsSphere(cx, cy, cz, config, sphere) {
+function capsuleVsAABB(cx, cy, cz, config, box) {
+    const hit = capsuleVsAABBInto(cx, cy, cz, config, box, _hitScratch);
+    return hit ? { nx: hit.nx, ny: hit.ny, nz: hit.nz, penetration: hit.penetration } : null;
+}
+
+function capsuleVsSphereInto(cx, cy, cz, config, sphere, outHit) {
     const r = config.capsuleRadius;
     const hh = capsuleHalfHeight(config);
     const segBottom = cy - hh + r;
@@ -243,10 +299,15 @@ function capsuleVsSphere(cx, cy, cz, config, sphere) {
     if (distance < 1e-8) {
         dx = 1; dy = 0; dz = 0; distance = 0;
     }
-    return { nx: dx / (distance || 1), ny: dy / (distance || 1), nz: dz / (distance || 1), penetration: limit - distance };
+    const inv = 1 / (distance || 1);
+    outHit.nx = dx * inv;
+    outHit.ny = dy * inv;
+    outHit.nz = dz * inv;
+    outHit.penetration = limit - distance;
+    return outHit;
 }
 
-function capsuleVsCylinder(cx, cy, cz, config, cylinder) {
+function capsuleVsCylinderInto(cx, cy, cz, config, cylinder, outHit) {
     const r = config.capsuleRadius;
     const hh = capsuleHalfHeight(config);
     const segBottom = cy - hh + r;
@@ -282,18 +343,21 @@ function capsuleVsCylinder(cx, cy, cz, config, cylinder) {
     }
 
     if (distance < 1e-8) {
-        return { nx: dx, ny: 0, nz: dz, penetration: limit + cylinder.radius };
+        outHit.nx = dx;
+        outHit.ny = 0;
+        outHit.nz = dz;
+        outHit.penetration = limit + cylinder.radius;
+        return outHit;
     }
     const horizontalScale = radialGap > 0 ? radialGap / distance : 0;
-    return {
-        nx: dx * horizontalScale,
-        ny: verticalGap / distance,
-        nz: dz * horizontalScale,
-        penetration: limit - distance,
-    };
+    outHit.nx = dx * horizontalScale;
+    outHit.ny = verticalGap / distance;
+    outHit.nz = dz * horizontalScale;
+    outHit.penetration = limit - distance;
+    return outHit;
 }
 
-function capsuleVsOrientedBox(cx, cy, cz, config, box) {
+function capsuleVsOrientedBoxInto(cx, cy, cz, config, box, outHit) {
     const dx = cx - box.x;
     const dz = cz - box.z;
     const cos = Math.cos(box.yaw);
@@ -301,23 +365,31 @@ function capsuleVsOrientedBox(cx, cy, cz, config, box) {
     const localX = cos * dx - sin * dz;
     const localZ = sin * dx + cos * dz;
     const [hx, hy, hz] = box.halfExtents;
-    const hit = capsuleVsAABB(localX, cy, localZ, config, {
-        minX: -hx, maxX: hx, minY: box.y - hy, maxY: box.y + hy,
-        minZ: -hz, maxZ: hz,
-    });
+    _orientedBoxScratch.minX = -hx;
+    _orientedBoxScratch.maxX = hx;
+    _orientedBoxScratch.minY = box.y - hy;
+    _orientedBoxScratch.maxY = box.y + hy;
+    _orientedBoxScratch.minZ = -hz;
+    _orientedBoxScratch.maxZ = hz;
+    const hit = capsuleVsAABBInto(localX, cy, localZ, config, _orientedBoxScratch, outHit);
     if (!hit) return null;
-    return {
-        ...hit,
-        nx: cos * hit.nx + sin * hit.nz,
-        nz: -sin * hit.nx + cos * hit.nz,
-    };
+    const nx = cos * hit.nx + sin * hit.nz;
+    const nz = -sin * hit.nx + cos * hit.nz;
+    hit.nx = nx;
+    hit.nz = nz;
+    return hit;
+}
+
+function capsuleVsColliderInto(cx, cy, cz, config, collider, outHit) {
+    if (collider.shape === 'sphere') return capsuleVsSphereInto(cx, cy, cz, config, collider, outHit);
+    if (collider.shape === 'cylinder') return capsuleVsCylinderInto(cx, cy, cz, config, collider, outHit);
+    if (collider.shape === 'orientedBox') return capsuleVsOrientedBoxInto(cx, cy, cz, config, collider, outHit);
+    return capsuleVsAABBInto(cx, cy, cz, config, collider, outHit);
 }
 
 function capsuleVsCollider(cx, cy, cz, config, collider) {
-    if (collider.shape === 'sphere') return capsuleVsSphere(cx, cy, cz, config, collider);
-    if (collider.shape === 'cylinder') return capsuleVsCylinder(cx, cy, cz, config, collider);
-    if (collider.shape === 'orientedBox') return capsuleVsOrientedBox(cx, cy, cz, config, collider);
-    return capsuleVsAABB(cx, cy, cz, config, collider);
+    const hit = capsuleVsColliderInto(cx, cy, cz, config, collider, _hitScratch);
+    return hit ? { nx: hit.nx, ny: hit.ny, nz: hit.nz, penetration: hit.penetration } : null;
 }
 
 // --------------------------------------------------
@@ -338,6 +410,8 @@ function resolveCollisions(cx, cy, cz, config, isSolidAt, preStepPos = null) {
     const r = config.capsuleRadius;
     const hh = capsuleHalfHeight(config);
     let groundedThisFrame = false;
+    const useColliderSource = Boolean(isSolidAt && typeof isSolidAt.getColliders === 'function');
+    const aabb = _substepAABBScratch;
 
     // We iterate collision resolution multiple times to handle corners
     // and multiple simultaneous contacts.
@@ -345,42 +419,52 @@ function resolveCollisions(cx, cy, cz, config, isSolidAt, preStepPos = null) {
 
     for (let iter = 0; iter < MAX_ITERATIONS; iter++) {
         // Broad phase: compute AABB of capsule, find overlapping block cells.
-        const aabb = capsuleAABB(cx, cy, cz, config);
-
-        const minBX = Math.floor(aabb.minX - 0.5 - config.collisionSkin);
-        const maxBX = Math.ceil(aabb.maxX + 0.5 + config.collisionSkin);
-        const minBY = Math.floor(aabb.minY - 0.5 - config.collisionSkin);
-        const maxBY = Math.ceil(aabb.maxY + 0.5 + config.collisionSkin);
-        const minBZ = Math.floor(aabb.minZ - 0.5 - config.collisionSkin);
-        const maxBZ = Math.ceil(aabb.maxZ + 0.5 + config.collisionSkin);
+        aabb.minX = cx - r;
+        aabb.maxX = cx + r;
+        aabb.minY = cy - hh;
+        aabb.maxY = cy + hh;
+        aabb.minZ = cz - r;
+        aabb.maxZ = cz + r;
 
         let deepestPen = 0;
         let bestNx = 0, bestNy = 0, bestNz = 0;
 
-        const considerHit = (hit) => {
-            if (hit && hit.penetration > deepestPen) {
-                deepestPen = hit.penetration;
-                bestNx = hit.nx;
-                bestNy = hit.ny;
-                bestNz = hit.nz;
-            }
-        };
-
-        if (isSolidAt && typeof isSolidAt.getColliders === 'function') {
-            for (const collider of isSolidAt.getColliders(aabb)) {
+        if (useColliderSource) {
+            const colliders = isSolidAt.getColliders(aabb);
+            for (let i = 0; i < colliders.length; i++) {
+                const collider = colliders[i];
                 if (collider.isDoorPanel && !collider.isDoorOpen && preStepPos) {
-                    const preHit = capsuleVsCollider(preStepPos.x, preStepPos.y, preStepPos.z, config, collider);
+                    const preHit = capsuleVsColliderInto(preStepPos.x, preStepPos.y, preStepPos.z, config, collider, _preHitScratch);
                     if (preHit && preHit.penetration > 0.05) continue;
                 }
-                considerHit(capsuleVsCollider(cx, cy, cz, config, collider));
+                const hit = capsuleVsColliderInto(cx, cy, cz, config, collider, _hitScratch);
+                if (hit && hit.penetration > deepestPen) {
+                    deepestPen = hit.penetration;
+                    bestNx = hit.nx;
+                    bestNy = hit.ny;
+                    bestNz = hit.nz;
+                }
             }
         } else {
+            const minBX = Math.floor(aabb.minX - 0.5 - config.collisionSkin);
+            const maxBX = Math.ceil(aabb.maxX + 0.5 + config.collisionSkin);
+            const minBY = Math.floor(aabb.minY - 0.5 - config.collisionSkin);
+            const maxBY = Math.ceil(aabb.maxY + 0.5 + config.collisionSkin);
+            const minBZ = Math.floor(aabb.minZ - 0.5 - config.collisionSkin);
+            const maxBZ = Math.ceil(aabb.maxZ + 0.5 + config.collisionSkin);
+
             // Backwards-compatible cell collision for existing callers.
             for (let bx = minBX; bx <= maxBX; bx++) {
                 for (let by = minBY; by <= maxBY; by++) {
                     for (let bz = minBZ; bz <= maxBZ; bz++) {
                         if (!isSolidAt(bx, by, bz)) continue;
-                        considerHit(capsuleVsBlock(cx, cy, cz, config, bx, by, bz));
+                        const hit = capsuleVsBlock(cx, cy, cz, config, bx, by, bz);
+                        if (hit && hit.penetration > deepestPen) {
+                            deepestPen = hit.penetration;
+                            bestNx = hit.nx;
+                            bestNy = hit.ny;
+                            bestNz = hit.nz;
+                        }
                     }
                 }
             }
@@ -418,11 +502,19 @@ function probeGrounded(cx, cy, cz, config, isSolidAt) {
     const probeY = feetY - probeDepth;
 
     if (isSolidAt && typeof isSolidAt.getColliders === 'function') {
-        const probeBounds = capsuleAABB(cx, cy - probeDepth, cz, config);
-        return isSolidAt.getColliders(probeBounds).some((collider) => {
-            const hit = capsuleVsCollider(cx, cy - probeDepth, cz, config, collider);
-            return Boolean(hit && hit.ny > 0.5);
-        });
+        const probeBounds = _substepAABBScratch;
+        probeBounds.minX = cx - r;
+        probeBounds.maxX = cx + r;
+        probeBounds.minY = cy - probeDepth - hh;
+        probeBounds.maxY = cy - probeDepth + hh;
+        probeBounds.minZ = cz - r;
+        probeBounds.maxZ = cz + r;
+        const colliders = isSolidAt.getColliders(probeBounds);
+        for (let i = 0; i < colliders.length; i++) {
+            const hit = capsuleVsColliderInto(cx, cy - probeDepth, cz, config, colliders[i], _hitScratch);
+            if (hit && hit.ny > 0.5) return true;
+        }
+        return false;
     }
 
     // Check the block cells the capsule footprint overlaps at the probe Y.
@@ -539,27 +631,61 @@ function physicsStep(playerState, input, isSolidAt, config, dt, time) {
     }
 
     // --- Collision detection and resolution ---
-    const result = resolveCollisions(cx, cy, cz, config, isSolidAt, pos);
-    cx = result.x;
-    cy = result.y;
-    cz = result.z;
+    let collisionSource = isSolidAt;
+    const useReusableSubstep = _substepDepth === 0 && isSolidAt && typeof isSolidAt.getColliders === 'function';
+    if (useReusableSubstep) {
+        const r = config.capsuleRadius;
+        const marginXZ = 0.75;
+        const marginY = 0.9;
+        _substepQMinX = Math.min(pos.x, cx) - r - marginXZ;
+        _substepQMaxX = Math.max(pos.x, cx) + r + marginXZ;
+        _substepQMinY = Math.min(pos.y, cy) - hh - marginY;
+        _substepQMaxY = Math.max(pos.y, cy) + hh + marginY;
+        _substepQMinZ = Math.min(pos.z, cz) - r - marginXZ;
+        _substepQMaxZ = Math.max(pos.z, cz) + r + marginXZ;
+        _substepQueryBounds.minX = _substepQMinX;
+        _substepQueryBounds.maxX = _substepQMaxX;
+        _substepQueryBounds.minY = _substepQMinY;
+        _substepQueryBounds.maxY = _substepQMaxY;
+        _substepQueryBounds.minZ = _substepQMinZ;
+        _substepQueryBounds.maxZ = _substepQMaxZ;
+        _substepOuterSource = isSolidAt;
+        _substepOuterCandidates = isSolidAt.getColliders(_substepQueryBounds);
+        collisionSource = _reusableSubstepSource;
+    }
 
-    // If collision pushed us upward (ground), zero downward velocity.
-    // Skip grounding on the jump frame — we just left the ground intentionally.
-    if (result.groundedThisFrame && !justJumped) {
-        if (vel.y < 0) vel.y = 0;
-        playerState.grounded = true;
-        playerState.lastGroundedTime = time;
-    } else if (!justJumped) {
-        // Also do auxiliary ground probe for edge cases
-        // (e.g., standing still on flat ground where capsule barely touches).
-        const probed = probeGrounded(cx, cy, cz, config, isSolidAt);
-        if (probed && vel.y <= 0) {
+    _substepDepth++;
+    let result;
+    let probed = false;
+    try {
+        result = resolveCollisions(cx, cy, cz, config, collisionSource, pos);
+        cx = result.x;
+        cy = result.y;
+        cz = result.z;
+
+        // If collision pushed us upward (ground), zero downward velocity.
+        // Skip grounding on the jump frame — we just left the ground intentionally.
+        if (result.groundedThisFrame && !justJumped) {
+            if (vel.y < 0) vel.y = 0;
             playerState.grounded = true;
             playerState.lastGroundedTime = time;
-            if (vel.y < 0) vel.y = 0;
-        } else if (!probed) {
-            playerState.grounded = false;
+        } else if (!justJumped) {
+            // Also do auxiliary ground probe for edge cases
+            // (e.g., standing still on flat ground where capsule barely touches).
+            probed = probeGrounded(cx, cy, cz, config, collisionSource);
+            if (probed && vel.y <= 0) {
+                playerState.grounded = true;
+                playerState.lastGroundedTime = time;
+                if (vel.y < 0) vel.y = 0;
+            } else if (!probed) {
+                playerState.grounded = false;
+            }
+        }
+    } finally {
+        _substepDepth--;
+        if (useReusableSubstep) {
+            _substepOuterSource = null;
+            _substepOuterCandidates = null;
         }
     }
 
