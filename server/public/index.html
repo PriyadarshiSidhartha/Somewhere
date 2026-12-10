@@ -1745,8 +1745,9 @@
             saveGraphicsPreset,
             isObjectEssentialForReveal,
         } from './graphicsQuality.mjs';
-        import { CLOUDS_COMMON_GLSL, VOL_RES } from './vendor/fx-lab-clouds/atmosphere.js';
-        import { bakeCloudNoiseVolume, bakeCloudWeatherTextureData, CLOUDS_FRAGMENT_SHADER } from './vendor/fx-lab-clouds/clouds.js';
+        import { CLOUDS_COMMON_GLSL, VOL_RES } from './vendor/fx-lab-clouds/atmosphere.js?v=20261210-mrt1';
+        import { bakeCloudNoiseVolume, bakeCloudWeatherTextureData, CLOUDS_FRAGMENT_SHADER } from './vendor/fx-lab-clouds/clouds.js?v=20261210-mrt1';
+        import { CLOUD_TRANSPARENT_PARS_GLSL } from './cloudOcclusion.mjs';
 
         RectAreaLightUniformsLib.init();
 
@@ -1800,6 +1801,7 @@
             bloom: INITIAL_GRAPHICS_CONFIG.bloom,
             antialiasing: INITIAL_GRAPHICS_CONFIG.antialiasing,
             distanceFading: true,
+            cloudOcclusion: true,
             transparentPass: true,
             foregroundOverlay: true,
             removeOutline: true,
@@ -2161,6 +2163,28 @@
                 uFadeStart: { value: FOG_CONFIG.fadeStart },
                 uCullDistance: { value: FOG_CONFIG.cullDistance },
             };
+            const DUMMY_CLOUD_FALLBACK_TEXTURE = new THREE.DataTexture(
+                new Uint8Array([255, 255, 255, 255]),
+                1,
+                1,
+                THREE.RGBAFormat
+            );
+            DUMMY_CLOUD_FALLBACK_TEXTURE.minFilter = THREE.NearestFilter;
+            DUMMY_CLOUD_FALLBACK_TEXTURE.magFilter = THREE.NearestFilter;
+            DUMMY_CLOUD_FALLBACK_TEXTURE.generateMipmaps = false;
+            DUMMY_CLOUD_FALLBACK_TEXTURE.needsUpdate = true;
+
+            const CLOUD_TRANSPARENT_UNIFORMS = {
+                uCloudTransparentApply: { value: 0.0 },
+                uCloudOutput: { value: DUMMY_CLOUD_FALLBACK_TEXTURE },
+                uCloudTransA: { value: DUMMY_CLOUD_FALLBACK_TEXTURE },
+                uCloudTransB: { value: DUMMY_CLOUD_FALLBACK_TEXTURE },
+                uCloudNearLight: { value: DUMMY_CLOUD_FALLBACK_TEXTURE },
+                uCloudSceneDepth: { value: DUMMY_CLOUD_FALLBACK_TEXTURE },
+                uCloudTexelSize: { value: new THREE.Vector2(1, 1) },
+                uCloudScreenTexelSize: { value: new THREE.Vector2(1, 1) },
+                uCloudCameraNearFar: { value: new THREE.Vector2(0.01, 100) },
+            };
             let moonSurfaceTexture = null;
             const loadFallbackMoonTexture = () => {
                 const fallbackUrl = moonTextureMeta?.fallbackUrl || '/assets/moon-lroc-2k.jpg';
@@ -2428,7 +2452,21 @@
             camera.layers.enable(RENDER_LAYER_TRANSPARENT);
             skyUniforms.uInverseProjectionMatrix.value.copy(camera.projectionMatrixInverse);
             const composer = new EffectComposer(renderer);
-            composer.setPixelRatio(renderer.getPixelRatio());
+            // Three.js EffectComposer multiplies width * pixelRatio without
+            // flooring; fractional renderTarget sizes can diverge from the
+            // drawing buffer and depth textures at 1.25x / 1.5x DPR.
+            composer.setSize = function setFlooredComposerSize(width, height) {
+                this._width = width;
+                this._height = height;
+                const effectiveWidth = Math.max(1, Math.floor(this._width * this._pixelRatio));
+                const effectiveHeight = Math.max(1, Math.floor(this._height * this._pixelRatio));
+                this.renderTarget1.setSize(effectiveWidth, effectiveHeight);
+                this.renderTarget2.setSize(effectiveWidth, effectiveHeight);
+                for (let i = 0; i < this.passes.length; i++) {
+                    this.passes[i].setSize(effectiveWidth, effectiveHeight);
+                }
+            };
+            composer._pixelRatio = renderer.getPixelRatio();
             composer.setSize(window.innerWidth, window.innerHeight);
             class OpaqueSceneRenderPass extends RenderPass {
                 render(renderingRenderer, writeBuffer, readBuffer, deltaTime, maskActive) {
@@ -2505,6 +2543,9 @@
                         `,
                     });
                     this.contourMaterial = new THREE.ShaderMaterial({
+                        depthTest: false,
+                        depthWrite: false,
+                        toneMapped: false,
                         uniforms: {
                             tDiffuse: { value: null },
                             tNormal: { value: this.normalTarget.texture },
@@ -2624,8 +2665,15 @@
                 }
 
                 setSize(width, height) {
-                    this.normalTarget.setSize(width, height);
-                    this.contourMaterial.uniforms.uResolution.value.set(width, height);
+                    const targetW = Math.max(1, Math.floor(width));
+                    const targetH = Math.max(1, Math.floor(height));
+                    this.normalTarget.setSize(targetW, targetH);
+                    if (this.normalTarget.depthTexture) {
+                        this.normalTarget.depthTexture.image.width = targetW;
+                        this.normalTarget.depthTexture.image.height = targetH;
+                        this.normalTarget.depthTexture.needsUpdate = true;
+                    }
+                    this.contourMaterial.uniforms.uResolution.value.set(targetW, targetH);
                     this._syncProjectionUniforms();
                 }
 
@@ -2686,8 +2734,26 @@
                         this.scene.background = null;
                         renderingRenderer.shadowMap.autoUpdate = false;
                         renderingRenderer.setClearColor(0x000000, 1);
+                        if (
+                            this.normalTarget.depthTexture &&
+                            (this.normalTarget.depthTexture.image.width !== this.normalTarget.width ||
+                             this.normalTarget.depthTexture.image.height !== this.normalTarget.height)
+                        ) {
+                            this.normalTarget.depthTexture.image.width = this.normalTarget.width;
+                            this.normalTarget.depthTexture.image.height = this.normalTarget.height;
+                            this.normalTarget.depthTexture.needsUpdate = true;
+                        }
                         renderingRenderer.setRenderTarget(this.normalTarget);
-                        renderingRenderer.clear(outlinesActive, true, true);
+                        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+                            this.normalTarget.dispose();
+                            if (this.normalTarget.depthTexture) {
+                                this.normalTarget.depthTexture.image.width = this.normalTarget.width;
+                                this.normalTarget.depthTexture.image.height = this.normalTarget.height;
+                                this.normalTarget.depthTexture.needsUpdate = true;
+                            }
+                            renderingRenderer.setRenderTarget(this.normalTarget);
+                        }
+                        renderingRenderer.clear(outlinesActive, true, false);
                         if (!outlinesActive) gl.colorMask(false, false, false, false);
                         runWithGpuProfileTag('contourNormal', () => {
                             renderingRenderer.render(this.scene, this.camera);
@@ -2767,15 +2833,18 @@
                     this.noiseTexture = createCloudNoiseTexture();
                     this.weatherTexture = createCloudWeatherTexture();
                     this.cloudTarget = new THREE.WebGLRenderTarget(1, 1, {
+                        count: 4,
                         format: THREE.RGBAFormat,
                         type: THREE.UnsignedByteType,
                         minFilter: THREE.LinearFilter,
                         magFilter: THREE.LinearFilter,
-                        depthBuffer: true,
+                        depthBuffer: false,
                         stencilBuffer: false,
                     });
-                    this.cloudTarget.depthTexture = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
-                    this.cloudTarget.depthTexture.format = THREE.DepthFormat;
+                    this.cloudOutputTexture = this.cloudTarget.textures[0];
+                    this.cloudTransATexture = this.cloudTarget.textures[1];
+                    this.cloudTransBTexture = this.cloudTarget.textures[2];
+                    this.cloudNearLightTexture = this.cloudTarget.textures[3];
                     this.godRaySourceTarget = new THREE.WebGLRenderTarget(1, 1, {
                         format: THREE.RGBAFormat,
                         type: THREE.UnsignedByteType,
@@ -2829,13 +2898,13 @@
                         fragmentShader: CLOUDS_FRAGMENT_SHADER,
                         transparent: false,
                         depthTest: false,
-                        depthWrite: true,
+                        depthWrite: false,
                         toneMapped: false,
                     });
                     this.compositeMaterial = new THREE.ShaderMaterial({
                         uniforms: {
                             tDiffuse: { value: null },
-                            tClouds: { value: this.cloudTarget.texture },
+                            tClouds: { value: this.cloudOutputTexture },
                             tGodRays: { value: this.godRayTarget.texture },
                             tSceneDepth: { value: this.sceneDepthTexture },
                             uCloudTexelSize: { value: new THREE.Vector2(1, 1) },
@@ -3115,12 +3184,14 @@
                 }
 
                 setSize(width, height) {
-                    const cloudWidth = Math.max(1, Math.round(width * this.renderScale));
-                    const cloudHeight = Math.max(1, Math.round(height * this.renderScale));
+                    const baseW = Math.max(1, Math.floor(width));
+                    const baseH = Math.max(1, Math.floor(height));
+                    const cloudWidth = Math.max(1, Math.round(baseW * this.renderScale));
+                    const cloudHeight = Math.max(1, Math.round(baseH * this.renderScale));
                     this.cloudTarget.setSize(cloudWidth, cloudHeight);
                     const rayScale = Math.max(0.15, Math.min(1.0, this.godRayScale ?? 0.42));
-                    const rayWidth = Math.max(1, Math.round(width * rayScale));
-                    const rayHeight = Math.max(1, Math.round(height * rayScale));
+                    const rayWidth = Math.max(1, Math.round(baseW * rayScale));
+                    const rayHeight = Math.max(1, Math.round(baseH * rayScale));
                     this.godRayTarget.setSize(rayWidth, rayHeight);
                     this.godRaySourceTarget.setSize(rayWidth, rayHeight);
                     this.godRayBlurTarget.setSize(rayWidth, rayHeight);
@@ -3129,6 +3200,12 @@
                     );
                     this.compositeMaterial.uniforms.uCloudTexelSize.value.set(
                         1 / cloudWidth, 1 / cloudHeight
+                    );
+                    CLOUD_TRANSPARENT_UNIFORMS.uCloudTexelSize.value.set(
+                        1 / cloudWidth, 1 / cloudHeight
+                    );
+                    CLOUD_TRANSPARENT_UNIFORMS.uCloudScreenTexelSize.value.set(
+                        1 / baseW, 1 / baseH
                     );
                 }
 
@@ -3168,7 +3245,7 @@
                     this.cloudMaterial.uniforms.tDepth.value = this.sceneDepthTexture;
                     renderingRenderer.setRenderTarget(this.cloudTarget);
                     if (RENDER_DEBUG.clouds) {
-                        renderingRenderer.clear(true, true, false);
+                        renderingRenderer.clear(true, false, false);
                         runWithGpuProfileTag('cloudRaymarch', () => {
                             this.cloudQuad.render(renderingRenderer);
                         });
@@ -3177,7 +3254,7 @@
                         renderingRenderer.getClearColor(this._savedClearColor);
                         const savedClearAlpha = renderingRenderer.getClearAlpha();
                         renderingRenderer.setClearColor(0x000000, 0);
-                        renderingRenderer.clear(true, true, false);
+                        renderingRenderer.clear(true, false, false);
                         renderingRenderer.setClearColor(this._savedClearColor, savedClearAlpha);
                     }
 
@@ -3238,6 +3315,7 @@
             }
 
             const cloudPass = new VolumetricCloudPass(camera, sceneContourPass.normalTarget.depthTexture);
+            CLOUD_TRANSPARENT_UNIFORMS.uCloudCameraNearFar.value.set(camera.near, camera.far);
             composer.addPass(cloudPass);
             class TransparentFadingScenePass extends Pass {
                 constructor(targetScene, targetCamera, sceneDepthPass, cloudPass) {
@@ -3247,11 +3325,13 @@
                     this.sceneDepthPass = sceneDepthPass;
                     this.cloudPass = cloudPass;
                     this.needsSwap = true;
+                    // Restore only opaque scene depth so transparent/fading fragments
+                    // are occluded by solid geometry while attenuating smoothly through
+                    // volumetric cloud depth profiles instead of a binary cloud cutoff.
                     this.depthRestoreMaterial = new THREE.ShaderMaterial({
                         glslVersion: THREE.GLSL3,
                         uniforms: {
                             tSceneDepth: { value: sceneDepthPass.dustOcclusionDepthTexture },
-                            tCloudDepth: { value: cloudPass.cloudTarget.depthTexture },
                         },
                         vertexShader: `
                             out vec2 vUv;
@@ -3262,13 +3342,10 @@
                         `,
                         fragmentShader: `
                             uniform sampler2D tSceneDepth;
-                            uniform sampler2D tCloudDepth;
                             in vec2 vUv;
                             out vec4 outputColor;
                             void main() {
-                                float sceneDepth = texture(tSceneDepth, vUv).r;
-                                float cloudDepth = texture(tCloudDepth, vUv).r;
-                                gl_FragDepth = min(sceneDepth, cloudDepth);
+                                gl_FragDepth = texture(tSceneDepth, vUv).r;
                                 outputColor = vec4(0.0);
                             }
                         `,
@@ -3309,20 +3386,39 @@
                     try {
                         renderingRenderer.autoClear = false;
                         renderingRenderer.shadowMap.autoUpdate = false;
-                        renderingRenderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
+                        const targetBuffer = this.renderToScreen ? null : writeBuffer;
+                        renderingRenderer.setRenderTarget(targetBuffer);
                         this.copyMaterial.uniforms.tDiffuse.value = readBuffer.texture;
                         this.copyQuad.render(renderingRenderer);
                         if (hasTransparentRenderable) {
-                            this.depthRestoreMaterial.uniforms.tSceneDepth.value =
-                                this.sceneDepthPass.dustOcclusionDepthTexture;
-                            this.depthRestoreMaterial.uniforms.tCloudDepth.value =
-                                this.cloudPass.cloudTarget.depthTexture;
+                            const sceneDepthTex = this.sceneDepthPass.dustOcclusionDepthTexture;
+                            this.depthRestoreMaterial.uniforms.tSceneDepth.value = sceneDepthTex;
+                            CLOUD_TRANSPARENT_UNIFORMS.uCloudSceneDepth.value = sceneDepthTex;
+                            CLOUD_TRANSPARENT_UNIFORMS.uCloudOutput.value = this.cloudPass.cloudOutputTexture;
+                            CLOUD_TRANSPARENT_UNIFORMS.uCloudTransA.value = this.cloudPass.cloudTransATexture;
+                            CLOUD_TRANSPARENT_UNIFORMS.uCloudTransB.value = this.cloudPass.cloudTransBTexture;
+                            CLOUD_TRANSPARENT_UNIFORMS.uCloudNearLight.value = this.cloudPass.cloudNearLightTexture;
+                            CLOUD_TRANSPARENT_UNIFORMS.uCloudCameraNearFar.value.set(this.camera.near, this.camera.far);
+                            const targetW = writeBuffer?.width || Math.max(1, Math.round(window.innerWidth * renderingRenderer.getPixelRatio()));
+                            const targetH = writeBuffer?.height || Math.max(1, Math.round(window.innerHeight * renderingRenderer.getPixelRatio()));
+                            CLOUD_TRANSPARENT_UNIFORMS.uCloudScreenTexelSize.value.set(1 / targetW, 1 / targetH);
+                            const cloudsActive = Boolean(
+                                RENDER_DEBUG.clouds && RENDER_DEBUG.cloudOcclusion && this.cloudPass.enabled && skyCloudCoverage > 0.001
+                            );
+                            CLOUD_TRANSPARENT_UNIFORMS.uCloudTransparentApply.value = cloudsActive ? 1.0 : 0.0;
+
                             this.camera.layers.set(RENDER_LAYER_TRANSPARENT);
                             renderingRenderer.clearDepth();
                             this.depthRestoreQuad.render(renderingRenderer);
                             renderingRenderer.render(this.scene, this.camera);
                         }
                     } finally {
+                        CLOUD_TRANSPARENT_UNIFORMS.uCloudTransparentApply.value = 0.0;
+                        CLOUD_TRANSPARENT_UNIFORMS.uCloudOutput.value = DUMMY_CLOUD_FALLBACK_TEXTURE;
+                        CLOUD_TRANSPARENT_UNIFORMS.uCloudTransA.value = DUMMY_CLOUD_FALLBACK_TEXTURE;
+                        CLOUD_TRANSPARENT_UNIFORMS.uCloudTransB.value = DUMMY_CLOUD_FALLBACK_TEXTURE;
+                        CLOUD_TRANSPARENT_UNIFORMS.uCloudNearLight.value = DUMMY_CLOUD_FALLBACK_TEXTURE;
+                        CLOUD_TRANSPARENT_UNIFORMS.uCloudSceneDepth.value = DUMMY_CLOUD_FALLBACK_TEXTURE;
                         this.camera.layers.mask = previousLayerMask;
                         renderingRenderer.shadowMap.autoUpdate = previousShadowAuto;
                         renderingRenderer.autoClear = previousAutoClear;
@@ -3549,7 +3645,7 @@
                 moonCsm?.updateFrustums?.();
                 renderer.setPixelRatio(dpr);
                 renderer.setSize(width, height);
-                composer.setPixelRatio(dpr);
+                composer._pixelRatio = dpr;
                 composer.setSize(width, height);
             }
             window.applyRendererResolution = applyRendererResolution;
@@ -4361,7 +4457,7 @@ uniform float uShadowMaxDist;
             }
             window.applyFogConfig = applyFogConfig;
 
-            function setupCsmShadowMaterial(material, fadeUniform = null) {
+            function initMaterialFadeMetadata(material, fadeUniform = null) {
                 if (!material.userData.uObjectFade) {
                     material.userData.uObjectFade = fadeUniform || { value: 1.0 };
                 }
@@ -4371,39 +4467,112 @@ uniform float uShadowMaxDist;
                 if (material.userData.baseDepthWrite === undefined) {
                     material.userData.baseDepthWrite = material.depthWrite !== false;
                 }
-                csm.setupMaterial(material);
-                const csmCompile = material.onBeforeCompile;
-                material.onBeforeCompile = (shader, renderer) => {
-                    if (typeof csmCompile === 'function') csmCompile(shader, renderer);
-                    Object.assign(shader.uniforms, SHADOW_TIER_UNIFORMS);
-                    shader.uniforms.uWorldFogEnabled = WORLD_FOG_UNIFORMS.uFogEnabled;
-                    shader.uniforms.uObjectFade = material.userData.uObjectFade;
-                    shader.vertexShader = shader.vertexShader.replace(
+            }
+
+            function injectFogFadeAndCloudOcclusion(shader, material) {
+                Object.assign(shader.uniforms, WORLD_FOG_UNIFORMS, CLOUD_TRANSPARENT_UNIFORMS);
+                shader.uniforms.uWorldFogEnabled = WORLD_FOG_UNIFORMS.uFogEnabled;
+                shader.uniforms.uObjectFade = material.userData.uObjectFade;
+                shader.vertexShader = shader.vertexShader
+                    .replace(
+                        '#include <common>',
+                        `#include <common>
+                        varying float vCloudViewDist;`
+                    )
+                    .replace(
+                        '#include <project_vertex>',
+                        `#include <project_vertex>
+                        vCloudViewDist = length( mvPosition.xyz );`
+                    )
+                    .replace(
                         '#include <fog_vertex>',
                         `#ifdef USE_FOG
                             vFogDepth = length( mvPosition.xyz );
                         #endif`
                     );
-                    shader.fragmentShader = shader.fragmentShader
-                        .replace(
-                            '#include <fog_pars_fragment>',
-                            `#include <fog_pars_fragment>
-                            uniform float uWorldFogEnabled;
-                            uniform float uObjectFade;`
-                        )
-                        .replace(
-                            '#include <fog_fragment>',
-                            `#ifdef USE_FOG
-                                float worldFogFactor = smoothstep( fogNear, fogFar, vFogDepth ) * uWorldFogEnabled;
-                                gl_FragColor.rgb = mix( gl_FragColor.rgb, fogColor, worldFogFactor );
-                            #endif
-                            if ( uObjectFade < 0.999 ) {
-                                gl_FragColor.a *= uObjectFade;
-                                if ( gl_FragColor.a <= 0.002 ) discard;
-                            }`
-                        );
+                shader.fragmentShader = shader.fragmentShader
+                    .replace(
+                        '#include <fog_pars_fragment>',
+                        `#include <fog_pars_fragment>
+                        uniform float uWorldFogEnabled;
+                        uniform float uObjectFade;
+                        varying float vCloudViewDist;
+                        ${CLOUD_TRANSPARENT_PARS_GLSL}`
+                    )
+                    .replace(
+                        '#include <fog_fragment>',
+                        `#ifdef USE_FOG
+                            float worldFogFactor = smoothstep( fogNear, fogFar, vFogDepth ) * uWorldFogEnabled;
+                            gl_FragColor.rgb = mix( gl_FragColor.rgb, fogColor, worldFogFactor );
+                        #endif
+                        if ( uObjectFade < 0.999 ) {
+                            gl_FragColor.a *= uObjectFade;
+                        }
+                        if ( uObjectFade < 0.999 || uCloudTransparentApply > 0.5 ) {
+                            if ( gl_FragColor.a <= 0.002 ) discard;
+                        }
+                        gl_FragColor.rgb = applyVolumetricCloudOcclusion( gl_FragColor.rgb, vCloudViewDist );`
+                    );
+            }
+
+            function setupCloudOcclusionMaterial(material, fadeUniform = null) {
+                initMaterialFadeMetadata(material, fadeUniform);
+                if (material.userData.cloudOcclusionConfigured) return material;
+                material.userData.cloudOcclusionConfigured = true;
+                const prevCompile = material.onBeforeCompile;
+                material.onBeforeCompile = (shader, renderingRenderer) => {
+                    if (typeof prevCompile === 'function') prevCompile.call(material, shader, renderingRenderer);
+                    injectFogFadeAndCloudOcclusion(shader, material);
                 };
-                material.customProgramCacheKey = () => 'csm-distance-fade-v5-seamless-tiers';
+                const prevCacheKey = material.customProgramCacheKey;
+                material.customProgramCacheKey = () => {
+                    const base = typeof prevCacheKey === 'function' ? prevCacheKey.call(material) : '';
+                    return base ? `${base}|cloud-occlusion-v1` : 'cloud-occlusion-v1';
+                };
+                material.needsUpdate = true;
+                return material;
+            }
+            window.setupCloudOcclusionMaterial = setupCloudOcclusionMaterial;
+
+            function registerTransparentObject(object, parent = scene) {
+                if (!object) return object;
+                object.traverse((node) => {
+                    if (!node.isMesh || !node.material) return;
+                    const materials = Array.isArray(node.material) ? node.material : [node.material];
+                    for (const material of materials) {
+                        setupCloudOcclusionMaterial(material);
+                    }
+                });
+                if (parent && object.parent !== parent) {
+                    parent.add(object);
+                }
+                syncSubtreeRenderableLayers(object);
+                return object;
+            }
+            window.registerTransparentObject = registerTransparentObject;
+            window.unregisterTransparentObject = unregisterTransparentSubtree;
+            window.RENDER_PIPELINE = {
+                THREE,
+                scene,
+                camera,
+                cloudPass,
+                registerTransparentObject,
+                unregisterTransparentObject: unregisterTransparentSubtree,
+                setupCloudOcclusionMaterial,
+                syncSubtreeRenderableLayers,
+            };
+
+            function setupCsmShadowMaterial(material, fadeUniform = null) {
+                initMaterialFadeMetadata(material, fadeUniform);
+                csm.setupMaterial(material);
+                const csmCompile = material.onBeforeCompile;
+                material.userData.cloudOcclusionConfigured = true;
+                material.onBeforeCompile = (shader, renderer) => {
+                    if (typeof csmCompile === 'function') csmCompile(shader, renderer);
+                    Object.assign(shader.uniforms, SHADOW_TIER_UNIFORMS);
+                    injectFogFadeAndCloudOcclusion(shader, material);
+                };
+                material.customProgramCacheKey = () => 'csm-distance-fade-v6-cloud-occlusion';
             }
 
             // Shared stepped lighting ramp for the game's cel-shaded materials.
@@ -6474,6 +6643,7 @@ uniform float uShadowMaxDist;
                     uFadeStart: WORLD_FOG_UNIFORMS.uFadeStart,
                     uCullDistance: WORLD_FOG_UNIFORMS.uCullDistance,
                     uFogEnabled: WORLD_FOG_UNIFORMS.uFogEnabled,
+                    ...CLOUD_TRANSPARENT_UNIFORMS,
                 },
                 vertexShader: `
                     in float aParticleOpacity;
@@ -6504,6 +6674,7 @@ uniform float uShadowMaxDist;
                     uniform float uFadeStart;
                     uniform float uCullDistance;
                     uniform float uFogEnabled;
+                    ${CLOUD_TRANSPARENT_PARS_GLSL}
                     in vec3 vViewNormal;
                     in vec3 vViewPosition;
                     in vec3 vLocalPosition;
@@ -6531,7 +6702,8 @@ uniform float uShadowMaxDist;
                         vec3 lightTint = mix(vec3(0.72), vec3(1.04), facing);
                         vec3 litColor = vParticleColor * lightTint;
                         float fogFactor = smoothstep(uFogStart, uFogEnd, dist) * uFogEnabled;
-                        outColor = vec4(mix(litColor, uFogColor, fogFactor), alpha);
+                        vec3 foggedColor = mix(litColor, uFogColor, fogFactor);
+                        outColor = vec4(applyVolumetricCloudOcclusion(foggedColor, dist), alpha);
                     }
                 `,
                 transparent: true,

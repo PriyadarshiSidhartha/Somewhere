@@ -136,7 +136,7 @@ export function extractStaticAssetTemplate(THREE, gltf, definition, { setupMater
             return;
         }
         const sourceMaterial = sourceMats[0];
-        if (sourceMaterial.transparent && (sourceMaterial.opacity ?? 1) < 0.999) {
+        if (sourceMaterial.transparent || (sourceMaterial.opacity ?? 1) < 0.999) {
             hasSkinnedOrUnsupported = true;
             return;
         }

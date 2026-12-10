@@ -184,7 +184,10 @@ uniform float uCoverage;
 uniform float uCloudThickness;
 uniform float uCloudStepScale;
 uniform float uTime;
-out vec4 cloudOutput;
+layout(location = 0) out vec4 cloudOutput;
+layout(location = 1) out vec4 cloudTransA;
+layout(location = 2) out vec4 cloudTransB;
+layout(location = 3) out vec4 cloudNearLight;
 
 ${CLOUDS_COMMON_GLSL}
 
@@ -376,15 +379,40 @@ float screenSpaceRayJitter() {
   return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
 }
 
+const float CLOUD_KNOT_DISTS[8] = float[8](5.0, 11.0, 18.0, 26.0, 35.0, 43.0, 50.0, 75.0);
+
+void recordKnotsUpTo(float t0, float t1, float stepLen,
+                     float trans0, float trans1,
+                     vec3 light0, vec3 light1,
+                     inout float transKnots[8], inout int nextKnot,
+                     inout vec3 nearLight50, inout bool nearLightRecorded) {
+  for (int k = 0; k < 8; k++) {
+    if (k < nextKnot) continue;
+    float kd = CLOUD_KNOT_DISTS[k];
+    if (kd > t1) break;
+    float frac = stepLen > 0.0001 ? clamp((kd - t0) / stepLen, 0.0, 1.0) : 1.0;
+    transKnots[k] = mix(trans0, trans1, frac);
+    if (k == 6 && !nearLightRecorded) {
+      nearLight50 = mix(light0, light1, frac);
+      nearLightRecorded = true;
+    }
+    nextKnot = k + 1;
+  }
+}
+
 void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float height,
                inout vec3 accumulatedLight, inout float transmittance,
-               inout float firstCloudDistance) {
+               inout float transKnots[8], inout int nextKnot,
+               inout vec3 nearLight50, inout bool nearLightRecorded) {
   if (interval.y <= interval.x || transmittance < 0.015) return;
   float start = interval.x;
   const float CLOUD_DRAW_DISTANCE = 1000.0;
   float end = min(interval.y, CLOUD_DRAW_DISTANCE);
   float fullQualityStep = (100.0 / 48.0) * max(uCloudStepScale, 0.75);
   float t = start;
+  recordKnotsUpTo(t, t, 0.0, transmittance, transmittance,
+                  accumulatedLight, accumulatedLight,
+                  transKnots, nextKnot, nearLight50, nearLightRecorded);
   float rayJitter = screenSpaceRayJitter() - 0.5;
   float cosTheta = dot(direction, uSunDirection);
   float sunElevation = uSunDirection.y;
@@ -459,6 +487,8 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
       nextBoundary = CLOUD_DRAW_DISTANCE;
     }
     float stepLength = min(min(tierStep, nextBoundary - t), end - t);
+    float prevTrans = transmittance;
+    vec3 prevLight = accumulatedLight;
     float sampleT = t + stepLength * (0.5 + rayJitter);
     vec3 p = origin + direction * sampleT;
     float h = cloudHeightFrac(p, base, height);
@@ -487,9 +517,6 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
           float rangeFade = 1.0 - smoothstep(400.0, CLOUD_DRAW_DISTANCE, sampleT);
           density *= rangeFade;
           if (density > 0.0015) {
-            if (firstCloudDistance < 0.0 && transmittance > 0.98) {
-              firstCloudDistance = sampleT;
-            }
             vec3 direct = vec3(0.0);
             if (sunVisibility > 0.001) {
               float lightDepth = marchCloudLight(
@@ -525,11 +552,17 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
             float stepTransmittance = exp(-density * stepLength * 1.48);
             accumulatedLight += transmittance * scatter * (1.0 - stepTransmittance);
             transmittance *= stepTransmittance;
+            recordKnotsUpTo(t, t + stepLength, stepLength, prevTrans, transmittance,
+                            prevLight, accumulatedLight,
+                            transKnots, nextKnot, nearLight50, nearLightRecorded);
             if (transmittance < 0.015) break;
           }
         }
       }
     }
+    recordKnotsUpTo(t, t + stepLength, stepLength, prevTrans, transmittance,
+                    prevLight, accumulatedLight,
+                    transKnots, nextKnot, nearLight50, nearLightRecorded);
     t += stepLength;
   }
 }
@@ -537,19 +570,23 @@ void marchDeck(vec3 origin, vec3 direction, vec2 interval, float base, float hei
 void main() {
   if (uCoverage <= 0.001) {
     cloudOutput = vec4(0.0);
-    gl_FragDepth = 1.0;
+    cloudTransA = vec4(1.0);
+    cloudTransB = vec4(1.0);
+    cloudNearLight = vec4(0.0, 0.0, 0.0, 1.0);
     return;
   }
   vec2 ndc = vUv * 2.0 - 1.0;
   vec4 farPoint = uInverseViewProjection * vec4(ndc, 1.0, 1.0);
-  farPoint.xyz /= farPoint.w;
-  vec3 rayDirection = normalize(farPoint.xyz - uCameraPosition);
+  farPoint.xyz /= (abs(farPoint.w) > 1e-5 ? farPoint.w : 1e-5);
+  vec3 rayVec = farPoint.xyz - uCameraPosition;
+  float rayLen = length(rayVec);
+  vec3 rayDirection = rayLen > 1e-5 ? (rayVec / rayLen) : vec3(0.0, 0.0, -1.0);
 
   float sceneDistance = 1500.0;
   float depth = texture(tDepth, vUv).x;
   if (depth < 0.999999) {
     vec4 scenePoint = uInverseViewProjection * vec4(ndc, depth * 2.0 - 1.0, 1.0);
-    scenePoint.xyz /= scenePoint.w;
+    scenePoint.xyz /= (abs(scenePoint.w) > 1e-5 ? scenePoint.w : 1e-5);
     sceneDistance = max(dot(scenePoint.xyz - uCameraPosition, rayDirection), 0.0);
   }
 
@@ -602,28 +639,30 @@ void main() {
 
   vec3 light = vec3(0.0);
   float transmittance = 1.0;
-  float firstCloudDistance = -1.0;
+  float transKnots[8];
+  for (int k = 0; k < 8; k++) transKnots[k] = 1.0;
+  int nextKnot = 0;
+  vec3 nearLight50 = vec3(0.0);
+  bool nearLightRecorded = false;
   for (int i = 0; i < 4; i++) {
     if (i >= intervalCount) break;
     if (intervalDecks[i] == 0) {
       marchDeck(uCameraPosition, rayDirection, intervals[i],
-        uLayerBase.x, uLayerHeight.x, light, transmittance, firstCloudDistance);
+        uLayerBase.x, uLayerHeight.x, light, transmittance,
+        transKnots, nextKnot, nearLight50, nearLightRecorded);
     } else {
       marchDeck(uCameraPosition, rayDirection, intervals[i],
-        uLayerBase.y, uLayerHeight.y, light, transmittance, firstCloudDistance);
+        uLayerBase.y, uLayerHeight.y, light, transmittance,
+        transKnots, nextKnot, nearLight50, nearLightRecorded);
     }
   }
+  recordKnotsUpTo(1000.0, 1000.0, 0.0, transmittance, transmittance,
+                  light, light, transKnots, nextKnot, nearLight50, nearLightRecorded);
 
   float alpha = 1.0 - transmittance;
   vec3 color = alpha > 0.001 ? light / alpha : vec3(0.0);
   cloudOutput = vec4(color, alpha);
-  // Store the first intersected cloud shell as a depth surface. The fading
-  // scene pass uses it alongside opaque scene depth so transparent geometry
-  // and clouds sort by actual camera distance rather than pass order.
-  gl_FragDepth = 1.0;
-  if (alpha > 0.02 && firstCloudDistance > 0.0) {
-    vec3 cloudFront = uCameraPosition + rayDirection * firstCloudDistance;
-    vec4 cloudClip = uViewProjection * vec4(cloudFront, 1.0);
-    gl_FragDepth = clamp(cloudClip.z / cloudClip.w * 0.5 + 0.5, 0.0, 1.0);
-  }
+  cloudTransA = vec4(transKnots[0], transKnots[1], transKnots[2], transKnots[3]);
+  cloudTransB = vec4(transKnots[4], transKnots[5], transKnots[6], transKnots[7]);
+  cloudNearLight = vec4(clamp(nearLight50, 0.0, 1.0), 1.0);
 }`;

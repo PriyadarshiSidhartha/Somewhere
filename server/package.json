@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node test/test-simulation.js && node test/test-network-protocol.js && node test/test-block-catalog.js && node test/test-profile-friends.js && node test/test-transitions.js && node test/test-spatial-chunk-cache.js && node test/test-spatial-world-state.js && node test/test-client-streaming-fog.js && node test/test-shadows.js && node test/test-camera-avoidance.js && node test/test-grid-raycast.js && node test/test-spatial-index.js && node test/test-collider-cache.js && node test/test-static-instancing.js && node test/test-resource-sharing.js && node test/test-asset-pipeline.js && node test/test-phase5-rendering.js && node test/test-phase52-world-integrity.js && node test/test-phase6-scalability.js && node test/test-physics.js",
+    "test": "node test/test-simulation.js && node test/test-network-protocol.js && node test/test-block-catalog.js && node test/test-profile-friends.js && node test/test-transitions.js && node test/test-spatial-chunk-cache.js && node test/test-spatial-world-state.js && node test/test-client-streaming-fog.js && node test/test-shadows.js && node test/test-camera-avoidance.js && node test/test-grid-raycast.js && node test/test-spatial-index.js && node test/test-collider-cache.js && node test/test-static-instancing.js && node test/test-resource-sharing.js && node test/test-asset-pipeline.js && node test/test-phase5-rendering.js && node test/test-cloud-occlusion.js && node test/test-phase52-world-integrity.js && node test/test-phase6-scalability.js && node test/test-physics.js",
     "assets:optimize": "node scripts/optimize-assets.mjs",
     "assets:report": "node scripts/optimize-assets.mjs --report",
     "load-test": "node scripts/load-test.js",

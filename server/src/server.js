@@ -110,6 +110,11 @@ app.use("/vendor", express.static(path.join(PUBLIC_DIR, "vendor"), {
     etag: true,
     setHeaders: (res, filePath) => {
         if (filePath.endsWith(".wasm")) res.type("application/wasm");
+        // Vendor JS/CSS/JSON modules can evolve with client releases, so keep
+        // revalidation active like other public scripts instead of locking 30d.
+        if (/\.(mjs|js|css|json)$/i.test(filePath)) {
+            res.setHeader("Cache-Control", "no-cache");
+        }
     },
 }));
 
