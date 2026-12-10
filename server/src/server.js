@@ -26,9 +26,14 @@ const {
     revivePlayer,
     simulateTick,
     createSnapshot,
+    createInterestSnapshotsForWorld,
     setWorldCollisionFn,
+    setSimulationMetricsCollector,
 } = require("./simulation");
 const objectWorld = require("./objectWorldState");
+const { ServerMetrics, payloadBytes } = require("./serverMetrics");
+const serverMetrics = new ServerMetrics();
+objectWorld.setMetricsCollector(serverMetrics);
 const worldIntegrity = require("./worldIntegrity");
 const prisma = require("./db");
 const objectCatalog = require("./objectCatalog");
@@ -294,16 +299,78 @@ async function ensureHomeWorld(user) {
     return record;
 }
 
+const PERMISSION_CACHE_TTL_MS = Number(process.env.WORLD_PERMISSION_CACHE_TTL_MS) || 30_000;
+const PERMISSION_CACHE_MAX = 4096;
+const WORLD_IDLE_CACHE_TTL_MS = Number(process.env.WORLD_IDLE_CACHE_TTL_MS) || 5 * 60_000;
+const worldEditPermissionCache = new Map();
+const worldLastActiveAt = new Map();
+const socketRateBuckets = new Map();
+const socketActiveBatches = new Map();
+
+function clearWorldEditPermissions(worldId) {
+    const prefix = `${worldId}:`;
+    for (const key of worldEditPermissionCache.keys()) {
+        if (key.startsWith(prefix)) worldEditPermissionCache.delete(key);
+    }
+}
+
+function clearUserEditPermissions(userId) {
+    const suffix = `:${userId}`;
+    for (const key of worldEditPermissionCache.keys()) {
+        if (key.endsWith(suffix)) worldEditPermissionCache.delete(key);
+    }
+}
+
+function allowSocketRate(socketId, action, ratePerSec, burst) {
+    const now = performance.now();
+    let perSocket = socketRateBuckets.get(socketId);
+    if (!perSocket) {
+        perSocket = new Map();
+        socketRateBuckets.set(socketId, perSocket);
+    }
+    let bucket = perSocket.get(action);
+    if (!bucket) {
+        bucket = { tokens: burst, lastRefillMs: now };
+        perSocket.set(action, bucket);
+    } else {
+        const elapsedSec = Math.max(0, (now - bucket.lastRefillMs) / 1000);
+        bucket.tokens = Math.min(burst, bucket.tokens + elapsedSec * ratePerSec);
+        bucket.lastRefillMs = now;
+    }
+    if (bucket.tokens < 1) {
+        serverMetrics.recordRateLimit();
+        return false;
+    }
+    bucket.tokens -= 1;
+    return true;
+}
+
 async function canEditWorldBase(worldRecord, userId, isAdmin = false) {
     if (!worldRecord || !userId) return false;
     if (isAdmin) return true;
     if (worldRecord.ownerId === userId || worldRecord.everyoneCanEdit) return true;
     if ((worldRecord.editorIds || []).includes(userId)) return true;
     if (!worldRecord.friendsCanEdit || !worldRecord.ownerId) return false;
+
+    const cacheKey = `${worldRecord.id}:${userId}`;
+    const cached = worldEditPermissionCache.get(cacheKey);
+    const now = Date.now();
+    if (cached && cached.expiresAt > now) {
+        return cached.allowed;
+    }
+
+    const dbStarted = performance.now();
     const friendship = await prisma.friendship.findUnique({
         where: { userId_friendId: { userId: worldRecord.ownerId, friendId: userId } },
     });
-    return Boolean(friendship);
+    serverMetrics.recordDbOp('permission', performance.now() - dbStarted);
+    const allowed = Boolean(friendship);
+    if (worldEditPermissionCache.size >= PERMISSION_CACHE_MAX) {
+        const oldestKey = worldEditPermissionCache.keys().next().value;
+        worldEditPermissionCache.delete(oldestKey);
+    }
+    worldEditPermissionCache.set(cacheKey, { allowed, expiresAt: now + PERMISSION_CACHE_TTL_MS });
+    return allowed;
 }
 
 function isOutsideProtectedArea(worldRecord, x, z) {
@@ -559,6 +626,7 @@ app.put("/api/worlds/:worldId/settings", async (req, res) => {
             },
         });
         worldsById.set(updatedWorld.id, updatedWorld);
+        clearWorldEditPermissions(updatedWorld.id);
 
         const room = worldRoom(updatedWorld.id);
         io.to(room).emit("world:settings_updated", {
@@ -832,6 +900,8 @@ app.post("/api/friends/add", async (req, res) => {
         const targetUser = await prisma.user.findUnique({ where: { id: friendId }, select: { id: true } });
         if (!targetUser) return res.status(404).json({ error: "Player was not found." });
         await prisma.friendship.create({ data: { userId: req.user.id, friendId } });
+        clearUserEditPermissions(req.user.id);
+        clearUserEditPermissions(friendId);
         const friends = await getFriendsForUser(req.user.id);
         res.status(201).json({ success: true, alreadyAdded: false, friends });
     } catch (err) {
@@ -854,6 +924,8 @@ app.delete("/api/friends/:id", async (req, res) => {
         await prisma.friendship.deleteMany({
             where: { userId: req.user.id, friendId },
         });
+        clearUserEditPermissions(req.user.id);
+        clearUserEditPermissions(friendId);
 
         notifyFriendsOfPresence(req.user.id);
 
@@ -904,6 +976,7 @@ const simulationInterval = setInterval(() => {
     lastSimTime = now;
 
     if (players.size > 0) {
+        const tickStart = performance.now();
         const diedPlayers = simulateTick(players.values(), dt);
         for (const deadPlayer of diedPlayers) {
             io.to(deadPlayer.id).emit("player:died", {
@@ -911,6 +984,9 @@ const simulationInterval = setInterval(() => {
                 velocityY: Math.round(deadPlayer.physics.velocity.y * 1000) / 1000,
             });
         }
+        serverMetrics.recordTick(performance.now() - tickStart, { activePlayers: players.size });
+    } else {
+        serverMetrics.recordTick(0, { activePlayers: 0 });
     }
 }, 1000 / WORLD_CONFIG.simulationTickRate);
 
@@ -932,29 +1008,86 @@ function playerNeighborhoodBounds(position, velocity = null) {
 
 let collisionWarmRunning = false;
 const collisionWarmInterval = setInterval(async () => {
-    // Avoid piling up interval runs when MongoDB is slow. Collision queries
-    // remain protected by cold-chunk barriers while this pass is outstanding.
-    if (collisionWarmRunning) return;
+    // Skip work cleanly when empty; otherwise deduplicate chunk coords per
+    // world and skip stationary players whose region hasn't mutated.
+    if (collisionWarmRunning || players.size === 0) return;
     collisionWarmRunning = true;
     try {
-        const warming = new Map();
+        const now = Date.now();
+        const pinnedKeys = new Set();
+        const boundsByWorld = new Map();
+        const cache = objectWorld.getChunkCache();
+
         for (const player of players.values()) {
-            const bounds = playerNeighborhoodBounds(player.physics.position, player.physics.velocity);
-            if (!warming.has(player.worldId)) warming.set(player.worldId, []);
-            warming.get(player.worldId).push(
-                objectWorld.ensureChunksForBounds(player.worldId, bounds)
-                    .catch((error) => console.error('[World chunks] collision prefetch failed:', error.message))
-            );
+            const worldId = player.worldId;
+            if (!worldId) continue;
+            const pos = player.physics.position;
+            const vel = player.physics.velocity;
+            const bounds = playerNeighborhoodBounds(pos, vel);
+            const coords = objectWorld.cellChunksForBounds(worldId, bounds, 0);
+            for (let i = 0; i < coords.length; i++) {
+                const [, cx, cy, cz] = coords[i];
+                pinnedKeys.add(`${worldId}:${cx},${cy},${cz}`);
+            }
+
+            const worldVersion = objectWorld.getWorldVersion(worldId);
+            const prev = player._warmState;
+            const movedDistSq = prev && prev.worldId === worldId
+                ? (pos.x - prev.x) ** 2 + (pos.y - prev.y) ** 2 + (pos.z - prev.z) ** 2
+                : Infinity;
+            const allCached = coords.every(([wId, cx, cy, cz]) => cache.chunks.has(`${wId}:${cx},${cy},${cz}`));
+            if (allCached && movedDistSq < 2.25 && prev && prev.worldVersion === worldVersion && now - prev.at < 5000) {
+                continue;
+            }
+            player._warmState = { worldId, x: pos.x, y: pos.y, z: pos.z, worldVersion, at: now };
+
+            let worldCoords = boundsByWorld.get(worldId);
+            if (!worldCoords) {
+                worldCoords = new Map();
+                boundsByWorld.set(worldId, worldCoords);
+            }
+            for (let i = 0; i < coords.length; i++) {
+                const coord = coords[i];
+                worldCoords.set(`${coord[1]},${coord[2]},${coord[3]}`, coord);
+            }
         }
-        for (const requests of warming.values()) await Promise.all(requests);
+
+        const tasks = [];
+        for (const [worldId, coordMap] of boundsByWorld) {
+            // Merge deduplicated chunk loads per world using ensureChunksForBounds on individual chunk cells
+            for (const [, cx, cy, cz] of coordMap.values()) {
+                if (cache.chunks.has(`${worldId}:${cx},${cy},${cz}`)) continue;
+                const b = objectWorld.chunkCellBounds(cx, cy, cz);
+                const worldBounds = {
+                    minX: b.minX * objectWorld.CELL_SIZE,
+                    maxX: b.maxX * objectWorld.CELL_SIZE,
+                    minY: b.minY * objectWorld.CELL_SIZE,
+                    maxY: b.maxY * objectWorld.CELL_SIZE,
+                    minZ: b.minZ * objectWorld.CELL_SIZE,
+                    maxZ: b.maxZ * objectWorld.CELL_SIZE,
+                };
+                tasks.push(
+                    objectWorld.ensureChunksForBounds(worldId, worldBounds)
+                        .catch((error) => console.error('[World chunks] collision prefetch failed:', error.message))
+                );
+            }
+        }
+        if (tasks.length) {
+            for (let start = 0; start < tasks.length; start += 8) {
+                await Promise.all(tasks.slice(start, start + 8));
+            }
+        }
+        objectWorld.setActiveChunkPins(pinnedKeys);
     } finally {
         collisionWarmRunning = false;
     }
 }, COLLISION_WARM_INTERVAL_MS);
 collisionWarmInterval.unref?.();
 
+let snapshotTickIndex = 0;
 const snapshotInterval = setInterval(() => {
     if (players.size === 0) return;
+    snapshotTickIndex++;
     const playersByWorld = new Map();
     for (const player of players.values()) {
         const currentWorld = worldsById.get(player.worldId);
@@ -969,20 +1102,71 @@ const snapshotInterval = setInterval(() => {
         if (!playersByWorld.has(player.worldId)) playersByWorld.set(player.worldId, []);
         playersByWorld.get(player.worldId).push(player);
     }
-    for (const [worldId, worldPlayers] of playersByWorld) {
-        io.to(worldRoom(worldId)).emit("movement_snapshot", createSnapshot(worldPlayers));
+    const now = Date.now();
+    for (const [, worldPlayers] of playersByWorld) {
+        const buildStart = performance.now();
+        const recipients = createInterestSnapshotsForWorld(worldPlayers, {
+            tickIndex: snapshotTickIndex,
+            timestamp: now,
+        });
+        const buildMs = performance.now() - buildStart;
+        let bytesTotal = 0;
+        let totalEntries = 0;
+        for (let i = 0; i < recipients.length; i++) {
+            const { player, payload } = recipients[i];
+            const payloadBytesCount = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+            bytesTotal += payloadBytesCount;
+            totalEntries += payload.players.length;
+            io.to(player.id).emit("movement_snapshot", payload);
+        }
+        serverMetrics.recordSnapshot(buildMs, bytesTotal, recipients.length, totalEntries);
+        serverMetrics.recordSocketOut('movement_snapshot', bytesTotal, 1);
     }
 }, 1000 / WORLD_CONFIG.snapshotRate);
+
+const lifecycleSweepInterval = setInterval(() => {
+    const now = Date.now();
+    const activeWorldIds = new Set();
+    for (const p of players.values()) {
+        if (p.worldId) {
+            activeWorldIds.add(p.worldId);
+            worldLastActiveAt.set(p.worldId, now);
+        }
+    }
+    objectWorld.pruneTransientState(activeWorldIds, now);
+    for (const [key, entry] of worldEditPermissionCache) {
+        if (entry.expiresAt <= now) worldEditPermissionCache.delete(key);
+    }
+    for (const [worldId, lastAt] of worldLastActiveAt) {
+        if (!activeWorldIds.has(worldId) && now - lastAt > WORLD_IDLE_CACHE_TTL_MS) {
+            objectWorld.clearWorldTransientState(worldId);
+            worldLastActiveAt.delete(worldId);
+        }
+    }
+}, 60_000);
+lifecycleSweepInterval.unref?.();
 
 // --------------------------------------------------
 // SOCKET.IO EVENT HANDLERS
 // --------------------------------------------------
 
 io.on("connection", async (socket) => {
+    socket.onAny((eventName, payload) => {
+        serverMetrics.recordSocketIn(eventName, payloadBytes(payload));
+    });
+
     socket.on("stats:ping", (acknowledge) => {
         if (typeof acknowledge === "function") {
+            const activeWorlds = new Set();
+            for (const p of players.values()) activeWorlds.add(p.worldId);
+            const owMetrics = objectWorld.getMetrics();
             acknowledge({
-                serverMetrics: objectWorld.getMetrics(),
+                serverMetrics: owMetrics,
+                phase6Metrics: serverMetrics.getSnapshot({
+                    activePlayers: players.size,
+                    activeWorlds: activeWorlds.size,
+                    objectWorldMetrics: owMetrics,
+                }),
                 activePlayerCount: players.size,
             });
         }
@@ -992,6 +1176,10 @@ io.on("connection", async (socket) => {
         const p = players.get(socket.id);
         if (!p || typeof request.requestId !== 'string' || request.requestId.length > 96) return;
         const requestWorldId = p.worldId;
+        if (!allowSocketRate(socket.id, 'world:objects:request', 24, 60)) {
+            socket.emit('world:objects:error', { requestId: request.requestId, worldId: requestWorldId, message: 'Too many region requests.' });
+            return;
+        }
         const values = [request.minX, request.maxX, request.minY, request.maxY, request.minZ, request.maxZ];
         if (!values.every(Number.isFinite) || values.some((value) => Math.abs(value) > 1e7) ||
             request.maxX < request.minX || request.maxY < request.minY || request.maxZ < request.minZ ||
@@ -1042,7 +1230,7 @@ io.on("connection", async (socket) => {
 
     await ensureHomeWorld(dbUser);
     let activeWorld = dbUser.lastWorldId
-        ? await prisma.world.findUnique({ where: { id: dbUser.lastWorldId } })
+        ? (worldsById.get(dbUser.lastWorldId) || await prisma.world.findUnique({ where: { id: dbUser.lastWorldId } }))
         : null;
     // Older saved sessions did not record lastWorldId. Recover their most
     // recently visited dimension from per-world position timestamps once.
@@ -1203,6 +1391,7 @@ io.on("connection", async (socket) => {
     socket.on("movement_input", (data) => {
         const p = players.get(socket.id);
         if (!p) return;
+        if (!allowSocketRate(socket.id, 'movement_input', 100, 45)) return;
 
         const ok = setPlayerMovementInput(p, data);
         if (!ok) {
@@ -1225,7 +1414,7 @@ io.on("connection", async (socket) => {
         const inputSequence = Number.isSafeInteger(data?.inputSequence) ? data.inputSequence : -1;
         const deadline = Date.now() + 2000;
         while (inputSequence >= 0 && p.lastProcessedSeq < inputSequence && Date.now() < deadline) {
-            await new Promise((resolve) => setTimeout(resolve, 10));
+            await new Promise((resolve) => setTimeout(resolve, 16));
         }
         if (inputSequence >= 0 && p.lastProcessedSeq < inputSequence) {
             if (typeof acknowledge === "function") {
@@ -1247,6 +1436,10 @@ io.on("connection", async (socket) => {
 
     socket.on("world:check", async (data, acknowledge) => {
         if (typeof acknowledge !== "function") return;
+        if (!allowSocketRate(socket.id, 'world:check', 2, 6)) {
+            acknowledge({ exists: false, message: 'Slow down a moment before checking worlds again.' });
+            return;
+        }
         try {
             const targetWorld = await findWorldTravelTarget(dbUser.id, data);
             acknowledge(targetWorld
@@ -1264,6 +1457,13 @@ io.on("connection", async (socket) => {
     socket.on("world:travel", async (data) => {
         const p = players.get(socket.id);
         if (!p) return;
+        if (!allowSocketRate(socket.id, 'world:travel', 1, 4)) {
+            socket.emit("request_rejected", {
+                action: "world:travel",
+                reason: "Travelling too quickly. Wait a moment.",
+            });
+            return;
+        }
         try {
             const targetWorld = await findWorldTravelTarget(p.userId, data);
             if (!targetWorld) {
@@ -1342,8 +1542,10 @@ io.on("connection", async (socket) => {
             });
             if (oldWorld) {
                 const oldCount = [...players.values()].filter((other) => other.worldId === oldWorld.id).length;
+                if (oldCount === 0) worldLastActiveAt.set(oldWorld.id, Date.now());
                 io.to(oldRoom).emit("world:info", { worldName: oldWorld.name, playerCount: oldCount });
             }
+            worldLastActiveAt.set(targetWorld.id, Date.now());
             notifyFriendsOfPresence(p.userId);
             socket.emit("world:travel_result", { success: true, message: `Entered ${targetWorld.name}.` });
             console.log(`${p.name} travelled to ${targetWorld.name}`);
@@ -1368,6 +1570,10 @@ io.on("connection", async (socket) => {
         const reject = (reason, extra = {}) => socket.emit("request_rejected", {
             action: "object:place", reason, x, y, z, requestId, worldId: targetWorldId, ...extra,
         });
+        if (!allowSocketRate(socket.id, 'object:place', 35, 45)) {
+            reject("Building too quickly. Slow down slightly.");
+            return;
+        }
         if (data.worldId && data.worldId !== targetWorldId) {
             reject("You left that world before the placement completed.");
             return;
@@ -1421,6 +1627,15 @@ io.on("connection", async (socket) => {
             replyResult({ placed: [], rejected: [{ index: 0, requestId: null, reason: `Batch size must be between 1 and ${MAX_BATCH_COMMANDS}.` }], aborted: true });
             return;
         }
+        if (!allowSocketRate(socket.id, 'object:batch', 4, 15)) {
+            replyResult({ placed: [], rejected: data.items.map((item, index) => ({ index, requestId: item?.requestId ?? null, reason: 'Too many build commands at once.' })), aborted: true });
+            return;
+        }
+        const activeBatches = socketActiveBatches.get(socket.id) || 0;
+        if (activeBatches >= 2) {
+            replyResult({ placed: [], rejected: data.items.map((item, index) => ({ index, requestId: item?.requestId ?? null, reason: 'Another build batch is still finishing.' })), aborted: true });
+            return;
+        }
         const canEditBase = currentWorld && (player.isAdmin || await canEditWorldBase(currentWorld, player.userId));
         if (!currentWorld || !canEditBase ||
             (!player.isAdmin && !isOutsideProtectedArea(currentWorld, player.position.x, player.position.z))) {
@@ -1431,6 +1646,7 @@ io.on("connection", async (socket) => {
             });
             return;
         }
+        socketActiveBatches.set(socket.id, activeBatches + 1);
         try {
             const result = await objectWorld.placeObjectsBatch(targetWorldId, data.items, {
                 atomic: Boolean(data.atomic),
@@ -1466,6 +1682,10 @@ io.on("connection", async (socket) => {
                 rejected: data.items.map((item, index) => ({ index, requestId: item?.requestId ?? null, reason: "Couldn't place those objects." })),
                 aborted: true,
             });
+        } finally {
+            const rem = (socketActiveBatches.get(socket.id) || 1) - 1;
+            if (rem <= 0) socketActiveBatches.delete(socket.id);
+            else socketActiveBatches.set(socket.id, rem);
         }
     });
 
@@ -1476,6 +1696,10 @@ io.on("connection", async (socket) => {
         const reject = (reason) => socket.emit("request_rejected", {
             action: "object:remove", reason, requestId: data.requestId, worldId: targetWorldId,
         });
+        if (!allowSocketRate(socket.id, 'object:remove', 35, 45)) {
+            reject("Removing too quickly. Slow down slightly.");
+            return;
+        }
         if (data.worldId && data.worldId !== targetWorldId) {
             reject("You left that world before the removal completed.");
             return;
@@ -1528,6 +1752,15 @@ io.on("connection", async (socket) => {
             replyResult({ removed: [], rejected: [{ reason: `Batch size must be between 1 and ${MAX_BATCH_COMMANDS}.` }], aborted: true });
             return;
         }
+        if (!allowSocketRate(socket.id, 'object:batch', 4, 15)) {
+            replyResult({ removed: [], rejected: data.items.map((item) => ({ objectId: item?.objectId ?? null, requestId: item?.requestId ?? null, reason: 'Too many remove commands at once.' })), aborted: true });
+            return;
+        }
+        const activeBatches = socketActiveBatches.get(socket.id) || 0;
+        if (activeBatches >= 2) {
+            replyResult({ removed: [], rejected: data.items.map((item) => ({ objectId: item?.objectId ?? null, requestId: item?.requestId ?? null, reason: 'Another build batch is still finishing.' })), aborted: true });
+            return;
+        }
         const canEditBase = currentWorld && (player.isAdmin || await canEditWorldBase(currentWorld, player.userId));
         if (!currentWorld || !canEditBase ||
             (!player.isAdmin && !isOutsideProtectedArea(currentWorld, player.position.x, player.position.z))) {
@@ -1538,6 +1771,7 @@ io.on("connection", async (socket) => {
             });
             return;
         }
+        socketActiveBatches.set(socket.id, activeBatches + 1);
         try {
             const candidateIds = [];
             const rejected = [];
@@ -1598,6 +1832,10 @@ io.on("connection", async (socket) => {
                 rejected: data.items.map((item) => ({ objectId: item?.objectId ?? null, requestId: item?.requestId ?? null, reason: "Couldn't remove those objects." })),
                 aborted: true,
             });
+        } finally {
+            const rem = (socketActiveBatches.get(socket.id) || 1) - 1;
+            if (rem <= 0) socketActiveBatches.delete(socket.id);
+            else socketActiveBatches.set(socket.id, rem);
         }
     });
 
@@ -1605,6 +1843,9 @@ io.on("connection", async (socket) => {
         if (typeof acknowledge !== 'function') return;
         const p = players.get(socket.id);
         if (!p) return acknowledge({ error: 'Not authenticated.' });
+        if (!allowSocketRate(socket.id, 'world:inspect', 3, 6)) {
+            return acknowledge({ error: 'Inspecting too quickly. Wait a moment.' });
+        }
         const currentWorld = worldsById.get(p.worldId);
         const authorized = currentWorld && (p.isAdmin || await canEditWorldBase(currentWorld, p.userId));
         if (!authorized) {
@@ -1633,7 +1874,7 @@ io.on("connection", async (socket) => {
                 objectId, requestId, accepted: false, isOpen,
             });
         };
-        if (!p || !objectId) {
+        if (!p || !objectId || !allowSocketRate(socket.id, 'object:interact', 10, 12)) {
             reject();
             return;
         }
@@ -1669,6 +1910,7 @@ io.on("connection", async (socket) => {
 
     socket.on("chat:message", (data) => {
         if (!data || typeof data.message !== "string") return;
+        if (!allowSocketRate(socket.id, 'chat:message', 2, 8)) return;
 
         const message = data.message.trim();
         if (message.length === 0 || message.length > 500) return;
@@ -1692,6 +1934,7 @@ io.on("connection", async (socket) => {
     // Real-time typing broadcast (so others see text as you type).
     socket.on("chat:typing", (data) => {
         if (!data || typeof data.text !== "string") return;
+        if (!allowSocketRate(socket.id, 'chat:typing', 20, 25)) return;
         const text = data.text.slice(0, 100); // cap at max length
         socket.to(worldRoom(player.worldId)).emit("chat:typing", {
             playerId: player.id,
@@ -1702,6 +1945,7 @@ io.on("connection", async (socket) => {
     // Friend ping event
     socket.on("friend:ping", async (data) => {
         if (!data || !data.friendId) return;
+        if (!allowSocketRate(socket.id, 'friend:ping', 1, 5)) return;
         const friendSockets = onlineUsers.get(data.friendId);
         if (!friendSockets || friendSockets.size === 0) return;
         try {
@@ -1732,10 +1976,13 @@ io.on("connection", async (socket) => {
     // --------------------------------------------------
 
     socket.on("disconnect", async (reason) => {
+        socketRateBuckets.delete(socket.id);
+        socketActiveBatches.delete(socket.id);
         const p = players.get(socket.id);
         if (!p) return;
 
         resetPlayerMovementInput(p);
+        p._interestVisibleSet = null;
 
         // Remove from online user socket set
         if (onlineUsers.has(p.userId)) {
@@ -1761,10 +2008,15 @@ io.on("connection", async (socket) => {
         // MongoDB write must not leave a disconnected player visible or counted.
         players.delete(socket.id);
 
+        const remainingInWorld = [...players.values()].filter((entry) => entry.worldId === disconnectedWorldId).length;
+        if (remainingInWorld === 0 && disconnectedWorldId) {
+            worldLastActiveAt.set(disconnectedWorldId, Date.now());
+        }
+
         // Broadcast updated world player count
         io.to(worldRoom(disconnectedWorldId)).emit("world:info", {
             worldName: disconnectedWorld?.name || DEFAULT_WORLD_NAME,
-            playerCount: [...players.values()].filter((entry) => entry.worldId === disconnectedWorldId).length,
+            playerCount: remainingInWorld,
         });
 
         // Tell all other clients this player left.
@@ -1795,7 +2047,7 @@ io.on("connection", async (socket) => {
 // START SERVER
 // --------------------------------------------------
 
-async function start() {
+async function start(listenPort = PORT) {
     // Initialize world metadata and anchors only. Spatial object data is loaded
     // on demand around players and requested visual regions.
     await ensureDefaultWorld();
@@ -1809,17 +2061,49 @@ async function start() {
     }
     await prisma.user.updateMany({ where: { hasSpawned: null }, data: { hasSpawned: true } });
 
+    setSimulationMetricsCollector(serverMetrics);
     // Use object-specific collision shapes for server-authoritative movement.
     setWorldCollisionFn((worldId) => objectWorld.getCollisionSource(worldId));
 
-    httpServer.listen(PORT, () => {
-        console.log(`Somewhere server running → http://localhost:${PORT}`);
+    await new Promise((resolve) => {
+        httpServer.listen(listenPort, () => {
+            const addr = httpServer.address();
+            const actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
+            console.log(`Somewhere server running → http://localhost:${actualPort}`);
+            resolve();
+        });
+    });
+    const addr = httpServer.address();
+    return { port: typeof addr === 'object' && addr ? addr.port : listenPort };
+}
+
+async function stop() {
+    clearInterval(simulationInterval);
+    clearInterval(collisionWarmInterval);
+    clearInterval(snapshotInterval);
+    clearInterval(lifecycleSweepInterval);
+    serverMetrics.destroy();
+    await new Promise((resolve) => io.close(() => resolve()));
+    await new Promise((resolve) => httpServer.close(() => resolve()));
+}
+
+if (require.main === module) {
+    start().catch((err) => {
+        console.error("Failed to start server:", err);
+        process.exit(1);
     });
 }
 
-start().catch((err) => {
-    console.error("Failed to start server:", err);
-    process.exit(1);
-});
-
-module.exports = { app, httpServer };
+module.exports = {
+    app,
+    httpServer,
+    io,
+    start,
+    stop,
+    players,
+    worldsById,
+    serverMetrics,
+    objectWorld,
+    allowSocketRate,
+    canEditWorldBase,
+};

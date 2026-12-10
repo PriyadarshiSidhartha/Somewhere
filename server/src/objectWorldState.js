@@ -9,7 +9,8 @@ const CELL_SIZE = objectCatalog.GRID_CELL_SIZE;
 const CHUNK_CELLS = Number(process.env.WORLD_OBJECT_CHUNK_CELLS) || 32;
 const CACHE_CHUNKS = Number(process.env.WORLD_OBJECT_CACHE_CHUNKS) || 256;
 const MAX_QUERY_CHUNKS = Number(process.env.WORLD_OBJECT_MAX_QUERY_CHUNKS) || 768;
-const COLLISION_DISCOVERY_PADDING_CELLS = Number(process.env.WORLD_COLLISION_DISCOVERY_PADDING_CELLS) || 20;
+const COLLISION_DISCOVERY_PADDING_CELLS = Number(process.env.WORLD_COLLISION_DISCOVERY_PADDING_CELLS) || 8;
+const COLLISION_SUBCELL_SIZE = 4; // 4-unit spatial sub-buckets inside each 16x16x16m chunk
 const CELL_CACHE = new SpatialChunkCache({ chunkCells: CHUNK_CELLS, maxChunks: CACHE_CHUNKS });
 const ANCHOR_TYPE = 'world_anchor';
 const ANCHOR_GRID_Y = 0;
@@ -17,14 +18,19 @@ const anchorVisual = objectCatalog.getObject(ANCHOR_TYPE).visual;
 const ANCHOR_TOP_Y = anchorVisual.center[1] + anchorVisual.size[1] / 2;
 const pendingCells = new Set();
 const chunkLoads = new Map();
+const visualStreamLoads = new Map();
 const chunkLoadFailures = new Map();
 const doorStates = new Map();
 const doorTransitions = new Map();
 const doorOperationQueues = new Map();
+const activeDoorTransitionWorlds = new Map(); // worldId -> latest transition end timestamp
 const DOOR_SWING_MS = 417;
 const worldMutationVersions = new Map();
 const recentTemporaryBarriers = new Map();
 const BARRIER_METRIC_TTL_MS = 1000;
+const EMPTY_COLLIDER_LIST = Object.freeze([]);
+const EMPTY_SUBCELL_MAP = new Map();
+const collisionSourceByWorldId = new Map();
 const streamingMetrics = {
     dbQueryCount: 0,
     dbQueryTotalMs: 0,
@@ -35,22 +41,41 @@ const streamingMetrics = {
     collisionCacheHits: 0,
     collisionCacheMisses: 0,
 };
-const recordDbQuery = (startedAt) => {
+let _externalMetrics = null;
+function setMetricsCollector(collector) {
+    _externalMetrics = collector || null;
+}
+
+const recordDbQuery = (startedAt, category = 'chunkLoad') => {
     const elapsed = Math.max(0, performance.now() - startedAt);
     streamingMetrics.dbQueryCount++;
     streamingMetrics.dbQueryTotalMs += elapsed;
     streamingMetrics.dbQueryLastMs = elapsed;
+    _externalMetrics?.recordDbOp(category, elapsed);
 };
-const recordPersistence = (startedAt) => {
+const recordPersistence = (startedAt, category = 'persistence') => {
     const elapsed = Math.max(0, performance.now() - startedAt);
     streamingMetrics.persistenceCount++;
     streamingMetrics.persistenceTotalMs += elapsed;
     streamingMetrics.persistenceLastMs = elapsed;
+    _externalMetrics?.recordDbOp(category, elapsed);
 };
 const doorStateKey = (worldId, id) => `${worldId}:${id}`;
 const cellKey = (x, y, z) => `${x},${y},${z}`;
 function bumpWorldVersion(worldId) {
     worldMutationVersions.set(worldId, (worldMutationVersions.get(worldId) || 0) + 1);
+    const cache = CELL_CACHE.chunks;
+    for (const chunk of cache.values()) {
+        if (chunk.worldId === worldId && chunk.collisionIndex && chunk.collisionIndex.version !== worldMutationVersions.get(worldId)) {
+            // Selective per-chunk invalidation handles targeted edits cleanly;
+            // no extra global work required here unless a chunk was mutated.
+            break;
+        }
+    }
+}
+
+function getWorldVersion(worldId) {
+    return worldMutationVersions.get(worldId) || 0;
 }
 
 function isValidGridPosition(x, y, z) {
@@ -114,7 +139,7 @@ async function loadChunk(worldId, x, y, z) {
             });
             const ids = [...new Set(cells.map((cell) => cell.objectId))];
             const rows = ids.length ? await prisma.worldObject.findMany({ where: { worldId, id: { in: ids } } }) : [];
-            recordDbQuery(queryStarted);
+            recordDbQuery(queryStarted, 'visualStream');
             if (version !== (worldMutationVersions.get(worldId) || 0)) continue;
             // Clean stale catalog entries and orphaned occupancy rows lazily,
             // within the chunk being requested. Startup never scans a world.
@@ -254,6 +279,7 @@ function updateCachedCells(worldId, cells, objectId, object = null) {
         if (objectId) chunk.occupied.set(key, objectId); else chunk.occupied.delete(key);
         if (object) chunk.objects.set(object.id, object);
         if (!objectId && chunk.objects.has(object?.id)) chunk.objects.delete(object.id);
+        chunk.collisionIndex = null;
     }
 }
 
@@ -264,10 +290,14 @@ function clearObjectFromCachedChunks(worldId, objectId, knownCells = null) {
     }
     for (const chunk of CELL_CACHE.chunks.values()) {
         if (chunk.worldId !== worldId) continue;
-        chunk.objects.delete(objectId);
+        let modified = chunk.objects.delete(objectId);
         for (const [key, occId] of chunk.occupied) {
-            if (occId === objectId) chunk.occupied.delete(key);
+            if (occId === objectId) {
+                chunk.occupied.delete(key);
+                modified = true;
+            }
         }
+        if (modified) chunk.collisionIndex = null;
     }
 }
 
@@ -303,26 +333,34 @@ async function getVisualObjectsInBounds(worldId, bounds, padding = 0) {
     const maxY = Math.floor(bounds.maxY / CELL_SIZE) + padding;
     const minZ = Math.floor(bounds.minZ / CELL_SIZE) - padding;
     const maxZ = Math.floor(bounds.maxZ / CELL_SIZE) + padding;
-    for (;;) {
-        const version = worldMutationVersions.get(worldId) || 0;
-        const queryStarted = performance.now();
-        const cells = await prisma.worldObjectCell.findMany({
-            where: {
-                worldId,
-                x: { gte: minX, lte: maxX },
-                y: { gte: minY, lte: maxY },
-                z: { gte: minZ, lte: maxZ },
-            },
-            select: { objectId: true },
-        });
-        const ids = [...new Set(cells.map((cell) => cell.objectId))];
-        const rows = ids.length ? await prisma.worldObject.findMany({ where: { worldId, id: { in: ids } } }) : [];
-        recordDbQuery(queryStarted);
-        if (version !== (worldMutationVersions.get(worldId) || 0)) continue;
-        return rows
-            .filter((row) => objectCatalog.getObject(row.type) && isValidGridPosition(row.gridX, row.gridY, row.gridZ))
-            .map((row) => objectRecord(row));
+    const dedupeKey = `${worldId}:${minX},${maxX},${minY},${maxY},${minZ},${maxZ}:v${worldMutationVersions.get(worldId) || 0}`;
+    if (visualStreamLoads.has(dedupeKey)) {
+        return visualStreamLoads.get(dedupeKey);
     }
+    const promise = (async () => {
+        for (;;) {
+            const version = worldMutationVersions.get(worldId) || 0;
+            const queryStarted = performance.now();
+            const cells = await prisma.worldObjectCell.findMany({
+                where: {
+                    worldId,
+                    x: { gte: minX, lte: maxX },
+                    y: { gte: minY, lte: maxY },
+                    z: { gte: minZ, lte: maxZ },
+                },
+                select: { objectId: true },
+            });
+            const ids = [...new Set(cells.map((cell) => cell.objectId))];
+            const rows = ids.length ? await prisma.worldObject.findMany({ where: { worldId, id: { in: ids } } }) : [];
+            recordDbQuery(queryStarted, 'visualStream');
+            if (version !== (worldMutationVersions.get(worldId) || 0)) continue;
+            return rows
+                .filter((row) => objectCatalog.getObject(row.type) && isValidGridPosition(row.gridX, row.gridY, row.gridZ))
+                .map((row) => objectRecord(row));
+        }
+    })().finally(() => visualStreamLoads.delete(dedupeKey));
+    visualStreamLoads.set(dedupeKey, promise);
+    return promise;
 }
 
 async function getAllObjects(worldId, center = { x: 0, y: 0, z: 0 }, radius = 50) {
@@ -393,7 +431,7 @@ async function placeObjectDetailed(worldId, type, gridX, gridY, gridZ, rotation 
             await tx.worldObjectCell.createMany({ data: cells.map(([x, y, z]) => ({ worldId, objectId: created.id, x, y, z })) });
             return created;
         });
-        recordPersistence(persistStarted);
+        recordPersistence(persistStarted, 'place');
         bumpWorldVersion(worldId);
         const object = objectRecord(row);
         updateCachedCells(worldId, cells, object.id, object);
@@ -570,12 +608,15 @@ async function placeObjectsBatch(worldId, items = [], {
                     }
                     return fallbackRows;
                 });
-                recordPersistence(persistStarted);
+                recordPersistence(persistStarted, 'placeBatch');
                 bumpWorldVersion(worldId);
                 for (let i = 0; i < chunk.length; i++) {
                     const object = objectRecord(createdRows[i]);
                     updateCachedCells(worldId, chunk[i].prep.cells, object.id, object);
                     placed.push({ ...object, requestId: chunk[i].item.requestId ?? null, index: chunk[i].index });
+                }
+                if (start + effectiveChunkSize < readyToPersist.length) {
+                    await new Promise((r) => setImmediate(r));
                 }
             } catch (error) {
                 if (error.code !== 'P2002' && error.code !== '11000') throw error;
@@ -641,7 +682,7 @@ async function removeObject(worldId, objectId) {
         await tx.worldObjectCell.deleteMany({ where: { worldId, objectId } });
         await tx.worldObject.deleteMany({ where: { worldId, id: objectId } });
     });
-    recordPersistence(persistStarted);
+    recordPersistence(persistStarted, 'remove');
     bumpWorldVersion(worldId);
     doorStates.delete(doorStateKey(worldId, objectId));
     doorTransitions.delete(doorStateKey(worldId, objectId));
@@ -683,7 +724,7 @@ async function removeObjectsBatch(worldId, objectIds = [], { shouldAbort = null,
             await tx.worldObjectCell.deleteMany({ where: { worldId, objectId: { in: ids } } });
             await tx.worldObject.deleteMany({ where: { worldId, id: { in: ids } } });
         });
-        recordPersistence(persistStarted);
+        recordPersistence(persistStarted, 'removeBatch');
         bumpWorldVersion(worldId);
         for (const obj of chunk) {
             const cells = getAbsoluteRotatedCells(obj.type, obj.gridX, obj.gridY, obj.gridZ, obj.rotation) || [];
@@ -691,6 +732,9 @@ async function removeObjectsBatch(worldId, objectIds = [], { shouldAbort = null,
             doorTransitions.delete(doorStateKey(worldId, obj.id));
             clearObjectFromCachedChunks(worldId, obj.id, cells);
             removed.push(obj);
+        }
+        if (start + effectiveChunk < removable.length) {
+            await new Promise((r) => setImmediate(r));
         }
     }
     return { removed, skipped };
@@ -727,7 +771,7 @@ async function toggleDoor(worldId, objectId) {
         const isOpen = !Boolean(current.doorOpen);
         const persistStarted = performance.now();
         const updated = await prisma.worldObject.update({ where: { id: objectId }, data: { doorOpen: isOpen } });
-        recordPersistence(persistStarted);
+        recordPersistence(persistStarted, 'doorToggle');
         bumpWorldVersion(worldId);
         doorStates.set(key, isOpen);
         doorTransitions.set(key, {
@@ -736,7 +780,13 @@ async function toggleDoor(worldId, objectId) {
             startedAt: now,
             durationMs: DOOR_SWING_MS,
         });
-        for (const chunk of CELL_CACHE.chunks.values()) if (chunk.worldId === worldId && chunk.objects.has(objectId)) chunk.objects.set(objectId, objectRecord(updated));
+        activeDoorTransitionWorlds.set(worldId, Math.max(activeDoorTransitionWorlds.get(worldId) || 0, now + DOOR_SWING_MS));
+        for (const chunk of CELL_CACHE.chunks.values()) {
+            if (chunk.worldId === worldId && chunk.objects.has(objectId)) {
+                chunk.objects.set(objectId, objectRecord(updated));
+                chunk.collisionIndex = null;
+            }
+        }
         return { isOpen, fromAmount, durationMs: DOOR_SWING_MS };
     } finally {
         release();
@@ -782,49 +832,281 @@ function makeCollider(object, part, doorOpenAmount = null) {
     return null;
 }
 
-function getCollisionSource(worldId) {
-    return { getColliders(bounds) {
-        const colliders = new Map();
-        const now = Date.now();
-        // Occupancy data is stored per voxel. Search far enough to find an
-        // object's occupied chunk when its collider reaches beyond its origin.
-        for (const [id, x, y, z] of cellChunksForBounds(worldId, bounds, COLLISION_DISCOVERY_PADDING_CELLS)) {
-            const key = `${id}:${x},${y},${z}`;
-            const chunk = CELL_CACHE.get(id, x, y, z);
-            if (!chunk) {
-                streamingMetrics.collisionCacheMisses++;
-                recentTemporaryBarriers.set(key, now);
-                // Missing data is never treated as empty. A temporary full
-                // chunk barrier keeps movement authoritative until the DB read
-                // succeeds; a failed read leaves this barrier in place.
-                const minX = x * CHUNK_CELLS * CELL_SIZE;
-                const minY = y * CHUNK_CELLS * CELL_SIZE;
-                const minZ = z * CHUNK_CELLS * CELL_SIZE;
-                colliders.set(`stream:${x},${y},${z}`, {
-                    shape: 'box', streamBarrier: true,
-                    minX, maxX: minX + CHUNK_CELLS * CELL_SIZE,
-                    minY, maxY: minY + CHUNK_CELLS * CELL_SIZE,
-                    minZ, maxZ: minZ + CHUNK_CELLS * CELL_SIZE,
-                });
-                continue;
+function subcellKey(sx, sy, sz) {
+    return `${sx},${sy},${sz}`;
+}
+
+function buildObjectChunkCollisionRecord(object) {
+    const def = objectCatalog.getObject(object.type);
+    const parts = def?.colliders || [];
+    if (!parts.length) return null;
+
+    const isDoor = def?.interaction?.behavior === 'door';
+    const staticColliders = [];
+    const doorParts = [];
+    let minX = Infinity, maxX = -Infinity;
+    let minY = Infinity, maxY = -Infinity;
+    let minZ = Infinity, maxZ = -Infinity;
+
+    for (const part of parts) {
+        if (part.shape === 'hingedBox') {
+            doorParts.push(part);
+            const c0 = makeCollider(object, part, 0);
+            const c1 = makeCollider(object, part, 1);
+            const cHalf = makeCollider(object, part, 0.5);
+            for (const c of [c0, c1, cHalf]) {
+                if (!c) continue;
+                if (c.minX < minX) minX = c.minX;
+                if (c.maxX > maxX) maxX = c.maxX;
+                if (c.minY < minY) minY = c.minY;
+                if (c.maxY > maxY) maxY = c.maxY;
+                if (c.minZ < minZ) minZ = c.minZ;
+                if (c.maxZ > maxZ) maxZ = c.maxZ;
             }
-            streamingMetrics.collisionCacheHits++;
-            recentTemporaryBarriers.delete(key);
-            for (const object of chunk.objects.values()) {
-                if (colliders.has(object.id)) continue;
-                const def = objectCatalog.getObject(object.type);
-                const doorOpenAmount = def?.interaction?.behavior === 'door'
-                    ? getDoorOpenAmount(worldId, object, now)
-                    : null;
-                for (const part of def?.colliders || []) {
-                    const collider = makeCollider(object, part, doorOpenAmount);
-                    if (collider && bounds.maxX >= collider.minX && bounds.minX <= collider.maxX && bounds.maxY >= collider.minY && bounds.minY <= collider.maxY && bounds.maxZ >= collider.minZ && bounds.minZ <= collider.maxZ) colliders.set(`${object.id}:${part.shape}:${colliders.size}`, collider);
+        } else {
+            const c = makeCollider(object, part, null);
+            if (!c) continue;
+            staticColliders.push(c);
+            if (c.minX < minX) minX = c.minX;
+            if (c.maxX > maxX) maxX = c.maxX;
+            if (c.minY < minY) minY = c.minY;
+            if (c.maxY > maxY) maxY = c.maxY;
+            if (c.minZ < minZ) minZ = c.minZ;
+            if (c.maxZ > maxZ) maxZ = c.maxZ;
+        }
+    }
+    if (!Number.isFinite(minX)) return null;
+
+    const settledDoorColliders = doorParts.length > 0
+        ? doorParts.map((part) => makeCollider(object, part, object.doorOpen ? 1 : 0)).filter(Boolean)
+        : EMPTY_COLLIDER_LIST;
+
+    return {
+        id: object.id,
+        object,
+        isDoor,
+        minX, maxX, minY, maxY, minZ, maxZ,
+        staticColliders,
+        doorParts,
+        settledDoorColliders,
+        settledDoorOpen: Boolean(object.doorOpen),
+    };
+}
+
+function getChunkCollisionIndex(worldId, chunk) {
+    if (chunk.collisionIndex) return chunk.collisionIndex;
+    if (!chunk.objects || chunk.objects.size === 0) {
+        chunk.collisionIndex = { empty: true, buckets: EMPTY_SUBCELL_MAP, recordCount: 0, version: getWorldVersion(worldId) };
+        return chunk.collisionIndex;
+    }
+
+    const buckets = new Map();
+    let recordCount = 0;
+    for (const object of chunk.objects.values()) {
+        const rec = buildObjectChunkCollisionRecord(object);
+        if (!rec) continue;
+        recordCount++;
+        const minSx = Math.floor(rec.minX / COLLISION_SUBCELL_SIZE);
+        const maxSx = Math.floor(rec.maxX / COLLISION_SUBCELL_SIZE);
+        const minSy = Math.floor(rec.minY / COLLISION_SUBCELL_SIZE);
+        const maxSy = Math.floor(rec.maxY / COLLISION_SUBCELL_SIZE);
+        const minSz = Math.floor(rec.minZ / COLLISION_SUBCELL_SIZE);
+        const maxSz = Math.floor(rec.maxZ / COLLISION_SUBCELL_SIZE);
+        for (let sx = minSx; sx <= maxSx; sx++) {
+            for (let sy = minSy; sy <= maxSy; sy++) {
+                for (let sz = minSz; sz <= maxSz; sz++) {
+                    const key = subcellKey(sx, sy, sz);
+                    let list = buckets.get(key);
+                    if (!list) {
+                        list = [];
+                        buckets.set(key, list);
+                    }
+                    list.push(rec);
                 }
-                colliders.set(object.id, null);
             }
         }
-        return [...colliders.values()].filter(Boolean);
-    } };
+    }
+
+    chunk.collisionIndex = {
+        empty: recordCount === 0,
+        buckets,
+        recordCount,
+        version: getWorldVersion(worldId),
+    };
+    return chunk.collisionIndex;
+}
+
+function hasActiveDoorTransitions(worldId, now = Date.now()) {
+    const until = activeDoorTransitionWorlds.get(worldId);
+    if (!until) return false;
+    if (now > until) {
+        activeDoorTransitionWorlds.delete(worldId);
+        return false;
+    }
+    return true;
+}
+
+function getCollisionSource(worldId) {
+    if (collisionSourceByWorldId.has(worldId)) {
+        return collisionSourceByWorldId.get(worldId);
+    }
+
+    const source = {
+        lastQueryHadBarrier: false,
+        getWorldVersion() {
+            return getWorldVersion(worldId);
+        },
+        canSleepAt(position, sleepState) {
+            if (!sleepState) return false;
+            if (sleepState.x !== position.x || sleepState.y !== position.y || sleepState.z !== position.z) return false;
+            if (sleepState.worldVersion !== getWorldVersion(worldId)) return false;
+            if (sleepState.hadBarrier || source.lastQueryHadBarrier) return false;
+            if (hasActiveDoorTransitions(worldId)) return false;
+            return true;
+        },
+        getColliders(bounds, outMeta = null) {
+            const colliders = [];
+            const seenIds = new Set();
+            const now = Date.now();
+            let hadBarrier = false;
+
+            const minSx = Math.floor(bounds.minX / COLLISION_SUBCELL_SIZE);
+            const maxSx = Math.floor(bounds.maxX / COLLISION_SUBCELL_SIZE);
+            const minSy = Math.floor(bounds.minY / COLLISION_SUBCELL_SIZE);
+            const maxSy = Math.floor(bounds.maxY / COLLISION_SUBCELL_SIZE);
+            const minSz = Math.floor(bounds.minZ / COLLISION_SUBCELL_SIZE);
+            const maxSz = Math.floor(bounds.maxZ / COLLISION_SUBCELL_SIZE);
+
+            // Search neighboring chunks within catalog maximum collider overhang.
+            for (const [id, x, y, z] of cellChunksForBounds(worldId, bounds, COLLISION_DISCOVERY_PADDING_CELLS)) {
+                const key = `${id}:${x},${y},${z}`;
+                const chunk = CELL_CACHE.get(id, x, y, z);
+                if (!chunk) {
+                    streamingMetrics.collisionCacheMisses++;
+                    recentTemporaryBarriers.set(key, now);
+                    hadBarrier = true;
+                    const minX = x * CHUNK_CELLS * CELL_SIZE;
+                    const minY = y * CHUNK_CELLS * CELL_SIZE;
+                    const minZ = z * CHUNK_CELLS * CELL_SIZE;
+                    colliders.push({
+                        shape: 'box', streamBarrier: true,
+                        minX, maxX: minX + CHUNK_CELLS * CELL_SIZE,
+                        minY, maxY: minY + CHUNK_CELLS * CELL_SIZE,
+                        minZ, maxZ: minZ + CHUNK_CELLS * CELL_SIZE,
+                    });
+                    continue;
+                }
+                streamingMetrics.collisionCacheHits++;
+                recentTemporaryBarriers.delete(key);
+
+                const index = getChunkCollisionIndex(worldId, chunk);
+                if (index.empty) continue;
+
+                for (let sx = minSx; sx <= maxSx; sx++) {
+                    for (let sy = minSy; sy <= maxSy; sy++) {
+                        for (let sz = minSz; sz <= maxSz; sz++) {
+                            const list = index.buckets.get(subcellKey(sx, sy, sz));
+                            if (!list) continue;
+                            for (let i = 0; i < list.length; i++) {
+                                const rec = list[i];
+                                if (seenIds.has(rec.id)) continue;
+                                seenIds.add(rec.id);
+                                if (bounds.maxX < rec.minX || bounds.minX > rec.maxX ||
+                                    bounds.maxY < rec.minY || bounds.minY > rec.maxY ||
+                                    bounds.maxZ < rec.minZ || bounds.minZ > rec.maxZ) {
+                                    continue;
+                                }
+                                for (let j = 0; j < rec.staticColliders.length; j++) {
+                                    const c = rec.staticColliders[j];
+                                    if (bounds.maxX >= c.minX && bounds.minX <= c.maxX &&
+                                        bounds.maxY >= c.minY && bounds.minY <= c.maxY &&
+                                        bounds.maxZ >= c.minZ && bounds.minZ <= c.maxZ) {
+                                        colliders.push(c);
+                                    }
+                                }
+                                if (rec.doorParts.length) {
+                                    const doorKey = doorStateKey(worldId, rec.id);
+                                    const transition = doorTransitions.get(doorKey);
+                                    if (transition) {
+                                        const doorOpenAmount = getDoorOpenAmount(worldId, rec.object, now);
+                                        for (let j = 0; j < rec.doorParts.length; j++) {
+                                            const c = makeCollider(rec.object, rec.doorParts[j], doorOpenAmount);
+                                            if (c && bounds.maxX >= c.minX && bounds.minX <= c.maxX &&
+                                                bounds.maxY >= c.minY && bounds.minY <= c.maxY &&
+                                                bounds.maxZ >= c.minZ && bounds.minZ <= c.maxZ) {
+                                                colliders.push(c);
+                                            }
+                                        }
+                                    } else {
+                                        const currentOpen = Boolean(rec.object.doorOpen);
+                                        if (currentOpen !== rec.settledDoorOpen) {
+                                            rec.settledDoorColliders = rec.doorParts
+                                                .map((part) => makeCollider(rec.object, part, currentOpen ? 1 : 0))
+                                                .filter(Boolean);
+                                            rec.settledDoorOpen = currentOpen;
+                                        }
+                                        for (let j = 0; j < rec.settledDoorColliders.length; j++) {
+                                            const c = rec.settledDoorColliders[j];
+                                            if (bounds.maxX >= c.minX && bounds.minX <= c.maxX &&
+                                                bounds.maxY >= c.minY && bounds.minY <= c.maxY &&
+                                                bounds.maxZ >= c.minZ && bounds.minZ <= c.maxZ) {
+                                                colliders.push(c);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            source.lastQueryHadBarrier = hadBarrier;
+            if (outMeta) outMeta.hadBarrier = hadBarrier;
+            _externalMetrics?.recordPhysicsQuery(colliders.length);
+            return colliders;
+        },
+    };
+    collisionSourceByWorldId.set(worldId, source);
+    return source;
+}
+
+function pruneTransientState(activeWorldIds = null, now = Date.now()) {
+    for (const [key, seenAt] of recentTemporaryBarriers) {
+        if (now - seenAt > BARRIER_METRIC_TTL_MS * 10) recentTemporaryBarriers.delete(key);
+    }
+    for (const [key, entry] of chunkLoadFailures) {
+        if (now > entry.retryAt + 60_000) chunkLoadFailures.delete(key);
+    }
+    for (const [key, transition] of doorTransitions) {
+        if (now > transition.startedAt + transition.durationMs + 5000) {
+            doorTransitions.delete(key);
+        }
+    }
+    for (const [worldId, until] of activeDoorTransitionWorlds) {
+        if (now > until + 5000) activeDoorTransitionWorlds.delete(worldId);
+    }
+    if (activeWorldIds) {
+        for (const worldId of collisionSourceByWorldId.keys()) {
+            if (!activeWorldIds.has(worldId)) collisionSourceByWorldId.delete(worldId);
+        }
+    }
+}
+
+function setActiveChunkPins(pinnedKeys, maxPins) {
+    return CELL_CACHE.setPinnedKeys(pinnedKeys, maxPins);
+}
+
+function clearWorldTransientState(worldId) {
+    if (!worldId) return;
+    collisionSourceByWorldId.delete(worldId);
+    CELL_CACHE.clearWorld(worldId);
+    activeDoorTransitionWorlds.delete(worldId);
+    for (const key of doorTransitions.keys()) {
+        if (key.startsWith(`${worldId}:`)) doorTransitions.delete(key);
+    }
+    for (const key of recentTemporaryBarriers.keys()) {
+        if (key.startsWith(`${worldId}:`)) recentTemporaryBarriers.delete(key);
+    }
 }
 
 function getMetrics() {
@@ -867,5 +1149,10 @@ module.exports = {
     ensureChunksForBounds, getObjectAtCell, getObject, placeObject, placeObjectDetailed, placeObjectsBatch,
     removeObject, removeObjectsBatch, toggleDoor, makeCollider, getAbsoluteRotatedCells, clearObjectFromCachedChunks,
     getChunkCache: () => CELL_CACHE,
+    getWorldVersion,
+    setActiveChunkPins,
+    pruneTransientState,
+    clearWorldTransientState,
+    setMetricsCollector,
     getCollisionSource, getMetrics, cellChunksForBounds, chunkCellBounds,
 };

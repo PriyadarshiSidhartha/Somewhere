@@ -39,10 +39,43 @@ class SpatialChunkCache {
     set(worldId, x, y, z, entry) {
         const key = chunkKey(worldId, x, y, z);
         this.chunks.delete(key);
-        const cached = { ...entry, key, worldId, x, y, z, lastUsed: this.now(), dirty: Boolean(entry.dirty), pins: entry.pins || 0 };
+        const cached = {
+            ...entry,
+            key,
+            worldId,
+            x,
+            y,
+            z,
+            lastUsed: this.now(),
+            dirty: Boolean(entry.dirty),
+            pins: entry.pins || 0,
+            collisionIndex: null,
+        };
         this.chunks.set(key, cached);
         this.evictOverflow();
         return cached;
+    }
+
+    setPinnedKeys(pinnedKeys, maxPins = Math.floor(this.maxChunks * 0.6)) {
+        const nextSet = pinnedKeys instanceof Set ? pinnedKeys : new Set(pinnedKeys || []);
+        let count = 0;
+        for (const chunk of this.chunks.values()) {
+            if (nextSet.has(chunk.key) && count < maxPins) {
+                chunk.pins = 1;
+                count++;
+            } else {
+                chunk.pins = 0;
+            }
+        }
+        return count;
+    }
+
+    clearWorld(worldId) {
+        for (const [key, chunk] of this.chunks) {
+            if (chunk.worldId === worldId && !chunk.dirty) {
+                this.chunks.delete(key);
+            }
+        }
     }
 
     evictOverflow() {
